@@ -1,3 +1,4 @@
+import { BiblatexButton } from "./BiblatexButton";
 import { Component, createContext, Fragment, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { api, CanliiBudget, Hit, ImportBatchResult, ImportItem, ImportOptions, LIIScope, LIITarget, Setting, StaticBundle, StaticBundleGroup, StaticBundleItem, StaticBundleWebhook, UsCaselawBudget } from "./api";
 import { AcMore, useAutosuggest } from "./autosuggest";
@@ -3226,6 +3227,7 @@ export function DocumentView({ id, open, openGraph, pinpoint, onCitation }: {
           {(d.doc_type === "legislation" || CASE_DOC_TYPES.has(d.doc_type)) &&
             <DocumentExportButton id={d.stable_id} title={d.title || d.stable_id}
               citation={String(doc.oscola?.text || d.title || d.stable_id)} />}
+          <BiblatexButton key={d.stable_id} id={d.stable_id} />
           {canWrite && d.doc_type === "legislation" && <StaticExportMenu id={d.stable_id} />}
         </div>
         {/* who decided this, and where — "Court of Appeal (Civil Division) ·

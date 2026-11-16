@@ -1,0 +1,224 @@
+"""Conservative biblatex-oscola export, using the publication's own masthead.
+
+OJ references in recitals and footnotes belong to OTHER acts. Never search a whole
+body for the first plausible reference, or use PDF page counts as journal pages.
+"""
+from __future__ import annotations
+
+import io
+from pathlib import Path
+import re
+import zipfile
+
+from .courts import COURT_ISSUED, lookup
+from .oscola import _celex_case_no, _clean_eu_title, _eu_case_celex
+from ..adapters.bailii_corpus import slug_to_citation
+
+
+def _escape(value: object) -> str:
+    escapes = {"\\": r"\textbackslash{}", "&": r"\&", "%": r"\%", "$": r"\$",
+               "#": r"\#", "_": r"\_", "{": r"\{", "}": r"\}",
+               "~": r"\textasciitilde{}", "^": r"\textasciicircum{}"}
+    return "".join(escapes.get(c, c) for c in str(value))
+
+
+def journal_reference(raw: bytes) -> dict:
+    """Read only own Formex BIB.INSTANCE or the HTML publication header."""
+    from bs4 import BeautifulSoup
+    if raw.startswith(b"%PDF"):
+        return {}
+    if raw.startswith(b"PK"):
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            # Wrapper files describe the OJ, while the act's BIB.INSTANCE gives its
+            # starting page. Require both in the same instance, never mix members.
+            for name in archive.namelist():
+                if name.lower().endswith(".xml"):
+                    found = journal_reference(archive.read(name))
+                    if found:
+                        return found
+        return {}
+    if b"<BIB.INSTANCE" in raw:
+        from xml.etree import ElementTree as ET
+        try:
+            root = ET.fromstring(raw)
+        except ET.ParseError:
+            return {}
+        instance = root.find("./BIB.INSTANCE")
+        if instance is None:
+            instance = root.find("./GENERAL/BIB.INSTANCE")
+        if instance is None:
+            return {}
+        ref = instance.find("DOCUMENT.REF")
+        if ref is None:
+            return {}
+        out = {field: ref.findtext(tag, "").strip() for field, tag in
+               (("series", "COLL"), ("issue", "NO.OJ"), ("year", "YEAR"))}
+        page = instance.findtext("PAGE.FIRST")
+        if page and page.strip().isdigit():
+            out["pages"] = str(int(page))
+        if out.get("series") in {"L", "C"} and out.get("year"):
+            if out["year"].isdigit() and (int(out["year"]) >= 2024
+                    or (len(out.get("issue", "")) == 9 and out["issue"].startswith(out["year"]))):
+                issue = out.get("issue", "")
+                if not issue.isdigit():
+                    return {}
+                if issue.startswith(out["year"]) and len(issue) == 9:
+                    issue = issue[4:]
+                eid = f"{out['year']}/{int(issue)}"
+                return {"year": out["year"], "series": out["series"], "eid": eid,
+                        "reference": f"OJ {out['series']}, {eid}"}
+            if out["year"] == "2023":
+                out["ambiguous"] = True
+            return out
+        return {}
+    soup = BeautifulSoup(raw, "html.parser")
+    # The full-text rendition prints a masthead table rather than an OJ sentence:
+    # "4.5.2016 | EN | Official Journal of the European Union | L 119/1".
+    for row in soup.find_all("tr"):
+        line = row.get_text(" ", strip=True)
+        match = re.fullmatch(
+            r"\d{1,2}\.\d{1,2}\.(\d{4})\s+EN\s+Official Journal of the European (?:Union|Communities)\s+([LC])\s*(\d+)\s*/\s*(\d+)", line)
+        if match:
+            year, series, issue, page = match.groups()
+            return dict(year=year, series=series, issue=issue, pages=str(int(page)))
+    # EUR-Lex's own publication line appears before the act title. Exclude the
+    # title and everything after it to avoid exporting a cited predecessor's OJ.
+    for node in soup.find_all(["p", "div"]):
+        line = node.get_text(" ", strip=True)
+        if len(line) > 250:
+            continue
+        if re.match(r"^(?:Council |Commission )?(?:Regulation|Directive|Decision)\b", line):
+            break
+        match = re.fullmatch(
+            r"(?:Official Journal|OJ)\s+([LC])\s+(\d+)\s*,\s*"
+            r"\d{1,2}[./]\d{1,2}[./](\d{4})\s*,?\s*[Pp]{1,2}\.\s*0*(\d+)"
+            r"(?:\s*[–−-]\s*\d+)?\s*(?:\([A-Z, ]+\))?\s*", line)
+        if match:
+            return dict(zip(("series", "issue", "year", "pages"), match.groups()))
+        match = re.fullmatch(r"OJ\s+([LC]),\s*(\d{4})/(\d+),\s*\d{1,2}\.\d{1,2}\.\d{4}.*", line)
+        if match:
+            return {"series": match[1], "year": match[2], "eid": f"{match[2]}/{match[3]}", "reference": line}
+    return {}
+
+
+def export_entry(doc: dict, meta: dict, jurisdiction: str, *, journal: dict | None = None) -> dict | None:
+    sid = doc["stable_id"]
+    kind = doc["doc_type"]
+    title = re.sub(r"\s*\(\s*Text with EEA relevance\.?\s*\)", "", doc.get("title") or "", flags=re.I).strip()
+    fields = {"title": title}
+    warnings: list[str] = []
+    year = str(doc.get("decision_date") or meta.get("year") or "")
+    if jurisdiction == "United Kingdom":
+        if kind == "legislation":
+            match = re.fullmatch(r"([a-z]+)/([0-9]{4})/(\d+)(?:/.*)?", sid)
+            if not match:
+                return None
+            typ, year, number = match.groups()
+            primary = typ in {"ukpga", "asp", "anaw", "asc", "nia", "aep", "aosp", "apgb", "apni", "mwa"}
+            secondary = typ in {"uksi", "ssi", "wsi", "nisr"}
+            if not primary and not secondary:
+                return None
+            fields.update(title=re.sub(rf"\s+{year}$", "", title), entrysubtype="primary" if primary else "secondary",
+                          keywords="gb", date=year, pagination="section" if primary else "regulation")
+            if secondary:
+                prefix = {"uksi": "SI", "ssi": "SSI", "wsi": "SI", "nisr": "SR"}[typ]
+                fields["number"] = f"{prefix} {year}/{number}"
+        elif kind in {"judgment", "decision"}:
+            neutral = meta.get("neutral_citation") or slug_to_citation(sid)
+            match = re.match(r"\[(20\d{2})\]\s+([A-Z]+)\s+", str(neutral or ""))
+            court = lookup(match[2], bracketed=True) if match else None
+            if (not match or int(match[1]) < 2001 or court is None
+                    or court.jurisdiction != "GB" or court.authority != COURT_ISSUED):
+                return None
+            fields.update(number=neutral, keywords="gb", date=neutral[1:5])
+        else:
+            return None
+    elif jurisdiction == "European Union":
+        if kind == "legislation":
+            if not re.match(r"^[13]\d{4}", sid):
+                return None
+            typ = re.search(r"\b(regulation|directive|decision|treaty|protocol|charter)\b", title, re.I)
+            if not typ:
+                return None
+            typ = typ[1].lower()
+            fields.update(entrysubtype=f"eu-{'treaty' if typ == 'charter' else typ}", type=typ, keywords="eu", pagination="article")
+            number = re.search(r"\b(?:Regulation|Directive|Decision)\s*(?:\([A-Z, ]+\))?\s*(?:No\s*)?(\d+/\d+(?:/(?:EU|EC|EEC|JHA|Euratom))?)", title, re.I)
+            if number:
+                fields["number"] = number[1]
+            oj = journal or {}
+            fields["journaltitle"] = "OJ"
+            for key in ("series", "issue", "pages", "eid"):
+                if oj.get(key):
+                    fields[key] = oj[key]
+            if oj.get("eid"):
+                # oscola 1.7 unconditionally prints issue/pages for journals named
+                # exactly OJ. A literal act-by-act reference bypasses that legacy
+                # branch, retaining the real identifier without inventing pagination.
+                fields["journaltitle"] = oj["reference"]
+                fields.pop("series", None)
+                fields["options"] = "year-essential=true"
+            year = oj.get("year") or sid[1:5]
+            if oj.get("ambiguous"):
+                warnings.append("Verify this 2023 OJ reference: publication changed to act-by-act in October 2023.")
+            if not oj.get("eid") and not all(oj.get(k) for k in ("series", "issue", "pages")):
+                warnings.append("Official Journal reference is incomplete: verify series, issue and starting page against EUR-Lex.")
+        elif kind in {"judgment", "decision", "opinion"}:
+            title, docket = _clean_eu_title(title)
+            number = re.sub(r"^(?:Joined Cases|Cases|Case)\s+", "", docket or "") or _celex_case_no(_eu_case_celex(doc, meta))
+            ecli = doc.get("ecli") or (sid if sid.startswith("ECLI:") else None)
+            if not number and not ecli:
+                return None
+            fields.update(title=title, keywords="eu")
+            if number:
+                fields["number"] = number
+            if ecli:
+                fields["ecli"] = ecli
+            if kind == "opinion":
+                fields["type"] = "Opinion of Advocate General" + (" " + meta["advocate_general"] if meta.get("advocate_general") else "")
+        else:
+            return None
+    else:
+        return None
+    if year:
+        fields.setdefault("date", year)
+    key = "raglex-" + re.sub(r"[^A-Za-z0-9:-]+", "-", sid).strip("-")
+    entrytype = "legislation" if kind == "legislation" else "jurisdiction"
+    bib = f"@{entrytype}{{{key},\n" + "".join(
+        f"  {k} = {{{'{' + _escape(v) + '}' if k == 'title' else _escape(v)}}},\n"
+        for k, v in fields.items() if v) + "}\n"
+    # Comments travel with the clipboard, so incomplete data cannot silently look verified.
+    bib = "".join(f"% {warning}\n" for warning in warnings) + bib
+    return {"bibtex": bib, "warnings": warnings, "stable_id": sid}
+
+
+def document_biblatex(facade, stable_id: str) -> dict:
+    with facade._open() as (cat, _rs, _ts):
+        row = cat.get_document(stable_id)
+        if row is None:
+            return {"supported": False}
+        doc = dict(row)
+        from ..facade import _row_meta
+        meta = _row_meta(doc)
+        original_id = None
+        # Sector-0 consolidations are display texts, not new OJ publications. Treaties
+        # in sector 1 are different: their published consolidated edition is citable.
+        if re.fullmatch(r"0\d{4}[A-Z]\d{4}-\d{8}", stable_id):
+            original_id = "3" + stable_id[1:10]
+            original = cat.get_document(original_id)
+            if original is None:
+                return {"supported": True, "error": "The original act is not held; its publication reference cannot be exported reliably."}
+            doc = dict(original)
+            meta = _row_meta(doc)
+        journal = {}
+        if doc["doc_type"] == "legislation" and facade._doc_bucket(doc["source"], doc.get("court")) == "European Union":
+            try:
+                if doc.get("raw_path"):
+                    journal = journal_reference(Path(doc["raw_path"]).read_bytes())
+            except (OSError, ValueError, zipfile.BadZipFile):
+                pass
+        result = export_entry(doc, meta, facade._doc_bucket(doc["source"], doc.get("court")), journal=journal)
+        if result is None:
+            return {"supported": False}
+        if original_id:
+            result["bibtex"] = "% Citation refers to the original act; the displayed text is consolidated.\n" + result["bibtex"]
+        return {"supported": True, **result}

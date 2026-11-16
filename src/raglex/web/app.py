@@ -1581,6 +1581,11 @@ def create_app(config: Config | None = None) -> FastAPI:
         formatted with collapsed pinpoints — for the summary-line trays."""
         return facade.document_citations_out(id, family=family)
 
+    @app.get("/document-biblatex")
+    def document_biblatex_ep(id: str) -> dict:
+        from ..citations.biblatex import document_biblatex
+        return document_biblatex(facade, id)
+
     @app.get("/document-body")
     def document_body(id: str, offset: int = 0, limit: int | None = None,
                       segments_only: bool = False) -> dict:

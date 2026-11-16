@@ -333,6 +333,7 @@ export const api = {
   setGuidanceField: (stable_id: string, field: string, value: string | null) =>
     req<any>("/guidance/field", { method: "POST", body: JSON.stringify({ stable_id, field, value }) }),
   classifyGuidanceJob: () => req<any>("/jobs/classify-guidance", { method: "POST", body: "{}" }),
+  documentBiblatex: (id: string) => req<{ supported: boolean; bibtex?: string; warnings?: string[]; error?: string }>(`/document-biblatex?id=${encodeURIComponent(id)}`),
   documentBody: (id: string) => req<any>(`/document-body?id=${encodeURIComponent(id)}`),
   // Outbound links to the LII that publishes a case we can't show in full.
   liiLinks: (id: string) =>

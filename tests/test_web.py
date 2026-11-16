@@ -412,3 +412,14 @@ def test_the_reader_gets_the_whole_document_no_window(client):
     explicit = client.get("/document-body",
                           params={"id": "ECLI:EU:C:2020:1", "limit": 10}).json()
     assert explicit["window"]["limit"] == 10 and "defaulted" not in explicit["window"]
+
+
+def test_document_biblatex_route(client):
+    response = client.get("/document-biblatex", params={"id": "ECLI:EU:C:2020:1"})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["supported"]
+    assert "@jurisdiction" in data["bibtex"]
+    assert "keywords = {eu}" in data["bibtex"]
+    assert "ecli = {ECLI:EU:C:2020:1}" in data["bibtex"]
+    assert client.get("/document-biblatex", params={"id": "missing"}).json() == {"supported": False}

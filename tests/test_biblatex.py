@@ -1,0 +1,110 @@
+import io
+import zipfile
+from contextlib import contextmanager
+
+from raglex.citations.biblatex import document_biblatex, export_entry, journal_reference
+
+
+def doc(sid, title, kind="legislation", **kwargs):
+    return dict(stable_id=sid, title=title, doc_type=kind, **kwargs)
+
+
+def test_gdpr_and_oj_issue_not_annual_volume():
+    raw = b'''<ACT><BIB.INSTANCE><DOCUMENT.REF><COLL>L</COLL><NO.OJ>119</NO.OJ><YEAR>2016</YEAR></DOCUMENT.REF><PAGE.FIRST>0001</PAGE.FIRST></BIB.INSTANCE><ARTICLE><P>OJ L 281, 23.11.1995, p. 31</P></ARTICLE></ACT>'''
+    oj = journal_reference(raw)
+    result = export_entry(doc("32016R0679", "Regulation (EU) 2016/679 on data (Text with EEA relevance)"), {}, "European Union", journal=oj)
+    bib = result["bibtex"]
+    assert "@legislation" in bib and "Text with EEA" not in bib
+    assert "issue = {119}" in bib and "pages = {1}" in bib and "series = {L}" in bib
+    assert "volume" not in bib and not result["warnings"]
+
+
+def test_html_header_and_c_series():
+    oj = journal_reference(b'<p>Official Journal C 202 , 07/06/2016 P. 0047 - 0200</p><p>Consolidated version of the Treaty</p>')
+    assert oj == dict(series="C", issue="202", year="2016", pages="47")
+
+
+def test_no_oj_from_citations_or_annexes():
+    assert journal_reference(b'<p>Regulation (EU) 2016/679</p><p>OJ L 281, 23.11.1995, p. 31</p>') == {}
+    assert journal_reference(b'<ACT><BIB.INSTANCE/><ANNEX><BIB.INSTANCE><DOCUMENT.REF><COLL>L</COLL><YEAR>2000</YEAR></DOCUMENT.REF><PAGE.FIRST>9</PAGE.FIRST></BIB.INSTANCE></ANNEX></ACT>') == {}
+
+
+def test_missing_page_is_explicit_and_not_assumed_one():
+    result = export_entry(doc("32016R0679", "Regulation (EU) 2016/679"), {}, "European Union")
+    assert result["warnings"] and result["bibtex"].startswith("% ")
+    assert "pages =" not in result["bibtex"]
+
+
+def test_new_oj_has_no_invented_issue_or_page():
+    oj = journal_reference(b'<p>OJ L, 2024/1689, 12.7.2024</p>')
+    result = export_entry(doc("32024R1689", "Regulation (EU) 2024/1689"), {}, "European Union", journal=oj)
+    assert not result["warnings"]
+    assert "pages =" not in result["bibtex"] and "issue =" not in result["bibtex"]
+    assert "2024/1689" in result["bibtex"]
+
+
+def test_uk_neutral_and_tex_escaping():
+    result = export_entry(doc("ewca/civ/2017/121", "A & B_#% {Ltd}", "judgment"), {}, "United Kingdom")
+    assert "number = {[2017] EWCA Civ 121}" in result["bibtex"]
+    assert r"A \& B\_\#\% \{Ltd\}" in result["bibtex"]
+    assert export_entry(doc("ukhl/1990/1", "Old case", "judgment"), {}, "United Kingdom") is None
+
+
+def test_uk_primary_and_secondary():
+    primary = export_entry(doc("ukpga/2018/12", "Data Protection Act 2018"), {}, "United Kingdom")["bibtex"]
+    assert "title = {{Data Protection Act}}" in primary and "date = {2018}" in primary
+    secondary = export_entry(doc("uksi/2017/172", "Gender Pay Gap Regulations 2017"), {}, "United Kingdom")["bibtex"]
+    assert "entrysubtype = {secondary}" in secondary and "number = {SI 2017/172}" in secondary
+
+
+def test_eu_joined_cases_and_unsupported_jurisdiction():
+    case = doc("62018CJ0311", "A v B (Joined Cases C-311/18 and C-312/18)", "judgment", ecli="ECLI:EU:C:2020:559")
+    bib = export_entry(case, {}, "European Union")["bibtex"]
+    assert "number = {C-311/18 and C-312/18}" in bib
+    assert "ecli = {ECLI:EU:C:2020:559}" in bib
+    assert export_entry(case, {}, "France") is None
+    assert export_entry(doc("guidance", "Guide", "guidance"), {}, "United Kingdom") is None
+
+
+def test_zip_reads_instance_not_wrapper():
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("wrapper.xml", '<PUBLICATION><BIB.OJ><COLL>L</COLL></BIB.OJ></PUBLICATION>')
+        z.writestr("act.xml", '<ACT><BIB.INSTANCE><DOCUMENT.REF><COLL>L</COLL><NO.OJ>119</NO.OJ><YEAR>2016</YEAR></DOCUMENT.REF><PAGE.FIRST>1</PAGE.FIRST></BIB.INSTANCE></ACT>')
+    assert journal_reference(buf.getvalue())["pages"] == "1"
+
+
+def test_consolidation_exports_original():
+    rows = {"02016R0679-20250101": doc("02016R0679-20250101", "Consolidated", source="eu-legislation"),
+            "32016R0679": doc("32016R0679", "Regulation (EU) 2016/679", source="eu-legislation")}
+    class Cat:
+        def get_document(self, sid): return rows.get(sid)
+    class Facade:
+        @contextmanager
+        def _open(self): yield Cat(), None, None
+        def _doc_bucket(self, source, court): return "European Union"
+    result = document_biblatex(Facade(), "02016R0679-20250101")
+    assert result["stable_id"] == "32016R0679"
+    assert "date = {2016}" in result["bibtex"]
+    del rows["32016R0679"]
+    assert document_biblatex(Facade(), "02016R0679-20250101")["error"]
+
+
+def test_eurlex_fulltext_masthead_table():
+    raw = b'''<table><tr><td>4.5.2016</td><td>EN</td><td>Official Journal of the European Union</td><td>L 119/1</td></tr></table><p>REGULATION (EU) 2016/679</p><p>OJ L 281, 23.11.1995, p. 31</p>'''
+    assert journal_reference(raw) == dict(year="2016", series="L", issue="119", pages="1")
+
+
+def test_annex_instance_cannot_replace_missing_masthead():
+    assert journal_reference(b'<ACT><ANNEX><BIB.INSTANCE><DOCUMENT.REF><COLL>L</COLL><YEAR>2000</YEAR></DOCUMENT.REF><PAGE.FIRST>9</PAGE.FIRST></BIB.INSTANCE></ANNEX></ACT>') == {}
+
+
+def test_modern_formex_does_not_export_document_page_one_as_oj_page():
+    raw = b'<ACT><BIB.INSTANCE><DOCUMENT.REF><COLL>L</COLL><NO.OJ>202401689</NO.OJ><YEAR>2024</YEAR></DOCUMENT.REF><PAGE.FIRST>1</PAGE.FIRST></BIB.INSTANCE></ACT>'
+    oj = journal_reference(raw)
+    assert oj["eid"] == "2024/1689"
+    assert "pages" not in oj and "issue" not in oj
+
+
+def test_regulator_decision_slug_is_not_a_neutral_citation():
+    assert export_entry(doc("ico/2024/123", "A regulatory decision", "decision"), {}, "United Kingdom") is None
