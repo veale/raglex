@@ -6,7 +6,9 @@ case numbers or ECLIs, and EU legislation. Other material has no bibliography bu
 The read-only `/api/document-biblatex?id=…` endpoint returns the same entry and warnings.
 
 Entries use biblatex-oscola's `jurisdiction` and `legislation` types and `gb`/`eu`
-keywords. Titles protect capitalisation and escape TeX characters. The EEA relevance
+keywords. Every entry includes a `url`: the stored source landing page when present,
+otherwise an official EUR-Lex, legislation.gov.uk or Find Case Law link derived
+from its identifier. Consolidations use the original act’s URL. Titles protect capitalisation and escape TeX characters. The EEA relevance
 footnote is omitted. UK statutes put the year in `date` rather than repeat it in the
 title. UK cases export neutral citations only; database identifiers before 2001 are
 excluded. This is not a law-report matching feature.

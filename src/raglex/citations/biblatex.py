@@ -9,6 +9,7 @@ import io
 from pathlib import Path
 import re
 import zipfile
+from urllib.parse import quote
 
 from .courts import COURT_ISSUED, lookup
 from .oscola import _celex_case_no, _clean_eu_title, _eu_case_celex
@@ -179,12 +180,25 @@ def export_entry(doc: dict, meta: dict, jurisdiction: str, *, journal: dict | No
             return None
     else:
         return None
+    url = doc.get("landing_url") or meta.get("bailii_url")
+    if not url:
+        if jurisdiction == "European Union":
+            celex = _eu_case_celex(doc, meta) if kind != "legislation" else sid
+            identifier = f"CELEX:{celex}" if celex else str(doc.get("ecli") or sid)
+            url = f"https://eur-lex.europa.eu/legal-content/EN/TXT/?uri={identifier}"
+        elif kind == "legislation":
+            url = f"https://www.legislation.gov.uk/{sid}"
+        else:
+            url = f"https://caselaw.nationalarchives.gov.uk/{sid}"
+    # biblatex treats URL fields verbatim. TeX-escaping &, _ or % changes the
+    # address; only encode characters that cannot safely occur in a braced value.
+    fields["url"] = quote(str(url), safe=":/?#[]@!$&'()*+,;=%~")
     if year:
         fields.setdefault("date", year)
     key = "raglex-" + re.sub(r"[^A-Za-z0-9:-]+", "-", sid).strip("-")
     entrytype = "legislation" if kind == "legislation" else "jurisdiction"
     bib = f"@{entrytype}{{{key},\n" + "".join(
-        f"  {k} = {{{'{' + _escape(v) + '}' if k == 'title' else _escape(v)}}},\n"
+        f"  {k} = {{{'{' + _escape(v) + '}' if k == 'title' else v if k == 'url' else _escape(v)}}},\n"
         for k, v in fields.items() if v) + "}\n"
     # Comments travel with the clipboard, so incomplete data cannot silently look verified.
     bib = "".join(f"% {warning}\n" for warning in warnings) + bib

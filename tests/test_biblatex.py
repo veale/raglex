@@ -76,7 +76,7 @@ def test_zip_reads_instance_not_wrapper():
 
 def test_consolidation_exports_original():
     rows = {"02016R0679-20250101": doc("02016R0679-20250101", "Consolidated", source="eu-legislation"),
-            "32016R0679": doc("32016R0679", "Regulation (EU) 2016/679", source="eu-legislation")}
+            "32016R0679": doc("32016R0679", "Regulation (EU) 2016/679", source="eu-legislation", landing_url="https://eur-lex.europa.eu/eli/reg/2016/679/oj")}
     class Cat:
         def get_document(self, sid): return rows.get(sid)
     class Facade:
@@ -85,6 +85,7 @@ def test_consolidation_exports_original():
         def _doc_bucket(self, source, court): return "European Union"
     result = document_biblatex(Facade(), "02016R0679-20250101")
     assert result["stable_id"] == "32016R0679"
+    assert "url = {https://eur-lex.europa.eu/eli/reg/2016/679/oj}" in result["bibtex"]
     assert "date = {2016}" in result["bibtex"]
     del rows["32016R0679"]
     assert document_biblatex(Facade(), "02016R0679-20250101")["error"]
@@ -108,3 +109,24 @@ def test_modern_formex_does_not_export_document_page_one_as_oj_page():
 
 def test_regulator_decision_slug_is_not_a_neutral_citation():
     assert export_entry(doc("ico/2024/123", "A regulatory decision", "decision"), {}, "United Kingdom") is None
+
+
+def test_export_always_includes_source_url():
+    samples = [
+        (doc("ukpga/2018/12", "Data Protection Act 2018"), "United Kingdom",
+         "https://www.legislation.gov.uk/ukpga/2018/12"),
+        (doc("uksc/2021/12", "A v B", "judgment"), "United Kingdom",
+         "https://caselaw.nationalarchives.gov.uk/uksc/2021/12"),
+        (doc("32016R0679", "Regulation (EU) 2016/679"), "European Union",
+         "https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:32016R0679"),
+        (doc("ECLI:EU:C:2020:559", "A v B", "judgment"), "European Union",
+         "https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=ECLI:EU:C:2020:559"),
+    ]
+    for document, jurisdiction, expected in samples:
+        assert f"url = {{{expected}}}" in export_entry(document, {}, jurisdiction)["bibtex"]
+
+
+def test_stored_url_is_preserved_without_tex_escaping():
+    url = "https://www.bailii.org/case_name?x=some_value&y=10%20words#para_2"
+    result = export_entry(doc("ewca/civ/2017/121", "A v B", "judgment", landing_url=url), {}, "United Kingdom")
+    assert f"url = {{{url}}}" in result["bibtex"]
