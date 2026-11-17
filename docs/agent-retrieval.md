@@ -88,3 +88,21 @@ The existing `get_provision` tool also accepts a label list for already-resolved
 stable ids, with the same selection shape and text budgeting. It returns
 `read_target` provenance. Single-label behaviour remains unchanged. Missing-label
 help is shared once per authority rather than repeated for every failed selector.
+
+## Verified release
+
+Deployed as `raglex:agent-retrieval-20261117`, source revision
+`307f511f721734685a53ee50de174e93e1e4d4c5`. The full Python suite passed **3,228 tests,
+113 skipped**, with no failures. The routing unit test now mocks publisher resolution
+as intended; separate CELLAR failure tests retain source-error coverage.
+
+Direct dispatch through the deployed MCP server verified the exact GDPR selection:
+Article 6, Recital 41 and Recital 45 all returned `ok`, totalling 6,299 text characters.
+A single `lookup_many` call also returned UK DPA Sections 10 and 45 (5,405 characters),
+while its intentional GDPR Article 99999 miss remained independently `incomplete`.
+The registered server advertises 20 tools, including `lookup_many`.
+
+Clients that cached the previous tool definitions must refresh/reconnect the RagLex
+connector. A stale string-only `pincite` schema can reject an array before it reaches
+the server and will not yet advertise `lookup_many`. Scalar calls still work with
+that old schema; this client-side validation is distinct from provision retrieval.
