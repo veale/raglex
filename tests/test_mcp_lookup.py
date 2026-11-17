@@ -207,7 +207,7 @@ def test_core_tools_are_first_class_and_maintenance_is_gated():
     for gated in ("harvest", "import_pdf_url", "create_watch", "set_settings",
                   "resolve_reference", "harvest_all_references"):
         assert gated not in names, f"{gated} leaked as a top-level tool"
-    assert len(names) < 20, f"core surface too large: {sorted(names)}"
+    assert len(names) <= 20, f"core surface too large: {sorted(names)}"
 
 
 # -- provision-scoped citers: the "who cites Article 15" workflow -------------

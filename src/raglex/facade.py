@@ -317,10 +317,10 @@ def _match_segment(segs, anchor: str) -> int:
 
     if not anchor or not segs:
         return -1
-    para = _re.search(r"para\.?\s*(\d+)|^\[?(\d+)\]?$", anchor.strip(), _re.IGNORECASE)
+    para = _re.search(r"para\.?\s*(\d+(?:\.\d+)*[a-z]{0,3})|^\[?(\d+(?:\.\d+)*[a-z]{0,3})\]?$", anchor.strip(), _re.IGNORECASE)
     num = para and (para.group(1) or para.group(2))
     if num:
-        pat = _re.compile(rf"^(?:paras?\.?\s*|paragraph\s*|\[)?{num}(?![\w])", _re.I)
+        pat = _re.compile(rf"^(?:paras?\.?\s*|paragraph\s*|\[)?{_re.escape(num)}(?![\w.])", _re.I)
         for i, s in enumerate(segs):
             if pat.match((s.label or "").strip()):
                 return i
@@ -4744,10 +4744,11 @@ class Facade:
             return out
 
     # -- the agent's front door: resolve a citation, fetch it if we can, return it -----
-    def lookup(self, *, citation: str, pincite: str | None = None, context: int = 1,
-               cited_by: bool = True, similar: bool = True, autofetch: bool = True,
+    def lookup(self, *, citation: str, pincite: str | int | list[str | int] | None = None, context: int | None = None,
+               cited_by: bool | None = None, similar: bool | None = None, autofetch: bool = True,
                full: bool = False, original: bool = False,
-               outline_kind: str | None = None, as_at: str | None = None) -> dict:
+               outline_kind: str | None = None, as_at: str | None = None,
+               max_chars: int = 60000) -> dict:
         """Resolve a citation (or a stable_id) and return one self-contained answer.
 
         This is the retrieval front door — it folds fetching in as a silent fallback rather
@@ -4771,6 +4772,15 @@ class Facade:
         from .core.text import fold_citation
         from .resolve.matchers import first_candidate
 
+        from .provision_requests import normalize_pinpoints, validate_budget
+        pincite = normalize_pinpoints(pincite)
+        validate_budget(max_chars)
+        multiple = isinstance(pincite, list)
+        context = (0 if multiple else 1) if context is None else context
+        cited_by = not multiple if cited_by is None else cited_by
+        similar = not multiple if similar is None else similar
+        if isinstance(context, bool) or not isinstance(context, int) or not 0 <= context <= 5:
+            raise ValueError("context must be between 0 and 5")
         raw = (citation or "").strip()
         if not raw:
             return {"error": "empty citation"}
@@ -4867,7 +4877,7 @@ class Facade:
                 held_id, raw=raw, pincite=pincite, context=context,
                 cited_by=cited_by, similar=similar, fetched=fetched,
                 full=full, pincite_inferred=pincite_inferred,
-                outline_kind=outline_kind,
+                outline_kind=outline_kind, max_chars=max_chars,
             )
             if pit:
                 answer["point_in_time"] = pit
@@ -4991,17 +5001,31 @@ class Facade:
                 "outline_kind='article' (or 'recital', …) for one kind in full"),
         }
 
-    def _lookup_held(self, held_id: str, *, raw: str, pincite: str | None, context: int,
+    def _lookup_held(self, held_id: str, *, raw: str, pincite: str | list[str] | None, context: int,
                      cited_by: bool, similar: bool, fetched: bool, full: bool = False,
                      pincite_inferred: bool = False,
-                     outline_kind: str | None = None) -> dict:
+                     outline_kind: str | None = None, max_chars: int = 60000) -> dict:
         """Assemble the held-document answer for :meth:`lookup`."""
-        doc = self.get_document(held_id)
+        if isinstance(pincite, list) and not cited_by and not similar:
+            # Quoting chosen provisions should not build the authority's full
+            # citator/graph page. The caller explicitly did not request it.
+            with self._open() as (cat, _rs, _ts):
+                row = cat.get_document(held_id)
+                meta = _row_meta(row)
+                base = cat.consolidation_base_for(held_id) if row and row["doc_type"] == "legislation" else None
+                base_row = cat.get_document(base) if base else None
+                doc = {"document": dict(row) if row else {}, "oscola": _oscola_cite(row, meta) if row else None,
+                       "jurisdiction": self._doc_bucket(row["source"], row["court"]) if row else None,
+                       "court_label": self.court_label(row["court"], row["source"]) if row and row["court"] else None,
+                       "source_label": self.source_label(row["source"]) if row else None,
+                       "original_act": {"stable_id": base, "title": base_row["title"] if base_row else base} if base else None}
+        else:
+            doc = self.get_document(held_id)
         d = doc.get("document", {}) or {}
         out: dict = {
             "held": True, "fetched_now": fetched, "stable_id": held_id,
             "queried_as": raw,
-            "title": d.get("title"), "oscola": doc.get("oscola"),
+            "title": d.get("title"), "oscola": doc.get("oscola"), "url": d.get("landing_url"),
             "jurisdiction": doc.get("jurisdiction"), "court": doc.get("court_label"),
             "date": str(d.get("decision_date"))[:10] if d.get("decision_date") else None,
             "doc_type": d.get("doc_type"), "source": doc.get("source_label"),
@@ -5021,7 +5045,14 @@ class Facade:
         # text: the pincited passage (+ context scale), a capped full read, or — by
         # default — a short preview plus the structural outline, so the agent decides what
         # to pull rather than paying for the whole document up front.
-        if pincite:
+        if isinstance(pincite, list):
+            out["pincite"] = pincite
+            out.update(self.get_provisions(held_id, labels=pincite, context=context))
+            from .provision_requests import bound_passages
+            remaining = bound_passages(out, max_chars)
+            out["text_chars"] = max_chars - remaining
+            out["max_chars"] = max_chars
+        elif pincite:
             out["pincite"] = pincite
             if pincite_inferred:
                 out["pincite_inferred"] = True  # taken from the citation string itself
@@ -5105,8 +5136,29 @@ class Facade:
                 out["how_to_read"] = ("preview only — pass pincite='<label>' for one "
                                       "provision (with context 0/1/2), or full=true for the "
                                       "whole text")
+        from .provision_requests import provision_range
+        range_endpoints = provision_range(pincite) if isinstance(pincite, str) else None
+        if cited_by and range_endpoints and not range_endpoints[0].startswith(("[", "para ")):
+            out["citing"] = {"not_expanded": True,
+                             "note": "For legislative range citation counts, request each provision as a separate pincite label."}
+            cited_by = False
         if cited_by:
-            if pincite:
+            if isinstance(pincite, list):
+                out["citing"] = {"by_provision": []}
+                for label in pincite:
+                    endpoints = provision_range(label)
+                    if endpoints and not endpoints[0].startswith(("[", "para ")):
+                        out["citing"]["by_provision"].append({
+                            "provision": label, "not_expanded": True,
+                            "note": "Request each provision separately for citation counts."})
+                        continue
+                    cd = self.citing_documents(held_id, anchor=label, sort="pagerank", limit=3, snippets=False)
+                    out["citing"]["by_provision"].append({
+                        "provision": label, "total": cd.get("total"), "is_floor": True,
+                        "top": [{k: r.get(k) for k in ("stable_id", "title", "date")}
+                                for r in cd.get("results", [])],
+                        "browse": {"tool": "citing_documents", "args": {"target": held_id, "anchor": label}}})
+            elif pincite:
                 # PROVISION-SCOPED: who cites exactly this article/section — the thing an
                 # agent researching "cases on Article 15" actually wants, and a browse
                 # handle so it can page/filter/sort the rest without losing its place.
@@ -5246,6 +5298,70 @@ class Facade:
         want = (name or "").strip().lower()
         return [s for s in self._all_sources() if self._jurisdiction_of(s).lower() == want]
 
+    def get_provisions(self, stable_id: str, *, labels: list[str | int], context: int = 0) -> dict:
+        """Read one authority once and return independent, ordered provision results."""
+        from .provision_requests import normalize_pinpoints
+        labels = normalize_pinpoints(labels)
+        if isinstance(context, bool) or not isinstance(context, int) or not 0 <= context <= 5:
+            raise ValueError("context must be between 0 and 5")
+        with self._open() as (cat, _rs, ts):
+            doc = cat.get_document(stable_id)
+            error = None
+            text, segs = "", []
+            if doc is None or not doc["payload_hash"]:
+                error = "not found or no text"
+            elif _row_meta(doc).get("publication_withdrawn"):
+                error = "Publication withdrawn; document body unavailable"
+            else:
+                try:
+                    text = ts.get(doc["payload_hash"])
+                except OSError:
+                    error = "document body unavailable"
+                if not error and not text.strip():
+                    error = "document body unavailable"
+                if not error and _eu_error_body(doc["source"], text):
+                    error = "Stored EUR-Lex error page; document body unavailable; re-harvest required"
+                if not error:
+                    from .core.segmentation import recover_numbered_segments
+                    segs, _ = recover_numbered_segments(text, ts.get_segments(doc["payload_hash"]))
+            entries = []
+            inherited_cache = {}
+            for label in labels:
+                try:
+                    passage = ({"stable_id": stable_id, "error": error} if error else
+                               self._provision_from_segments(cat, ts, doc, text, segs, label=label,
+                                                             context=context, inherited_cache=inherited_cache))
+                    status = ("not_found" if passage.get("error") == "no matching segment" else
+                              "error" if passage.get("error") else
+                              "parent_only" if passage.get("anchor_exact") is False else "ok")
+                    entry = {"requested": label, "status": status, "passage": passage}
+                    if passage.get("error"):
+                        entry["error"] = passage.pop("error")
+                    entries.append(entry)
+                except Exception as exc:
+                    entries.append({"requested": label, "status": "error", "error": str(exc)})
+            common = {"stable_id": stable_id, "title": doc["title"] if doc else None,
+                      "url": doc["landing_url"] if doc else None,
+                      "oscola": _oscola_cite(doc, _row_meta(doc)) if doc else None}
+            for entry in entries:
+                passage = entry.get("passage", {})
+                help_keys = ("labels_sample", "label_count", "paragraph_labels", "hint")
+                if passage.get("labels_sample"):
+                    common.setdefault("label_help", {k: passage[k] for k in help_keys if k in passage})
+                    for key in help_keys:
+                        passage.pop(key, None)
+                for key in ("stable_id", "title", "oscola"):
+                    if passage.get(key) == common.get(key):
+                        passage.pop(key, None)
+            return {**{k:v for k,v in common.items() if v is not None}, "passages": entries,
+                    "text_available": not error and bool(text.strip()),
+                    "complete": all(e["status"] == "ok" for e in entries)}
+
+    def lookup_many(self, requests: list[dict], *, context: int = 0,
+                    autofetch: bool = False, max_chars: int = 60000) -> dict:
+        from .provision_requests import lookup_many
+        return lookup_many(self, requests, context=context, autofetch=autofetch, max_chars=max_chars)
+
     def get_provision(self, stable_id: str, *, label: str | None = None,
                       char_start: int | None = None, char_end: int | None = None,
                       context: int = 1) -> dict:
@@ -5272,133 +5388,148 @@ class Facade:
             from .core.segmentation import recover_numbered_segments
             segs, _synthesised = recover_numbered_segments(
                 text, ts.get_segments(doc["payload_hash"]))
-            idx = -1
-            if label:
-                idx = _match_segment(segs, label)
-            elif char_start is not None:
-                for i, s in enumerate(segs):
-                    if s.char_start <= char_start < s.char_end:
+            return self._provision_from_segments(cat, ts, doc, text, segs, label=label,
+                                                  char_start=char_start, char_end=char_end, context=context)
+
+    def _provision_from_segments(self, cat, ts, doc, text, segs, *, label=None,
+                                 char_start=None, char_end=None, context=1, inherited_cache=None):
+        from .provision_requests import provision_range
+        stable_id = doc["stable_id"]
+        if isinstance(context, bool) or not isinstance(context, int) or not 0 <= context <= 5:
+            raise ValueError("context must be between 0 and 5")
+        if not text.strip():
+            return {"stable_id": stable_id, "error": "document body unavailable"}
+        endpoints = provision_range(label) if label else None
+        idx = -1
+        if label:
+            idx = _match_segment(segs, label)
+        elif char_start is not None:
+            for i, s in enumerate(segs):
+                if s.char_start <= char_start < s.char_end:
+                    idx = i
+                    break
+            else:
+                # offset in a gap between segments → the last segment starting before it
+                for i in range(len(segs) - 1, -1, -1):
+                    if segs[i].char_start <= char_start:
                         idx = i
                         break
-                else:
-                    # offset in a gap between segments → the last segment starting before it
-                    for i in range(len(segs) - 1, -1, -1):
-                        if segs[i].char_start <= char_start:
-                            idx = i
-                            break
-            idx_end = idx
-            if label:
-                span = re.fullmatch(r"\s*\[(\d+)\]\s*[-–—]\s*\[(\d+)\]\s*", label)
-                if span:
-                    idx = _match_segment(segs, span[1])
-                    idx_end = _match_segment(segs, span[2])
-                    if idx_end < idx or idx_end < 0:
-                        idx = -1
-            if idx < 0 and label and re.match(r"^\s*recitals?\b", label, re.I):
-                inherited = self._inherited_recitals(
+        idx_end = idx
+        if endpoints:
+            idx = _match_segment(segs, endpoints[0])
+            idx_end = _match_segment(segs, endpoints[1])
+            if idx < 0 or idx_end < idx:
+                idx = -1
+        if idx < 0 and label and re.match(r"^\s*recitals?\b", label, re.I):
+            if inherited_cache is None:
+                inherited_cache = {}
+            if stable_id not in inherited_cache:
+                inherited_cache[stable_id] = self._inherited_recitals(
                     cat, ts, stable_id, include_citations=False)
-                if inherited:
-                    from types import SimpleNamespace
+            inherited = inherited_cache[stable_id]
+            if inherited:
+                from types import SimpleNamespace
 
-                    virtual_segments = [
-                        SimpleNamespace(**{
-                            key: segment[key]
-                            for key in ("label", "kind", "level",
-                                        "char_start", "char_end")
-                        })
-                        for segment in inherited["segments"]
-                    ]
-                    virtual_idx = _match_segment(virtual_segments, label)
-                    if virtual_idx >= 0:
-                        lo = max(0, virtual_idx - context)
-                        hi = min(
-                            len(virtual_segments), virtual_idx + context + 1)
-                        virtual_text = inherited["text"]
-                        return {
-                            "stable_id": stable_id,
-                            "title": doc["title"],
-                            "segments": [
-                                {
-                                    "label": segment.label,
-                                    "kind": segment.kind,
-                                    "level": segment.level,
-                                    "char_start": segment.char_start,
-                                    "char_end": segment.char_end,
-                                    "focus": i == virtual_idx,
-                                    "text": virtual_text[
-                                        segment.char_start:segment.char_end
-                                    ].strip(),
-                                    "inherited": True,
-                                }
-                                for i, segment in enumerate(
-                                    virtual_segments[lo:hi], start=lo)
-                            ],
-                            "path": ["Inherited unchanged recitals"],
-                            "inherited_recitals": {
-                                key: inherited[key]
-                                for key in (
-                                    "source_stable_id", "source_title",
-                                    "source_url", "base_stable_id",
-                                    "source_is_base_act", "unchanged", "virtual",
-                                    "note",
-                                )
-                            },
-                        }
-            if idx < 0 and segs:
-                missing = {"error": "no matching segment", "stable_id": stable_id,
-                           "requested": label, **_label_help(segs)}
-                if label and re.match(r"^\s*recitals?\b", label, re.I):
-                    if stable_id.startswith("european/"):
-                        missing["recitals"] = {
-                            "status": "not_held",
-                            "note": ("The assimilated-EU instrument's recitals are absent "
-                                     "from this source rendition; this is a corpus holding "
-                                     "gap, not a statement that the instrument has none."),
-                        }
-                    elif doc["doc_type"] == "legislation":
-                        missing["recitals"] = {"status": "not_part_of_instrument"}
-                return missing
-            if not segs:
-                if label:
-                    return {"error": "no matching segment", "stable_id": stable_id,
-                            "requested": label, "segmentation": "none"}
-                lo = max(0, (char_start or 0) - 400)
-                hi = min(len(text), (char_end if char_end is not None else
-                                    char_start if char_start is not None else len(text)) + 400)
-                return {"stable_id": stable_id, "title": doc["title"], "segments": [
-                    {"label": None, "kind": "block", "level": 0, "focus": True,
-                     "char_start": lo, "char_end": hi, "text": text[lo:hi]}], "path": []}
-            lo, hi = max(0, idx - context), min(len(segs), idx_end + context + 1)
-            out_segs = []
-            for i in range(lo, hi):
-                s = segs[i]
-                out_segs.append({
-                    "label": s.label, "kind": s.kind, "level": s.level,
-                    "char_start": s.char_start, "char_end": s.char_end,
-                    "focus": idx <= i <= idx_end, "text": text[s.char_start:s.char_end].strip(),
-                })
-            # ancestor path: nearest preceding segments of strictly shallower level
-            path: list[str] = []
-            level = segs[idx].level
-            for i in range(idx - 1, -1, -1):
-                if segs[i].level < level and segs[i].label:
-                    path.append(segs[i].label)
-                    level = segs[i].level
-                if level == 0:
-                    break
-            out = {"stable_id": stable_id, "title": doc["title"],
-                   "oscola": _oscola_cite(doc, _row_meta(doc)),
-                   "segments": out_segs, "path": list(reversed(path))}
-            note = _subdivision_note(label, segs[idx], text)
-            if note:
-                out["anchor_exact"] = False
-                out["anchor_note"] = note
-            provenance = _row_meta(doc).get("article_provenance") or {}
-            focused_label = re.match(r"Article\s+([^\s,]+)", segs[idx].label or "", re.I)
-            if focused_label:
-                evidence = provenance.get("Article " + focused_label[1])
-                if evidence:out["article_provenance"] = evidence
-            return out
+                virtual_segments = [
+                    SimpleNamespace(**{
+                        key: segment[key]
+                        for key in ("label", "kind", "level",
+                                    "char_start", "char_end")
+                    })
+                    for segment in inherited["segments"]
+                ]
+                virtual_idx = _match_segment(virtual_segments, endpoints[0] if endpoints else label)
+                virtual_end = _match_segment(virtual_segments, endpoints[1]) if endpoints else virtual_idx
+                if virtual_idx >= 0 and virtual_end >= virtual_idx:
+                    lo = max(0, virtual_idx - context)
+                    hi = min(
+                        len(virtual_segments), virtual_end + context + 1)
+                    virtual_text = inherited["text"]
+                    return {
+                        "stable_id": stable_id,
+                        "title": doc["title"],
+                        "segments": [
+                            {
+                                "label": segment.label,
+                                "kind": segment.kind,
+                                "level": segment.level,
+                                "char_start": segment.char_start,
+                                "char_end": segment.char_end,
+                                "focus": virtual_idx <= i <= virtual_end,
+                                "text": virtual_text[
+                                    segment.char_start:segment.char_end
+                                ].strip(),
+                                "inherited": True,
+                            }
+                            for i, segment in enumerate(
+                                virtual_segments[lo:hi], start=lo)
+                        ],
+                        "path": ["Inherited unchanged recitals"],
+                        "inherited_recitals": {
+                            key: inherited[key]
+                            for key in (
+                                "source_stable_id", "source_title",
+                                "source_url", "base_stable_id",
+                                "source_is_base_act", "unchanged", "virtual",
+                                "note",
+                            )
+                        },
+                    }
+        if idx < 0 and segs:
+            missing = {"error": "no matching segment", "stable_id": stable_id,
+                       "requested": label, **_label_help(segs)}
+            if label and re.match(r"^\s*recitals?\b", label, re.I):
+                if stable_id.startswith("european/"):
+                    missing["recitals"] = {
+                        "status": "not_held",
+                        "note": ("The assimilated-EU instrument's recitals are absent "
+                                 "from this source rendition; this is a corpus holding "
+                                 "gap, not a statement that the instrument has none."),
+                    }
+                elif doc["doc_type"] == "legislation":
+                    missing["recitals"] = {"status": "not_part_of_instrument"}
+            return missing
+        if not segs:
+            if label:
+                return {"error": "no matching segment", "stable_id": stable_id,
+                        "requested": label, "segmentation": "none"}
+            lo = max(0, (char_start or 0) - 400)
+            hi = min(len(text), (char_end if char_end is not None else
+                                char_start if char_start is not None else len(text)) + 400)
+            return {"stable_id": stable_id, "title": doc["title"], "segments": [
+                {"label": None, "kind": "block", "level": 0, "focus": True,
+                 "char_start": lo, "char_end": hi, "text": text[lo:hi]}], "path": []}
+        lo, hi = max(0, idx - context), min(len(segs), idx_end + context + 1)
+        out_segs = []
+        for i in range(lo, hi):
+            s = segs[i]
+            out_segs.append({
+                "label": s.label, "kind": s.kind, "level": s.level,
+                "char_start": s.char_start, "char_end": s.char_end,
+                "focus": idx <= i <= idx_end, "text": text[s.char_start:s.char_end].strip(),
+            })
+        # ancestor path: nearest preceding segments of strictly shallower level
+        path: list[str] = []
+        level = segs[idx].level
+        for i in range(idx - 1, -1, -1):
+            if segs[i].level < level and segs[i].label:
+                path.append(segs[i].label)
+                level = segs[i].level
+            if level == 0:
+                break
+        out = {"stable_id": stable_id, "title": doc["title"],
+               "oscola": _oscola_cite(doc, _row_meta(doc)),
+               "segments": out_segs, "path": list(reversed(path))}
+        note = _subdivision_note(label, segs[idx], text)
+        if note:
+            out["anchor_exact"] = False
+            out["anchor_note"] = note
+        provenance = _row_meta(doc).get("article_provenance") or {}
+        focused_label = re.match(r"Article\s+([^\s,]+)", segs[idx].label or "", re.I)
+        if focused_label:
+            evidence = provenance.get("Article " + focused_label[1])
+            if evidence:out["article_provenance"] = evidence
+        return out
 
     def decide_suggestions(self, *, items: list[dict]) -> dict:
         """Bulk tick/cross over near-miss suggestions — each item

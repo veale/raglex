@@ -96,12 +96,17 @@ def test_harvest_reference_routes_or_errors_cleanly():
     assert "error" in res and "upload" in res["error"]
 
 
-def test_targeted_harvest_covers_cjeu_and_nl_ecli():
+def test_targeted_harvest_covers_cjeu_and_nl_ecli(monkeypatch):
     """The targeted-harvest registry now builds fetchers for CJEU case CELEX and
     Dutch ECLI (network-free: just check a real adapter is constructed)."""
     from raglex.facade import _TARGETED_HARVEST
     from raglex.adapters.eu_cellar import CJEUCaseAdapter
+    import raglex.adapters.eu_cellar as cellar
 
+    # This verifies routing, not publisher availability. Resolution and transient
+    # CELLAR failures have their own tests; a bot wall must not break this unit test.
+    monkeypatch.setattr(cellar, "resolve_case_celex",
+                        lambda celex, **kw: "62018CJ0511" if celex == "62018CJ0511" else None)
     cjeu = _TARGETED_HARVEST["eu-cellar"]("62018CJ0511")
     assert isinstance(cjeu, CJEUCaseAdapter) and cjeu.celex == "62018CJ0511"
     nl = _TARGETED_HARVEST["nl-rechtspraak"]("ECLI:NL:HR:2021:1234")

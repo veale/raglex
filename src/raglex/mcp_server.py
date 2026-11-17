@@ -20,6 +20,8 @@ from __future__ import annotations
 
 from typing import Optional
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
@@ -31,8 +33,21 @@ from .facade import Facade
 PinpointArg = str | int | list[str | int] | None
 
 
+
+class LookupRequest(BaseModel):
+    """One authority and its independent provision selection."""
+    model_config = ConfigDict(extra="forbid")
+    citation: str = Field(description="Authority citation, act name or stable_id, e.g. GDPR or ukpga/2018/12")
+    pincite: PinpointArg = Field(default=None, description="One provision or a list of separate labels; explicit range strings such as Articles 6-8 are inclusive")
+    context: int | None = Field(default=None, ge=0, le=5, description="Override the batch's neighbouring-segment count")
+    original: bool = Field(default=False, description="Read the original act instead of its current held consolidation")
+    as_at: str | None = Field(default=None, description="Read UK legislation as at YYYY-MM-DD; unavailable versions are explicitly flagged")
+
 def _pinpoint_arg(value: PinpointArg) -> str | None:
-    """Undo JSON's eager reading of a conventional ``[31]`` paragraph pinpoint.
+    """Legacy paragraph-array handling for the singular citing_documents anchor.
+
+    Lookup pincite/label lists use selection semantics instead. Undo JSON's
+    eager reading of a conventional ``[31]`` paragraph pinpoint.
 
     Some MCP clients parse a string-looking bracket form into the JSON array ``[31]``
     before validating the tool schema. Accepting that wire shape keeps the documented
@@ -72,7 +87,10 @@ _INSTRUCTIONS = (
     "• PINPOINT + CITERS IN ONE STEP. lookup('Article 15 GDPR') resolves the GDPR, quotes "
     "Article 15, AND returns the documents that cite THAT article (not the whole "
     "regulation), with jurisdiction/kind facets. You can also pass pincite='Article 15' "
-    "explicitly. To browse/filter/sort that citer list, call citing_documents(target, "
+    "explicitly. For separate provisions pass pincite=['Article 6', 'Recital 41', 'Recital 45']; "
+    "for multiple authorities use lookup_many(requests=[{citation: 'GDPR', pincite: ['Article 6']}, …]). "
+    "Pincite lists are selections; a range must be one explicit string, e.g. 'Articles 6-8'. "
+    "To browse/filter/sort that citer list, call citing_documents(target, "
     "anchor='Article 15', sort=…, jurisdiction=…) — it is stateless and re-callable, so it "
     "IS your results list to return to.\n"
     "• SILENT FETCH. An authority merely new to the corpus is fetched from its source "
@@ -297,12 +315,23 @@ def build_server(config: Config | None = None) -> MCPServer:
         return facade.jurisdictions()
 
     @mcp.tool(annotations=_FETCHING)
-    def lookup(citation: str, pincite: PinpointArg = None, context: int = 1,
-               full: bool = False, cited_by: bool = True, similar: bool = True,
+    def lookup(citation: str, pincite: PinpointArg = None, context: Optional[int] = None,
+               full: bool = False, cited_by: Optional[bool] = None, similar: Optional[bool] = None,
                autofetch: bool = True, original: bool = False,
-               outline_kind: Optional[str] = None, as_at: Optional[str] = None) -> dict:
+               outline_kind: Optional[str] = None, as_at: Optional[str] = None,
+               max_chars: int = 60000) -> dict:
         """Resolve a CITATION, a statute-by-name, or a stable_id and return one
         self-contained answer. This is the front door — start here.
+
+        MULTIPLE SEPARATE PROVISIONS: pincite=["Article 6", "Recital 41", "Recital 45"]
+        returns ordered ``passages``, each with requested label, status and its quote.
+        A list NEVER means a range, even when it has two items. Write a range as one
+        string: "Articles 6-8", "Recitals 41-45" or "[31]-[34]". Missing endpoints and
+        missing provisions are errors, not a fallback to a nearby section.
+        For lists, context defaults to 0 and cited_by/similar to false (scalar calls keep context=1 and true defaults).
+        max_chars is a shared text budget for the selection (default 60,000); whole
+        passages that do not fit are explicitly marked omitted, never silently clipped.
+        Use lookup_many for provisions from several authorities in one round trip.
 
         PINPOINT A PROVISION + WHO CITES IT. If the citation names a provision
         ("Article 15 GDPR", "Article 17 of Regulation 2016/679", "s. 45 of the DPA 2018"),
@@ -339,9 +368,37 @@ def build_server(config: Config | None = None) -> MCPServer:
         CourtListener, a UK case/act, an EU/ECHR item) is fetched and returned. Only when it
         can't be fetched do you get an external LII/BAILII URL to read yourself. You rarely
         need to harvest by hand."""
-        return facade.lookup(citation=citation, pincite=_pinpoint_arg(pincite), context=context, full=full,
+        return facade.lookup(citation=citation, pincite=pincite, context=context, full=full,
                              cited_by=cited_by, similar=similar, autofetch=autofetch,
-                             original=original, outline_kind=outline_kind, as_at=as_at)
+                             original=original, outline_kind=outline_kind, as_at=as_at, max_chars=max_chars)
+
+    @mcp.tool(annotations=_FETCHING)
+    def lookup_many(requests: list[LookupRequest], context: int = 0,
+                    autofetch: bool = False, max_chars: int = 60000) -> dict:
+        """Retrieve provisions from SEVERAL known authorities in one round trip.
+
+        Example: requests=[
+          {"citation":"GDPR", "pincite":["Article 6","Recital 41","Recital 45"]},
+          {"citation":"Data Protection Act 2018", "pincite":["Section 10"]}
+        ]. Each request can override context, original, or as_at. Scalar pincites,
+        paragraph numbers and explicit inclusive range strings also work.
+
+        Resolves each authority once and reads its text once per selection. Replies
+        retain request order and request_index, with independent per-authority and
+        per-provision statuses. One miss or source failure does not erase successes.
+        Context defaults to 0; cited-by and similar expansions are omitted. Autofetch
+        defaults to false so a batch of held provisions does not turn into many network
+        harvests; opt in to fetch missing authorities. Omit pincite for a short preview.
+
+        At most 20 authority requests / 50 provision selectors. max_chars is the shared
+        quoted-text budget (2,000–120,000; default 60,000), excluding metadata. Complete
+        passages that do not fit are marked omitted with their required size and
+        segment offsets; they are never cut mid-quotation. Retry separately, increase
+        the budget or use get_document_body with an offset/limit for very large units.
+        complete=false includes any missing, parent-only or omitted provision.
+        """
+        return facade.lookup_many([r.model_dump(exclude_none=True) for r in requests],
+                                  context=context, autofetch=autofetch, max_chars=max_chars)
 
     @mcp.tool(annotations=_READ_ONLY)
     def citing_documents(target: str | list[str], anchor: PinpointArg = None,
@@ -476,9 +533,9 @@ def build_server(config: Config | None = None) -> MCPServer:
         return result
 
     @mcp.tool(annotations=_READ_ONLY)
-    def get_provision(stable_id: str, label: Optional[str] = None,
-                      char_start: Optional[int] = None, context: int = 1,
-                      original: bool = False) -> dict:
+    def get_provision(stable_id: str, label: PinpointArg = None,
+                      char_start: Optional[int] = None, context: Optional[int] = None,
+                      original: bool = False, max_chars: int = 60000) -> dict:
         """ONE provision/paragraph of a document by its citable label ("Article 17",
         "Recital 47", "s. 45", "[42]") — or by char offset — with N context segments
         either side and the heading breadcrumb. A recital requested from a consolidation
@@ -486,14 +543,30 @@ def build_server(config: Config | None = None) -> MCPServer:
         provenance. Prefer this over get_document_body when you need to quote a single
         provision exactly: it's pinpoint-accurate and token-cheap.
 
+        A label list selects separate provisions in order (including mixed articles
+        and recitals), reading the document once. Lists return passages with individual
+        statuses; explicit range strings such as "Articles 6-8" are inclusive. For
+        multiple laws, prefer lookup_many. max_chars bounds list text without clipping.
+
         Judgments do not agree on how they label paragraphs ("para 27" in one, "161." in
         another, "[42]" in a third), so pass a BARE INTEGER — ``label='161'`` — and it
         resolves against whatever convention that document uses. A miss returns the
         document's own convention and a sample spread across it, not its opening
         headers."""
+        from .provision_requests import normalize_pinpoints, bound_passages, validate_budget
+        label = normalize_pinpoints(label)
+        context = (0 if isinstance(label, list) else 1) if context is None else context
         target = facade.canonical_read_target(stable_id, original=original)
-        result = facade.get_provision(
-            target["stable_id"], label=label, char_start=char_start, context=context)
+        if isinstance(label, list):
+            if char_start is not None:
+                raise ValueError("choose a label selection or char_start, not both")
+            validate_budget(max_chars)
+            result = facade.get_provisions(target["stable_id"], labels=label, context=context)
+            remaining = bound_passages(result, max_chars)
+            result.update(text_chars=max_chars-remaining, max_chars=max_chars)
+        else:
+            result = facade.get_provision(
+                target["stable_id"], label=label, char_start=char_start, context=context)
         result["read_target"] = target
         return result
 
