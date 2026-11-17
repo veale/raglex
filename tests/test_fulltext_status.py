@@ -58,3 +58,12 @@ def test_build_and_measure_jobs_cannot_duplicate_while_pending():
     pool = [{"kind":"build-fts","job_id":"one","status":"queued", "params_json":'{"sources":["fr-dila"]}'}]
     assert manager._dedup_hit("build-fts", {"sources":["fr-dila"]}, pool)["job_id"] == "one"
     assert manager._dedup_hit("build-fts", {"sources":["eu-cellar"]}, pool) is None
+
+
+def test_distinct_source_builds_wait_without_being_deduplicated():
+    from raglex.jobs import JobManager
+    manager = object.__new__(JobManager)
+    pool = [{"kind":"build-fts","job_id":"one","status":"running", "params_json":'{"sources":["fr-dila"]}'}]
+    params = {"sources":["eu-cellar"]}
+    assert manager._dedup_hit("build-fts", params, pool) is None
+    assert manager._blocked_by_running("build-fts", params, pool)

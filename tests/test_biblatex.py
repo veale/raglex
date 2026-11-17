@@ -130,3 +130,12 @@ def test_stored_url_is_preserved_without_tex_escaping():
     url = "https://www.bailii.org/case_name?x=some_value&y=10%20words#para_2"
     result = export_entry(doc("ewca/civ/2017/121", "A v B", "judgment", landing_url=url), {}, "United Kingdom")
     assert f"url = {{{url}}}" in result["bibtex"]
+
+
+def test_modern_formex_no_doc_oj_identifier_from_live_ai_act():
+    raw = b'<ACT><BIB.INSTANCE><DOCUMENT.REF><COLL>L</COLL><NO.DOC FORMAT="YN" TYPE="OJ"><YEAR>2024</YEAR><NO.CURRENT>1689</NO.CURRENT></NO.DOC></DOCUMENT.REF><PAGE.FIRST>1</PAGE.FIRST><PAGE.LAST>123</PAGE.LAST></BIB.INSTANCE></ACT>'
+    oj = journal_reference(raw)
+    result = export_entry(doc("32024R1689", "Regulation (EU) 2024/1689"), {}, "European Union", journal=oj)
+    assert oj["eid"] == "2024/1689"
+    assert not result["warnings"] and "pages =" not in result["bibtex"]
+    assert "journaltitle = {OJ L, 2024/1689}" in result["bibtex"]

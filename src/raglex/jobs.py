@@ -721,6 +721,11 @@ class JobManager:
     def _blocked_by_running(self, kind: str, params: dict, running) -> bool:
         """Whether a queued job of ``kind`` must keep waiting because a RUNNING job would
         conflict with it (scan-scope overlap, singleton, or same-params dedup)."""
+        # Concurrent GIN builds evict each other's buffers and can make a single
+        # insert exceed the request timeout. Keep source jobs queued, not deduped
+        # away, while one index writer runs alongside harvesting and readers.
+        if kind == "build-fts" and any(j["kind"] == "build-fts" for j in running):
+            return True
         if any(_scan_conflict(kind, params, j) for j in running):
             return True
         if any(_source_conflict(kind, params, j) for j in running):
@@ -758,8 +763,9 @@ class JobManager:
             root = root_job_id or job_id
             if policy == "checkpoint":
                 params["_resume_run_id"] = root
-            at_capacity = (self._slots_used(running) >= self._max_concurrent()
-                           and kind not in QUEUE_EXEMPT_KINDS)
+            at_capacity = ((self._slots_used(running) >= self._max_concurrent()
+                            and kind not in QUEUE_EXEMPT_KINDS)
+                           or (kind == "build-fts" and any(j["kind"] == "build-fts" for j in running)))
             status = "queued" if (queue or at_capacity or not job_window_open(kind, params, cat)) else "running"
             cat.create_job(job_id, kind, label, params, origin=self.origin,
                            root_job_id=root, resumed_from=resumed_from,

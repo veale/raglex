@@ -4796,7 +4796,9 @@ class Facade:
             fc = first_candidate(raw)
             cand = fc.value if fc else None
         with self._open() as (cat, _rs, _ts):
-            held_id = cat.find_document_id(cand) if cand else None
+            decision_year = re.search(r"\b(?:19|20)\d{2}\b", raw) if cand and cand.startswith("fr:pourvoi:") else None
+            held_id = (cat.find_document_id(cand, decision_year=decision_year[0])
+                       if decision_year else cat.find_document_id(cand) if cand else None)
             if held_id is None:
                 # Maybe the agent passed a stable_id straight through.  Do not require
                 # slash/colon punctuation: dated consolidated CELEX ids are canonical

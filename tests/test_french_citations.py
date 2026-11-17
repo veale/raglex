@@ -278,7 +278,7 @@ def test_dila_internal_number_does_not_hide_title_pourvoi(tmp_path):
         cat.upsert_document(Record(source="fr-dila", stable_id="ECLI:FR:CCASS:2025:SO00668",
                                    doc_type=DocType.JUDGMENT, title=title,
                                    extra={"fond":"CASS","number":"52500668"}))
-        assert cat.find_document_id("fr:pourvoi:23-19.022") == "ECLI:FR:CCASS:2025:SO00668"
+        assert cat.find_document_id("fr:pourvoi:23-19.022", decision_year="2025") == "ECLI:FR:CCASS:2025:SO00668"
         assert cat.find_document_id("fr:pourvoi:23-19.02") is None
 
 

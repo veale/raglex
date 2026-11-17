@@ -52,6 +52,15 @@ def journal_reference(raw: bytes) -> dict:
         ref = instance.find("DOCUMENT.REF")
         if ref is None:
             return {}
+        modern = ref.find("NO.DOC[@TYPE='OJ']")
+        if modern is not None:
+            year = modern.findtext("YEAR", "").strip()
+            number = modern.findtext("NO.CURRENT", "").strip()
+            series = ref.findtext("COLL", "").strip()
+            if year.isdigit() and number.isdigit() and series in {"L", "C"}:
+                eid = f"{year}/{int(number)}"
+                return {"year": year, "series": series, "eid": eid,
+                        "reference": f"OJ {series}, {eid}"}
         out = {field: ref.findtext(tag, "").strip() for field, tag in
                (("series", "COLL"), ("issue", "NO.OJ"), ("year", "YEAR"))}
         page = instance.findtext("PAGE.FIRST")

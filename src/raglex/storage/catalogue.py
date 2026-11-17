@@ -3930,7 +3930,7 @@ class Catalogue:
         return [dict(r) for r in rows]
 
     # -- entity resolution (§5b) -------------------------------------------
-    def find_document_id(self, candidate: str) -> str | None:
+    def find_document_id(self, candidate: str, *, decision_year: str | None = None) -> str | None:
         """Confirm a candidate exists as a node, by stable_id, ECLI, or an alias
         (e.g. a CELEX → ECLI mapping, so "C-311/18" resolves to its ECLI-keyed
         judgment). The invariant: a *resolved* edge points at a real document (§5b)."""
@@ -3948,18 +3948,20 @@ class Catalogue:
                 (alias_dst, alias_dst),
             ).fetchone()
             return row["stable_id"] if row else None
-        if candidate.startswith("fr:pourvoi:"):
+        if candidate.startswith("fr:pourvoi:") and decision_year and re.fullmatch(r"(?:19|20)\d{2}", decision_year):
             from ..citations.french import cassation_numbers
             docket = candidate.removeprefix("fr:pourvoi:")
             if cassation_numbers(docket) == [docket]:
                 # Legacy DILA imports indexed NUMERO, sometimes an internal id,
                 # rather than the docket printed in TITRE. Never guess if more
-                # than one decision shares the requested pourvoi.
+                # than one decision shares the requested pourvoi. The cited judgment
+                # year bounds the primary-key range; a whole-source title scan
+                # can time out under index-building I/O and is never a lookup path.
                 rows = self.conn.execute(
                     "SELECT stable_id,title,meta_json FROM documents "
                     "WHERE source IN ('fr-dila','fr-judilibre') "
-                    "AND stable_id LIKE 'ECLI:FR:CCASS:%' AND title LIKE ? LIMIT 3",
-                    (f"%{docket}%",)).fetchall()
+                    "AND stable_id >= ? AND stable_id < ? AND title LIKE ? LIMIT 3",
+                    (f"ECLI:FR:CCASS:{decision_year}:", f"ECLI:FR:CCASS:{int(decision_year) + 1}:", f"%{docket}%"),).fetchall()
                 exact = [r["stable_id"] for r in rows if docket in cassation_numbers(r["title"])]
                 if len(exact) == 1:
                     return exact[0]
