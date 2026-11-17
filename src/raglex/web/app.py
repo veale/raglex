@@ -831,6 +831,14 @@ def create_app(config: Config | None = None) -> FastAPI:
         return facade.set_freetext_scope(
             sources=(payload or {}).get("sources"), note=(payload or {}).get("note"))
 
+    @app.post("/jobs/queue-fulltext")
+    def job_queue_fulltext_ep() -> dict:
+        return _start_job("queue-fulltext", "Reconcile full-text coverage for all selected sources")
+
+    @app.post("/jobs/measure-fts-coverage")
+    def job_measure_fts_coverage_ep() -> dict:
+        return _start_job("measure-fts-coverage", "Measure full-text coverage")
+
     @app.post("/jobs/build-fts")
     def job_build_fts_ep(payload: dict = Body(default={})) -> dict:
         """Build (or extend) the free-text index. Resumable — an already-indexed
