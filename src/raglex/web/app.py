@@ -807,11 +807,16 @@ def create_app(config: Config | None = None) -> FastAPI:
         return facade.freetext_cites_filter(ids=(payload or {}).get("ids") or [],
                                             target=(payload or {}).get("target") or "")
 
+    @app.get("/freetext/progress")
+    def freetext_progress_ep() -> dict:
+        from ..fulltext.status import progress
+        return progress(facade)
+
     @app.get("/freetext/coverage")
     def freetext_coverage_ep() -> dict:
         """What the free-text index currently covers, by jurisdiction — for the note
         under the search box. Cheap: it walks the index, not the corpus."""
-        return facade._cached("fts-ui-coverage", 600, facade.freetext_index_summary,
+        return facade._cached("fts-ui-coverage", 60, facade.freetext_index_summary,
                               placeholder={"warming": True, "jurisdictions": [],
                                            "documents": None})
 

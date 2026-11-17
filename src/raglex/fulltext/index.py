@@ -391,11 +391,13 @@ def build(cat, ts, *, sources: list[str] | None = None, limit: int | None = 1_00
     """Walk source/ID keysets; index-state probes never leave the current batch.
 
     A corpus-wide DISTINCT body/headings join both exploded its intermediate rows
-    and timed out before progress. Completed documents are excluded in SQL so a
-    bounded resumed run also advances beyond the first million documents.
+    and timed out before progress. Index-state probes run only after a bounded source/ID page is selected.
+    Filtering missing rows before LIMIT forced PostgreSQL to inspect an entire
+    mostly-indexed source before it could return an empty page, timing out the
+    Netherlands reconciliation. Completed rows do not consume the build limit.
     """
     st = {"scanned": 0, "indexed": 0, "headings_only": 0, "parts": 0,
-          "skipped": 0, "unreadable": 0, "chars": 0, "errors": 0}
+          "skipped": 0, "examined": 0, "unreadable": 0, "chars": 0, "errors": 0}
     if limit is not None and limit < 1:
         raise ValueError("limit must be positive or None")
     body = "EXISTS (SELECT 1 FROM doc_fts f WHERE f.doc_id=d.stable_id)"
@@ -408,19 +410,19 @@ def build(cat, ts, *, sources: list[str] | None = None, limit: int | None = 1_00
             if limit is not None and st["scanned"] >= limit:
                 return dict(st, limit_reached=True, complete=False)
             if on_progress:
-                on_progress(stage="selecting free-text index batch", done=st["scanned"],
+                on_progress(stage="selecting free-text index batch", done=st["examined"],
                             item=f"{source or 'all sources'} after {after or 'start'}")
             where = "d.has_text=1 AND d.search_excluded=0 AND d.stable_id > ?"
             params = [after]
             if source:
                 where += " AND d.source=?"
                 params.append(source)
-            if not reindex:
-                where += f" AND NOT ({body} AND {headings})"
             size = min(500, limit-st["scanned"]) if limit is not None else 500
             rows = cat.conn.execute(
-                f"SELECT d.stable_id,d.payload_hash,d.title,{body} AS body_indexed "
-                f"FROM documents d WHERE {where} ORDER BY d.stable_id LIMIT ?",
+                f"SELECT d.stable_id,d.payload_hash,d.title,{body} AS body_indexed,"
+                f"{headings} AS headings_indexed FROM ("
+                f"SELECT stable_id,payload_hash,title FROM documents d WHERE {where} "
+                f"ORDER BY d.stable_id LIMIT ?) d ORDER BY d.stable_id",
                 params+[size]).fetchall()
             if not rows:
                 break
@@ -429,9 +431,13 @@ def build(cat, ts, *, sources: list[str] | None = None, limit: int | None = 1_00
                     return dict(st, cancelled=True, complete=False)
                 sid = row["stable_id"]
                 after = sid
+                st["examined"] += 1
+                if on_progress and (st["examined"] == 1 or st["examined"] % 100 == 0):
+                    on_progress(stage="building free-text index", done=st["examined"], item=sid)
+                if not reindex and row["body_indexed"] and row["headings_indexed"]:
+                    st["skipped"] += 1
+                    continue
                 st["scanned"] += 1
-                if on_progress and (st["scanned"] == 1 or st["scanned"] % 100 == 0):
-                    on_progress(stage="building free-text index", done=st["scanned"], item=sid)
                 if not row["payload_hash"]:
                     st["unreadable"] += 1
                     continue
@@ -465,7 +471,7 @@ def build(cat, ts, *, sources: list[str] | None = None, limit: int | None = 1_00
                 st["indexed"] += 1
                 st["chars"] += len(text)
     if on_progress:
-        on_progress(stage="building free-text index", done=st["scanned"], total=st["scanned"])
+        on_progress(stage="building free-text index", done=st["examined"], total=st["examined"])
     if st["errors"] or st["unreadable"]:
         return dict(st, complete=False, error="Free-text build has failed or unreadable documents; inspect counts")
     return dict(st, complete=True)

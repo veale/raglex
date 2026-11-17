@@ -440,6 +440,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                                                     label="EU pending C/T cases")
         last_eu_enrich = time.time()
         last_eu_case_names = time.time()  # credentialed webservice — wait a cadence too
+        last_fulltext = _last_started_epoch(f, "queue-fulltext")
         last_backfill = 0.0
         last_effects = 0.0
         last_counts = 0.0
@@ -544,6 +545,14 @@ def cmd_watch(args: argparse.Namespace) -> int:
                         else:
                             print("[watch] 02:00 nightly harvest: draining all routable references")
                 Config.from_env()  # refresh settings → env
+                # Harvests index their own delta immediately. This daily source
+                # reconciliation also picks up imports and newly introduced sources.
+                if (_sched_on("fulltext") and _sched_window("fulltext")
+                        and time.time() - last_fulltext >= (_sched_min("fulltext") or 1440) * 60):
+                    started = jobs.start("queue-fulltext", "reconcile full-text coverage",
+                                         {"origin": "scheduler"}, queue=True)
+                    if not started.get("error") and not started.get("paused"):
+                        last_fulltext = time.time()
                 # Slow index drain: embed a bounded batch each tick so search coverage grows
                 # on its own instead of waiting for someone to press the button. Same shape as
                 # the worklist drain — bounded, resumable, and a singleton, so a long tick

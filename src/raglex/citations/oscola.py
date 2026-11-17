@@ -413,6 +413,37 @@ def _french_legislation(doc, meta):
     return _pack([_run(str(title) + ", " + ", ".join(coordinates))])
 
 
+
+def _french_cassation(doc, meta):
+    from .french import cassation_numbers
+    sid = str(_get(doc, "stable_id") or "")
+    ecli = str(_get(doc, "ecli") or sid)
+    if not ecli.startswith("ECLI:FR:CCASS:"):
+        return None
+    title = str(_get(doc, "title") or "")
+    formation = str(meta.get("formation") or "")
+    chamber = title + " " + formation
+    if re.search(r"social|SOCIALE", chamber, re.I):
+        court = "Cass soc"
+    elif re.search(r"commercial|COMMERCIALE", chamber, re.I):
+        court = "Cass com"
+    elif re.search(r"crimin|CRIMINELLE", chamber, re.I):
+        court = "Cass crim"
+    elif re.search(r"pléni|PLENI", chamber, re.I):
+        court = "Cass ass plén"
+    elif re.search(r"mixte", chamber, re.I):
+        court = "Cass ch mixte"
+    else:
+        m = re.search(r"(?:chambre civile\s*(?:première|1re|1ere|1)|(?:première|1re|1ere|1)\s+chambre civile|CIVILE_1)", chamber, re.I)
+        n = re.search(r"(?:deuxième|2e|CIVILE_2)", chamber, re.I)
+        p = re.search(r"(?:troisième|3e|CIVILE_3)", chamber, re.I)
+        court = "Cass civ 1re" if m else "Cass civ 2e" if n else "Cass civ 3e" if p else "Cass"
+    date = re.search(r"\b\d{1,2} [a-zéûôî]+ \d{4}\b", title, re.I)
+    date = date[0] if date else str(_get(doc, "decision_date") or "")[:10]
+    numbers = cassation_numbers(title, str(meta.get("number") or ""))
+    parts = [court, date, "n° " + ", ".join(numbers) if numbers else "", ecli]
+    return _pack([_run(", ".join(p for p in parts if p))])
+
 def cite(doc: Mapping, meta: Mapping | None = None) -> dict:
     """Structured OSCOLA citation for a held document: ``{"parts": [...], "text": str}``.
 
@@ -427,6 +458,8 @@ def cite(doc: Mapping, meta: Mapping | None = None) -> dict:
         out = _eu_case(doc, meta)
     elif source in ("uk-caselaw", "uk-hol"):
         out = _uk_case(doc)
+    elif source.startswith("fr-") and doc_type in ("judgment", "decision"):
+        out = _french_cassation(doc, meta) or _neutral_case(doc)
     elif source.startswith("fr-") and doc_type == "legislation":
         out = _french_legislation(doc, meta)
     elif source == "echr":

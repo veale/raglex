@@ -267,3 +267,24 @@ def test_new_code_names_extract_from_prose():
         "article L. 511-1 du code monétaire et financier et article 1729 du code général "
         "des impôts") if c.candidate_id]
     assert {c.candidate_id for c in cites} == {"fr:code:cmf:L511-1", "fr:code:cgi:1729"}
+
+
+def test_dila_internal_number_does_not_hide_title_pourvoi(tmp_path):
+    from raglex.storage import Catalogue
+    from raglex.citations.french import cassation_numbers
+    title = "Cour de cassation, civile, Chambre sociale, 18 juin 2025, 23-19.022, Publié au bulletin"
+    assert cassation_numbers(title, "52500668") == ["23-19.022"]
+    with Catalogue(tmp_path / "cat.sqlite") as cat:
+        cat.upsert_document(Record(source="fr-dila", stable_id="ECLI:FR:CCASS:2025:SO00668",
+                                   doc_type=DocType.JUDGMENT, title=title,
+                                   extra={"fond":"CASS","number":"52500668"}))
+        assert cat.find_document_id("fr:pourvoi:23-19.022") == "ECLI:FR:CCASS:2025:SO00668"
+        assert cat.find_document_id("fr:pourvoi:23-19.02") is None
+
+
+def test_cassation_citation_omits_publisher_status_and_internal_id():
+    from raglex.citations.oscola import cite
+    result = cite({"source":"fr-dila", "doc_type":"judgment", "stable_id":"ECLI:FR:CCASS:2025:SO00668",
+                   "title":"Cour de cassation, civile, Chambre sociale, 18 juin 2025, 23-19.022, Publié au bulletin"},
+                  {"fond":"CASS","number":"52500668","formation":"CHAMBRE_SOCIALE"})
+    assert result["text"] == "Cass soc, 18 juin 2025, n° 23-19.022, ECLI:FR:CCASS:2025:SO00668"

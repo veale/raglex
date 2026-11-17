@@ -372,6 +372,7 @@ export function FreeTextSearch({ open, full, initialQuery, onNavigate }:
   // announced "no sources" and searched all of them. Its job here is to manage
   // expectations, so it states the jurisdictions actually searchable.
   const [cov, setCov] = useState<any>(null);
+  const [indexProgress, setIndexProgress] = useState<any>(null);
   const [covError, setCovError] = useState(false);
   const [only, setOnly] = useState<string[]>([]);
 
@@ -383,11 +384,19 @@ export function FreeTextSearch({ open, full, initialQuery, onNavigate }:
         const value = await api.freetextCoverage();
         if (!active) return;
         setCov(value);
-        if (value.warming) timer = setTimeout(read, 3000);
-      } catch { if (active) setCovError(true); }
+        setCovError(false);
+        timer = setTimeout(read, value.warming ? 3000 : 30000);
+      } catch { if (active) { setCovError(true); timer = setTimeout(read, 15000); } }
     };
     void read();
     return () => { active = false; if (timer) clearTimeout(timer); };
+  }, []);
+  useEffect(() => {
+    let active = true;
+    const read = () => api.freetextProgress().then(value => { if (active) setIndexProgress(value); }).catch(() => {});
+    void read();
+    const timer = setInterval(read, 15000);
+    return () => { active = false; clearInterval(timer); };
   }, []);
   const ranInitial = useRef(false);
   useEffect(() => {
@@ -439,7 +448,8 @@ export function FreeTextSearch({ open, full, initialQuery, onNavigate }:
         : !cov || cov.warming ? <>Checking full-text index coverage…</>
         : totalIndexed > 0 ? (
           <>
-            Searching the full text of {FMT(totalIndexed)} documents —{" "}
+            Searching the full text of {FMT(totalIndexed)} documents
+            {cov.readable_documents != null && <> of {FMT(cov.readable_documents)} with readable text</>} —{" "}
             {jurs.map((j: any) => (
               <button key={j.jurisdiction}
                 className={`ft-jur${only.includes(j.jurisdiction) ? " on" : ""}`}
@@ -457,11 +467,25 @@ export function FreeTextSearch({ open, full, initialQuery, onNavigate }:
               <button className="linkish" onClick={() => setOnly([])}>search all again</button>
             )}
           </>
+        ) : cov?.documents == null ? (
+          <>Full-text coverage has not yet been measured. An empty result may reflect incomplete indexing.</>
         ) : (
           <>No full-text index has been built yet — an admin can build one in
             {" "}Maintain ▸ Search.</>
         )}
       </div>
+
+      {indexProgress && <div className="ft-note muted" role="status">
+        Full-text indexing: {indexProgress.running} running · {indexProgress.queued} queued
+        {indexProgress.error > 0 && <> · {indexProgress.error} source jobs need attention</>}
+        {indexProgress.running === 0 && indexProgress.queued === 0 && <> · no build currently running</>}
+        {indexProgress.measuring && <> · measuring coverage</>}
+        {indexProgress.current.map((job: any) => <div key={job.job_id}>
+          {job.sources.join(", ")}: {FMT(job.examined)} examined
+          {job.total != null && <> of {FMT(job.total)}</>} · {job.stage}
+        </div>)}
+        {cov?.measured_at && <div>Coverage measured {new Date(cov.measured_at).toLocaleString()}.</div>}
+      </div>}
 
       {res && <FreeTextResults res={res} query={q} open={open} />}
     </div>

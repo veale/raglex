@@ -34,6 +34,16 @@ def pourvoi_alias(number: str) -> str:
     return f"fr:pourvoi:{normalise_fr_number(number)}"
 
 
+
+def cassation_numbers(title: str | None, number: str | None = None) -> list[str]:
+    """DILA's NUMERO can be an internal decision id; the title carries the pourvoi.
+
+    Keep every joined docket and require its distinctive YY-NN.NNN shape, rather
+    than treating an eight-digit publisher record number as a pourvoi.
+    """
+    return sorted({normalise_fr_number(m) for m in re.findall(
+        r"(?<![0-9])\d{2}[-–—]\d{2}\.\d{3}(?![0-9])", (title or "") + " " + (number or ""))})
+
 def rg_alias(court: str | None, number: str | None) -> str | None:
     """A key for a *numéro de rôle général* — the docket of a court below the Cour de
     cassation, which is unique only within the court that issued it.

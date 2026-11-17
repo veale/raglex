@@ -21,6 +21,7 @@ which is why the UI can cancel a job running inside the scheduler.
 
 from __future__ import annotations
 
+from .fulltext.status import measure as _measure_fts_coverage
 from .acquisition_window import AcquisitionWindowClosed, job_window_open
 
 import json
@@ -38,6 +39,7 @@ log = logging.getLogger("raglex.jobs")
 # so these stay one-at-a-time. Everything else (harvest a category, expand-citing) is
 # keyed to a specific input and may run simultaneously.
 SINGLETON_KINDS = frozenset({
+    "queue-fulltext", "measure-fts-coverage",
     "rescan-citations", "backfill-metadata", "backfill-edge-keys", "repair-au-cth",
     "repair-de-citations", "repair-de-renditions", "repair-eu-repeals",
     "recase-titles",
@@ -70,6 +72,7 @@ MAX_CONCURRENT_JOBS = 6
 # SAME category still dedup, and the nightly whole-queue drain (no adapter → distinct params)
 # dedups against a second whole-queue drain but no longer blocks the per-category buttons.
 DEDUP_KINDS = frozenset({
+    "build-fts",
     "case-admin",
     "audit-domsdatabasen", "materialize-fr-legislation",
     "run-watch", "gap-scan", "harvest-source", "harvest-all", "static-export",
@@ -103,7 +106,7 @@ RESUME_POLICIES = {
     # The builder selects the configured source set again and skips every document
     # already present in doc_fts, so a deploy must not strand a large jurisdiction
     # backfill merely because its worker lived in the API process.
-    "build-fts": "deduplicate",
+    "build-fts": "deduplicate", "queue-fulltext": "deduplicate", "measure-fts-coverage": "deduplicate",
     "import-bailii-corpus": "deduplicate", "import-bailii-zip": "deduplicate",
     "import-bailii-dir": "deduplicate", "import-bailii-parquet": "deduplicate",
     "import-indian-sci": "deduplicate", "import-sg-seed": "deduplicate",
@@ -412,7 +415,49 @@ def _result_error(result):
     return None
 
 
+def _build_fulltext(facade, params, progress, cancel):
+    result = facade.build_freetext_index(**params, on_progress=progress, cancel_check=cancel)
+    from .fulltext.status import snapshot
+    with facade._open() as (cat, _, __):
+        previous = snapshot(cat)
+        remaining = cat.conn.execute(
+            "SELECT count(*) AS n FROM jobs WHERE kind='build-fts' "
+            "AND status IN ('running','queued')").fetchone()["n"]
+    measured_at = previous.get("measured_at")
+    old = not measured_at or (datetime.now(timezone.utc) - datetime.fromisoformat(measured_at)).total_seconds() > 300
+    if old or remaining <= 1:
+        JobManager(facade).start("measure-fts-coverage", "Measure full-text coverage", {}, queue=True)
+    return result
+
+
+def _queue_fulltext_builds(facade, params, progress, cancel):
+    """Reconcile every selected source without a corpus-wide index-state query."""
+    selected = facade._freetext_selected()
+    if not selected:
+        return {"error": "no full-text sources selected"}
+    progress(stage="enumerating full-text sources", done=0)
+    if "*" in selected:
+        with facade._open() as (cat, _, __):
+            selected = cat.all_source_keys()
+    manager = JobManager(facade, origin=params.get("origin", "api"))
+    manager.start("measure-fts-coverage", "Measure full-text coverage", {}, queue=True)
+    out = []
+    for index, source in enumerate(sorted(set(selected))):
+        if cancel():
+            return {"cancelled": True, "sources": out}
+        progress(stage="queuing full-text sources", done=index, total=len(selected), item=source)
+        result = manager.start("build-fts", f"Full-text coverage: {source}",
+                               {"sources": [source], "reindex": False, "limit": None}, queue=True)
+        out.append({"source": source, **result})
+    progress(stage="queuing full-text sources", done=len(out), total=len(out))
+    errors = [row for row in out if row.get("error")]
+    return {"sources": out, "source_count": len(out),
+            **({"error": "some full-text source jobs could not be queued"} if errors else {})}
+
+
 RUNNERS: dict[str, Callable] = {
+    "queue-fulltext": _queue_fulltext_builds,
+    "measure-fts-coverage": _measure_fts_coverage,
     "purge-invalid-shorthands": lambda f,p,cb,cancel: f.purge_shorthands(
         dry_run=bool(p.get("dry_run", True)), include_local=False,
         on_progress=cb, cancel_check=cancel),
@@ -486,7 +531,7 @@ RUNNERS: dict[str, Callable] = {
         on_progress=cb, cancel_check=cancel),
     "backfill-intituling": lambda f, p, cb, cancel: f.backfill_intituling(**p, on_progress=cb, cancel_check=cancel),
     "resegment-judgments": lambda f, p, cb, cancel: f.resegment_judgments(**p, on_progress=cb, cancel_check=cancel),
-    "build-fts": lambda f, p, cb, cancel: f.build_freetext_index(**p, on_progress=cb, cancel_check=cancel),
+    "build-fts": _build_fulltext,
     "repair-fts-positions": lambda f, p, cb, cancel: f.repair_freetext_positions(
         **p, on_progress=cb, cancel_check=cancel),
     "localise-text": lambda f, p, cb, cancel: f.localise_text(**p, on_progress=cb, cancel_check=cancel),

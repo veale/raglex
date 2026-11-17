@@ -38,6 +38,8 @@ TASKS: tuple[TaskSpec, ...] = (
     TaskSpec("danish-acquisition", False, None,
              "Danish full acquisition until verified; 01:00–06:00 Europe/Copenhagen"),
     TaskSpec("nightly-harvest", True, None, "02:00 full drain of the routable worklist"),
+    TaskSpec("fulltext", True, 1440,
+             "reconcile selected full-text sources, including newly imported documents", default_hour=3),
     TaskSpec("auto-embed", True, None, "index newly-texted documents into the embedding family each tick"),
     TaskSpec("canlii-enrich", True, None, "drain the rate-limited CanLII enrichment queue"),
     # 60, not 720: the loop has always run this hourly with the interval hardcoded, so the

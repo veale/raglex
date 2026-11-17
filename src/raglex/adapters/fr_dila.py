@@ -179,7 +179,8 @@ class FrDilaAdapter(BaseAdapter):
         stable_id = ecli or f"fr/{self.fond.lower()}/{j.doc_id or stub.stable_id}"
         aliases = [j.doc_id] if j.doc_id and j.doc_id != stable_id else []
         if j.number and self.fond in ("CASS", "INCA"):
-            aliases.append(pourvoi_alias(j.number))
+            from ..citations.french import cassation_numbers
+            aliases.extend(pourvoi_alias(n) for n in cassation_numbers(j.title, j.number))
         elif j.number and self.fond in ("JADE", "CONSTIT", "CNIL"):
             aliases.append(decision_alias(j.number))
         elif self.fond == "CAPP":

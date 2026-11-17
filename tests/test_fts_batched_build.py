@@ -50,3 +50,15 @@ def test_single_failed_document_does_not_erase_other_committed_indexes(catalogue
     result=build(catalogue,ts,sources=['test'])
     assert result['indexed']==2 and result['errors']==1 and not result['complete']
     assert catalogue.fts_body_indexed_ids()=={'a','c'}
+
+
+def test_already_indexed_source_reports_examined_progress(catalogue, tmp_path):
+    ts = TextStore(tmp_path / 'text')
+    for sid in ['a', 'b', 'c']:
+        seed(catalogue, ts, sid)
+    build(catalogue, ts, sources=['test'])
+    events = []
+    result = build(catalogue, ts, sources=['test'], on_progress=lambda **event: events.append(event))
+    assert result['complete'] and result['indexed'] == 0
+    assert result['examined'] == result['skipped'] == 3
+    assert events[-1]['done'] == events[-1]['total'] == 3

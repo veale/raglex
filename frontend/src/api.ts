@@ -447,6 +447,7 @@ export const api = {
   freetextCitesFilter: (ids: string[], target: string) =>
     req<{ ids: string[] }>("/freetext/cites-filter",
       { method: "POST", body: JSON.stringify({ ids, target }) }),
+  freetextProgress: () => req<any>("/freetext/progress"),
   freetextCoverage: () => req<any>("/freetext/coverage"),
   freetextScope: () => req<any>("/freetext/scope"),
   setFreetextScope: (body: { sources?: string[]; note?: string }) =>

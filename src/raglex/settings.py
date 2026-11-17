@@ -73,8 +73,8 @@ KNOWN_SETTINGS: tuple[SettingSpec, ...] = (
     # but they must be registered here: update() silently ignores any key it doesn't
     # know, so an unregistered setting saves without error and reads back empty.
     SettingSpec("RAGLEX_FTS_SOURCES", "Free-text index scope", False, "Search",
-                "comma-separated sources the free-text index covers; set from "
-                "Admin > Search rather than by hand"),
+                "comma-separated sources the free-text index covers; * includes all "
+                "current and future sources; set from Admin > Search"),
     SettingSpec("RAGLEX_FTS_NOTE", "Free-text note", False, "Search",
                 "the line shown under the free-text box, telling readers what it covers"),
     SettingSpec("RAGLEX_TEXT_FALLBACK_DIR", "Text store fallback", False, "Search",

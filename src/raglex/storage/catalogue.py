@@ -3948,6 +3948,21 @@ class Catalogue:
                 (alias_dst, alias_dst),
             ).fetchone()
             return row["stable_id"] if row else None
+        if candidate.startswith("fr:pourvoi:"):
+            from ..citations.french import cassation_numbers
+            docket = candidate.removeprefix("fr:pourvoi:")
+            if cassation_numbers(docket) == [docket]:
+                # Legacy DILA imports indexed NUMERO, sometimes an internal id,
+                # rather than the docket printed in TITRE. Never guess if more
+                # than one decision shares the requested pourvoi.
+                rows = self.conn.execute(
+                    "SELECT stable_id,title,meta_json FROM documents "
+                    "WHERE source IN ('fr-dila','fr-judilibre') "
+                    "AND stable_id LIKE 'ECLI:FR:CCASS:%' AND title LIKE ? LIMIT 3",
+                    (f"%{docket}%",)).fetchall()
+                exact = [r["stable_id"] for r in rows if docket in cassation_numbers(r["title"])]
+                if len(exact) == 1:
+                    return exact[0]
         # The Administrative Appeals Chamber appears in citations as both ``(AAC)``
         # and the common typo ``(ACC)``, while older BAILII imports zero-pad the neutral
         # number (``.../0310``) and FCL does not (``.../310``).  They are the same
@@ -4101,7 +4116,9 @@ class Catalogue:
                     aliases.append((native.group(1).upper(), "fr-legifrance-id"))
                 number, fond = meta.get("number"), str(meta.get("fond") or "").upper()
                 if number and (r["source"] == "fr-judilibre" or fond in ("CASS", "INCA")):
-                    aliases.append((pourvoi_alias(str(number)), "fr-pourvoi"))
+                    from ..citations.french import cassation_numbers
+                    numbers = cassation_numbers(r["title"], str(number)) if fond in ("CASS", "INCA") else [str(number)]
+                    aliases.extend((pourvoi_alias(n), "fr-pourvoi") for n in numbers)
                 elif number and fond in ("JADE", "CONSTIT", "CNIL"):
                     aliases.append((decision_alias(str(number)), "fr-decision"))
                 if r["doc_type"] == "legislation":
@@ -5710,7 +5727,7 @@ class Catalogue:
             "       count(*) AS with_text,"
             "       count(f.doc_id) AS indexed "
             "FROM documents d "
-            "LEFT JOIN (SELECT DISTINCT doc_id FROM doc_fts) f ON f.doc_id = d.stable_id "
+            "LEFT JOIN doc_fts f ON f.doc_id = d.stable_id AND f.part = 0 "
             "WHERE d.has_text = 1 AND d.search_excluded = 0 "
             "GROUP BY d.source, d.court, d.doc_type").fetchall()
         return [dict(r) for r in rows]
@@ -5843,8 +5860,9 @@ class Catalogue:
         seconds. This walks the index itself — a twentieth the size — because the
         front page only needs to say what is searchable."""
         rows = self.conn.execute(
-            "SELECT d.source AS source, d.court AS court, count(DISTINCT f.doc_id) AS n "
+            "SELECT d.source AS source, d.court AS court, count(*) AS n "
             "FROM doc_fts f JOIN documents d ON d.stable_id = f.doc_id "
+            "WHERE f.part = 0 AND d.search_excluded = 0 "
             "GROUP BY d.source, d.court").fetchall()
         return [dict(r) for r in rows]
 
@@ -7796,6 +7814,19 @@ class Catalogue:
                    "WHERE x.kind = j.kind AND x.status IN "
                    "('done','error','cancelled','interrupted')) GROUP BY kind")
         return self.conn.execute(sql).fetchall()
+
+    def all_source_keys(self) -> list[str]:
+        """Enumerate held source keys with one index probe per source, not per document."""
+        rows = self.conn.execute("""
+            WITH RECURSIVE source_keys(source) AS (
+                SELECT min(source) FROM documents
+                UNION ALL
+                SELECT (SELECT min(d.source) FROM documents d WHERE d.source > k.source)
+                FROM source_keys k WHERE k.source IS NOT NULL
+            )
+            SELECT source FROM source_keys WHERE source IS NOT NULL
+        """).fetchall()
+        return [row["source"] for row in rows]
 
     def all_sources(self) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM sources ORDER BY key").fetchall()

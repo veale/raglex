@@ -15606,6 +15606,7 @@ class Facade:
         from .settings import SettingsStore
 
         store = SettingsStore(self.config.settings_path)
+        store.apply_to_env()
         raw = (store.resolve("RAGLEX_FTS_SOURCES") or "").strip()
         chosen = [s for s in re.split(r"[,\s]+", raw) if s]
         with self._open() as (cat, _rs, _ts):
@@ -15624,7 +15625,8 @@ class Facade:
                     e["doc_types"].get(row["doc_type"], 0) + row["with_text"])
         return {
             "sources": sorted(by_source.values(), key=lambda r: -r["with_text"]),
-            "selected": chosen,
+            "selected": sorted(by_source) if "*" in chosen else chosen,
+            "all_sources": "*" in chosen,
             "note": store.resolve("RAGLEX_FTS_NOTE") or _DEFAULT_FTS_NOTE,
             "indexed_total": sum(e["indexed"] for e in by_source.values()),
         }
@@ -15633,8 +15635,9 @@ class Facade:
         """The gated sources, read from the setting alone — no coverage query."""
         from .settings import SettingsStore
 
-        raw = (SettingsStore(self.config.settings_path).resolve("RAGLEX_FTS_SOURCES")
-               or "").strip()
+        store = SettingsStore(self.config.settings_path)
+        store.apply_to_env()
+        raw = (store.resolve("RAGLEX_FTS_SOURCES") or "").strip()
         return [s for s in re.split(r"[,\s]+", raw) if s]
 
     def freetext_index_summary(self) -> dict:
@@ -15648,7 +15651,11 @@ class Facade:
         from .adapters.registry import JURISDICTION_LABELS, SOURCE_INFO
 
         with self._open() as (cat, _rs, _ts):
-            rows = cat.fts_indexed_by_source()
+            from .fulltext.status import snapshot
+            measured = snapshot(cat) if cat.backend == "postgres" else {}
+            coverage_known = cat.backend != "postgres" or bool(measured)
+            rows = ([{**r, "n": r["indexed"]} for r in measured["rows"]]
+                    if measured else cat.fts_indexed_by_source() if cat.backend != "postgres" else [])
         by_jur: dict[str, int] = {}
         for r in rows:
             if not r["n"]:
@@ -15669,8 +15676,11 @@ class Facade:
             for jurisdiction, sources in sorted(fetchable.items())
         ]
         return {"jurisdictions": out,
-                "documents": sum(x["documents"] for x in out),
-                "sources": len([r for r in rows if r["n"]]),
+                "documents": (sum(x["documents"] for x in out)
+                              if coverage_known else None),
+                "readable_documents": sum(r.get("with_text", 0) for r in rows) if measured else None,
+                "measured_at": measured.get("measured_at"),
+                "sources": len({r["source"] for r in rows if r["n"]}),
                 "fetchable_on_demand": fetch_rows,
                 "fetchable_note": (
                     "These sources need not appear in the index or held counts: lookup() "
@@ -15895,6 +15905,8 @@ class Facade:
         # reporting query, run here on every keystroke-speed search. The search only
         # needs the list of selected sources, which is a setting.
         allowed = sources or self._freetext_selected() or None
+        if allowed and "*" in allowed:
+            allowed = None
         jurisdiction_scope: dict | None = None
         notes: list[str] = []
         if allowed and not sources and not jurisdictions:
@@ -16369,7 +16381,7 @@ class Facade:
         if not targets:
             return {"error": "no sources selected — set the free-text scope first"}
         with self._open() as (cat, _rs, ts):
-            return fts.build(cat, ts, sources=targets, reindex=reindex, limit=limit,
+            return fts.build(cat, ts, sources=None if "*" in targets else targets, reindex=reindex, limit=limit,
                              on_progress=on_progress, cancel_check=cancel_check)
 
     @staticmethod
@@ -17054,7 +17066,8 @@ class Facade:
             # remains frozen at the last manual full-index build. That was the apparent
             # Irish recency gap: hundreds of 2026 judgments were held and extracted, but
             # zero ie-caselaw rows existed in doc_fts.
-            if adapter.source in self._freetext_selected() and new_ids:
+            fts_sources = self._freetext_selected()
+            if ("*" in fts_sources or adapter.source in fts_sources) and new_ids:
                 self._index_freetext_ids_open(
                     cat, ts, new_ids, on_progress=_phase_progress,
                     cancel_check=cancel_check,
