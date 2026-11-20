@@ -291,3 +291,25 @@ def test_reading_the_jobs_list_can_be_asked_not_to_promote(tmp_path, monkeypatch
     jm.list(promote=False)
     with jm.facade._open() as (cat, _rs, _ts):
         assert len(cat.queued_jobs()) == 1 and len(cat.running_jobs()) == 0
+
+
+def test_reader_consolidation_checks_have_a_separate_bounded_capacity(tmp_path, monkeypatch):
+    gate = threading.Event()
+    def runner(f, p, cb, cancel):
+        gate.wait(5)
+        return {}
+    monkeypatch.setitem(jobs_mod.RUNNERS, 'sync-eu-consolidations', runner)
+    jm = JobManager(Facade(_config(tmp_path)))
+    try:
+        a = jm.start('sync-eu-consolidations', 'first', {'stable_id': '32016R0679'})
+        b = jm.start('sync-eu-consolidations', 'second', {'stable_id': '32022R2065'})
+        c = jm.start('sync-eu-consolidations', 'third', {'stable_id': '32024R1689'})
+        assert not a.get('queued') and not b.get('queued')
+        assert c.get('queued')
+        assert jm.promote_queued() == []
+        duplicate = jm.start('sync-eu-consolidations', 'third again', {'stable_id': '32024R1689'})
+        assert duplicate['job_id'] == c['job_id']
+        assert duplicate['state'] == 'queued'
+        jm.cancel(c['job_id'])
+    finally:
+        gate.set()

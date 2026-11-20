@@ -1,3 +1,5 @@
+import { ConsolidatedVersion, watchConsolidations } from "./consolidationUpdates";
+import { PreserveReadingPosition } from "./readingPosition";
 import { anchorKey, matchSegIndex, keepPinpointVisible } from "./readerNavigation";
 import { BiblatexButton } from "./BiblatexButton";
 import { Component, createContext, Fragment, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
@@ -1828,8 +1830,8 @@ export function PeekPanel({ open }: { open: (id: string, a?: string) => void }) 
 // page. If it isn't in the corpus yet, it offers to fetch it.
 function DocPeek({ id, anchor, raw, onCite, openFull }:
   { id: string; anchor?: string; raw?: string; onCite: (c: any) => void; openFull: (id: string, a?: string) => void }) {
-  const [doc, docErr, reload] = useAsync(() => api.document(id), [id]);
-  const [body, , reloadBody] = useAsync(() => api.documentBody(id), [id]);
+  const [doc, docErr, reload] = useAsync(() => api.document(id, false, true), [id]);
+  const [body, , reloadBody] = useAsync(() => doc ? api.documentBody(doc.document?.stable_id || id) : Promise.resolve(null), [id, doc]);
   const segs = (body?.segments || []) as any[];
   const inheritedRecitals = body?.inherited_recitals;
   const recitalSegs = (inheritedRecitals?.segments || []) as any[];
@@ -2479,6 +2481,7 @@ function Reader({ id, incoming, pinpoint, navigationKey, oscola, landingUrl, tit
     navSegs.filter((s) => { const mb = mentionsFor(s.label); return mb && mb.list.length > 0; })
       .map((s) => s.label));
   return (
+    <PreserveReadingPosition>
     <SelectionShorthand docId={id} onLinked={reloadBody}>
       <div className="doc-layout">
         <DocNav segs={navSegs} text={navText} oscola={oscola} title={title} landingUrl={landingUrl} id={id} />
@@ -2493,6 +2496,7 @@ function Reader({ id, incoming, pinpoint, navigationKey, oscola, landingUrl, tit
         )}
       </div>
     </SelectionShorthand>
+    </PreserveReadingPosition>
   );
 }
 
@@ -2505,7 +2509,7 @@ function GuidanceChips({ id }: { id: string }) {
   const [val, setVal] = useState("");
   useEffect(() => {
     let live = true;
-    api.document(id).then((d) => { if (live) setG((d.meta || {}).guidance || {}); }).catch(() => {});
+    api.document(id, false, true).then((d) => { if (live) setG((d.meta || {}).guidance || {}); }).catch(() => {});
     return () => { live = false; };
   }, [id]);
   if (!g) return null;
@@ -2837,11 +2841,11 @@ function PendingReferencesBox({ id, open }: { id: string; open: (id: string, a?:
     const iv = setInterval(() => reload(), 2500);
     return () => clearInterval(iv);
   }, [data?._warming]);
-  if (!data || data.error) return null;
+  if (!data || data.error) return <PreserveReadingPosition>{null}</PreserveReadingPosition>;
   if (data._warming) return (
-    <div className="panel pref-box">
+    <PreserveReadingPosition><div className="panel pref-box">
       <p className="muted loading-pulse">⏳ Finding the cases pending before the Court…</p>
-    </div>
+    </div></PreserveReadingPosition>
   );
   const prelim: any[] = data.preliminary || [];
   const other: any[] = data.other || [];
@@ -2849,7 +2853,7 @@ function PendingReferencesBox({ id, open }: { id: string; open: (id: string, a?:
   // cases). They are all "what is before the Court on this instrument", and each row
   // says which kind it is.
   const rows: any[] = data.pending || [...prelim, ...other];
-  if (!rows.length) return null;
+  if (!rows.length) return <PreserveReadingPosition>{null}</PreserveReadingPosition>;
   // Three is what fits above the fold beside everything else a statute page opens with.
   const visible = showAll ? rows : rows.slice(0, 3);
 
@@ -2915,6 +2919,7 @@ function PendingReferencesBox({ id, open }: { id: string; open: (id: string, a?:
   };
 
   return (
+    <PreserveReadingPosition>
     <div className="panel pref-box">
       <h3 className="pref-h">
         Before the Court
@@ -2938,6 +2943,7 @@ function PendingReferencesBox({ id, open }: { id: string; open: (id: string, a?:
         </p>
       )}
     </div>
+    </PreserveReadingPosition>
   );
 }
 
@@ -3147,6 +3153,20 @@ function DocumentExportButton({ id, title, citation }: { id: string; title: stri
   </>;
 }
 
+function ConsolidationNotice({ id, open }: { id: string; open: (id: string) => void }) {
+  const [newVersion, setNewVersion] = useState<ConsolidatedVersion | null>(null);
+  useEffect(() => {
+    setNewVersion(null);
+    return watchConsolidations(id, api, setNewVersion);
+  }, [id]);
+  if (!newVersion) return null;
+  return <aside className="consolidation-toast" role="status">
+    <span>A new consolidated text is available ({newVersion.as_at}).</span>
+    <button onClick={() => open(newVersion.stable_id)}>Open updated text</button>
+    <button onClick={() => setNewVersion(null)} aria-label="Dismiss update">✕</button>
+  </aside>;
+}
+
 export function DocumentView({ id, open, openGraph, pinpoint, navigationKey, onCitation }: {
   id: string;
   open: (id: string, a?: string, replace?: boolean) => void;
@@ -3164,12 +3184,14 @@ export function DocumentView({ id, open, openGraph, pinpoint, navigationKey, onC
   const [header, err, reload] = useAsync(
     () => api.document(displayId, showingOriginal, true), [displayId, showingOriginal]);
   const [details, detailsErr, reloadDetails] = useAsync(
-    () => header ? api.document(displayId, showingOriginal) : Promise.resolve(null),
+    () => header ? api.document(header.document?.stable_id || displayId, showingOriginal, false, true) : Promise.resolve(null),
     [displayId, showingOriginal, header]);
   const doc = details || header;
-  const canonicalRead = doc?.read_target?.redirected
-    ? doc.read_target.stable_id
-    : doc?.canonical_read?.stable_id;
+  // Freeze this read to the initial header. A background consolidation discovery
+  // must offer an update, never swap the text underneath the reader.
+  const canonicalRead = header?.read_target?.redirected
+    ? header.read_target.stable_id
+    : header?.canonical_read?.stable_id;
   const displayedCitation = String(doc?.oscola?.text || doc?.document?.title || "").trim();
   useEffect(() => {
     if (displayedCitation) onCitation?.(displayedCitation);
@@ -3195,7 +3217,10 @@ export function DocumentView({ id, open, openGraph, pinpoint, navigationKey, onC
   const d = doc.document;
   const versions = doc.versions || [];
   return (
+    <PreserveReadingPosition>
     <div>
+      {d.doc_type === "legislation" && <ConsolidationNotice id={d.stable_id}
+        open={(target) => open(target, pinpoint || undefined)} />}
       <div className="panel">
         <div className="doc-title-row">
           <h2 className="doc-title" style={{ marginTop: 0 }}><Oscola c={doc.oscola} fallback={d.title || d.stable_id} /></h2>
@@ -3361,6 +3386,7 @@ export function DocumentView({ id, open, openGraph, pinpoint, navigationKey, onC
         </div>
       </div>
     </div>
+    </PreserveReadingPosition>
   );
 }
 
@@ -7749,7 +7775,7 @@ function LegStatusBanner({ id, open }: { id: string; open: (id: string, a?: stri
   const [allProv, setAllProv] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshNote, setRefreshNote] = useState("");
-  if (!s) return null;
+  if (!s) return <PreserveReadingPosition>{null}</PreserveReadingPosition>;
   const links = (ids: string[]) => ids.map((x, i) => (
     <Fragment key={x}>{i > 0 && ", "}<DocLink id={x} onOpen={() => open(x)}>{x}</DocLink></Fragment>));
   // A Cellar expression may be held as metadata while no English body was available.
@@ -7788,7 +7814,7 @@ function LegStatusBanner({ id, open }: { id: string; open: (id: string, a?: stri
     versionNotice = <><b>This is the base act, not a dated consolidated snapshot.</b>
       {readableApplicable
         ? <> Latest readable applicable consolidation held by RagLex: {links([readableApplicable.stable_id])}.</>
-        : <> RagLex holds consolidation metadata but no readable applicable body; a Cellar refresh will run automatically.</>}</>;
+        : <> RagLex currently holds consolidation metadata only, without a readable applicable body.</>}</>;
   } else if (s.version_state === "revised_in_place") {
     // legislation.gov.uk revises the text in place, so this IS the consolidated text —
     // the question a reader has is not "which snapshot is this" but "how current is it".
@@ -7800,12 +7826,7 @@ function LegStatusBanner({ id, open }: { id: string; open: (id: string, a?: stri
       {pit.length > 0 && <> RagLex also holds {pit.length} point-in-time snapshot{pit.length > 1 ? "s" : ""}: {links(pit.map((v) => v.stable_id))}.</>}</>;
   } else if (s.source === "eu-legislation") {
     versionNotice = <><b>This is the undated/base EU act, not a dated consolidated snapshot.</b>
-      {" "}RagLex has not yet imported a dated consolidation for this act; that does not mean none exists in EUR-Lex.
-      {s.consolidation_sync
-        ? <> A deduplicated Cellar lookup has started automatically.</>
-        : s.consolidations_checked_at
-          ? <> Cellar was last checked at {String(s.consolidations_checked_at).slice(0, 10)} and RagLex still holds none.</>
-          : <> A Cellar lookup will start automatically.</>}</>;
+      {" "}RagLex has not yet imported a dated consolidation for this act; that does not mean none exists in EUR-Lex.</>;
   } else {
     versionNotice = <><b>This is an undated legislation record, not a dated snapshot.</b>
       {" "}RagLex has not imported a dated consolidation for this act; this is a corpus-coverage statement, not a claim that the official source has none.</>;
@@ -7832,6 +7853,7 @@ function LegStatusBanner({ id, open }: { id: string; open: (id: string, a?: stri
   const label = s.status_label || "Status";
   const shown = allProv ? provisions : provisions.slice(0, 8);
   return (
+    <PreserveReadingPosition>
     <div className={`leg-status ${tone}`}>
       <div className="leg-status-head">
         <span className={`leg-chip ${tone}`}>{icon} {label}</span>
@@ -7872,6 +7894,7 @@ function LegStatusBanner({ id, open }: { id: string; open: (id: string, a?: stri
         </div>
       )}
     </div>
+    </PreserveReadingPosition>
   );
 }
 

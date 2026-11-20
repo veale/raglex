@@ -23,7 +23,7 @@ from datetime import date, timedelta
 from ..core.adapter import Adapter
 from ..core.errors import FetchError, RateLimitException
 from ..core.models import DocType, Record, RelationshipType, Stub, UpstreamStatus
-from ..storage.catalogue import Catalogue
+from ..storage.catalogue import Catalogue, _json_meta
 from ..storage.rawstore import RawStore
 from ..storage.textstore import TextStore
 
@@ -268,13 +268,14 @@ class Pipeline:
                 # id lookup can never match a doc already keyed by its real neutral citation.
                 # Both lookups were answered by the batched prefilter above (held_id /
                 # held_extracted ride in with the stub); refetch_held skips it entirely.
-                refreshed = False
+                refreshed = bool(stub.hints.get("_replace_bailii"))
                 accepted_metadata_only = bool(
                     held_id is not None
                     and held_has_text is False
                     and stub.hints.get("metadata_only_complete")
                 )
-                if held_id is not None and (held_has_text is not False or accepted_metadata_only):
+                if (held_id is not None and not refreshed
+                        and (held_has_text is not False or accepted_metadata_only)):
                     # The pending-CJEU feed deliberately re-enumerates resolving
                     # decisions.  If the held copy is still French, fetch again because
                     # the English rendition may have appeared without changing the
@@ -470,7 +471,7 @@ class Pipeline:
 
                 try:
                     stored = self._ingest(
-                        record, stats, refresh_projection=bool(refetch_held))
+                        record, stats, refresh_projection=bool(refetch_held or refreshed))
                 except Exception as exc:  # noqa: BLE001
                     # Same rule as the fetch guard above, for the store half: a record
                     # that reached us intact can still be unstorable (text carrying a
@@ -637,7 +638,18 @@ class Pipeline:
         by_alias = self.catalogue.alias_targets(misses) if misses else {}
         alias_state = self.catalogue.held_extraction_state(
             list(by_alias.values())) if by_alias else {}
+        # BAILII imports historically used the eu-cellar source key, so a plain
+        # held check permanently prevented the real publisher from replacing them.
+        # Inspect provenance in ONE batch; do not add a SELECT per held EU decision.
+        eu_ids = [s.stable_id if s.stable_id in state else by_alias.get(s.stable_id)
+                  for s in buf if str(s.hints.get("celex", "")).startswith("6")
+                  and "eur-lex.europa.eu" in str(s.landing_url or "")]
+        eu_docs = self.catalogue.get_documents([i for i in eu_ids if i]) if eu_ids else {}
+        from ..citations.eu_identity import is_bailii_copy
         for s in buf:
+            old = eu_docs.get(s.stable_id) or eu_docs.get(by_alias.get(s.stable_id))
+            if old is not None and is_bailii_copy(old, _json_meta(old["meta_json"])):
+                s.hints["_replace_bailii"] = True
             if s.stable_id and s.stable_id in state:
                 has_text, extracted = state[s.stable_id]
                 yield s, s.stable_id, has_text, extracted
@@ -691,6 +703,19 @@ class Pipeline:
                 record.extra["search_exclusion_reason"] = (
                     "no_recognized_case_or_legislation"
                 )
+        if record.source == "eu-cellar":
+            from ..citations.eu_identity import is_bailii_copy
+            held = self.catalogue.get_document(record.stable_id)
+            if (held is not None and is_bailii_copy(held, _json_meta(held["meta_json"]))
+                    and not is_bailii_copy({"source": record.source, "landing_url": record.landing_url}, record.extra)):
+                manual = self.catalogue.conn.execute(
+                    "SELECT 1 FROM citations WHERE src_id=? AND method='manual' LIMIT 1",
+                    (record.stable_id,)).fetchone()
+                manual_edge = self.catalogue.conn.execute(
+                    "SELECT 1 FROM relations WHERE src_id=? AND extracted_via='manual' LIMIT 1",
+                    (record.stable_id,)).fetchone()
+                if manual or manual_edge:
+                    raise ValueError("Manual annotations require reanchoring before replacing a BAILII rendition")
         record.ensure_payload_hash()
 
         # Outstanding amendments (§0): (re)schedule the effects re-check BEFORE the
@@ -720,6 +745,10 @@ class Pipeline:
             self.catalogue.record_rendition(held, record.source, record.stable_id)
             return False
 
+        # Capture the old CELEX target before official alias minting replaces it.
+        secondary = None
+        if record.source == "eu-cellar" and record.ecli and record.extra.get("celex"):
+            secondary = self.catalogue.get_alias(str(record.extra["celex"]).casefold())
         self._mint_aliases(record)
 
         # Content-hash dedup (§5): identical bytes → skip the expensive downstream
@@ -784,6 +813,10 @@ class Pipeline:
         }
         for base_id in version_bases:
             self.catalogue.refresh_applicable_version_links(base_id)
+        if secondary and secondary != record.stable_id:
+            from ..citations.eu_identity import prefer_official_rendition
+            if prefer_official_rendition(self.catalogue, secondary, record.stable_id):
+                self.catalogue.commit()
         return True
 
     def _reconcile_identity(self, record: Record) -> str | None:

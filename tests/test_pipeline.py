@@ -484,3 +484,49 @@ def test_explicit_refetch_refreshes_text_and_segments_with_unchanged_raw(catalog
     assert ts.get(fresh.payload_hash)==fresh.text
     assert ts.get_segments(fresh.payload_hash)[0].char_end==len(fresh.text)
     assert catalogue.get_document('same-bytes')['version']==1
+
+
+def test_official_eu_harvest_replaces_bailii_instead_of_deduping_it(catalogue, rawstore, tmp_path):
+    from raglex.storage import TextStore
+    sid = 'ECLI:EU:C:2025:928'
+    secondary = _rec(sid, 'BAILII opinion text')
+    secondary.source = 'eu-cellar'
+    secondary.landing_url = 'https://www.bailii.org/eu/cases/EUECJ/2025/C42124_O.html'
+    secondary.extra = {'imported': 'bailii-parquet'}
+    catalogue.upsert_document(secondary)
+    official = _rec(sid, 'Official EUR-Lex opinion text', raw=b'<official/>')
+    official.source = 'eu-cellar'
+    official.ecli = sid
+    official.doc_type = DocType.OPINION
+    official.landing_url = 'https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:62024CC0421'
+    official.extra = {'celex': '62024CC0421'}
+    class Official(FakeAdapter):
+        source = 'eu-cellar'
+        def discover(self, since, *, max_pages=None):
+            yield Stub(stable_id=sid, landing_url=official.landing_url, hints={'celex': '62024CC0421'})
+    adapter = Official([official])
+    result = Pipeline(catalogue, rawstore, textstore=TextStore(tmp_path / 'text')).run(adapter, backfill=True)
+    assert result.fetched == 1 and result.stored == 1
+    assert catalogue.get_document(sid)['doc_type'] == 'opinion'
+    assert catalogue.get_document(sid)['landing_url'] == official.landing_url
+    repeat = Pipeline(catalogue, rawstore).run(adapter, backfill=True)
+    assert repeat.fetched == 0 and repeat.deduped == 1
+
+
+def test_later_official_eu_record_hides_the_previous_slug_rendition(catalogue, rawstore):
+    old = _rec('euecj/2003/c10101', 'BAILII reasons')
+    old.source = 'eu-cellar'
+    old.landing_url = 'https://www.bailii.org/eu/cases/EUECJ/2003/C10101.html'
+    old.extra = {'imported': 'bailii-parquet'}
+    catalogue.upsert_document(old)
+    catalogue.put_alias('62001cj0101', old.stable_id)
+    official = _rec('ECLI:EU:C:2003:596', 'Official reasons', raw=b'<official-lindqvist/>')
+    official.source = 'eu-cellar'
+    official.ecli = official.stable_id
+    official.landing_url = 'https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:62001CJ0101'
+    official.extra = {'celex': '62001CJ0101'}
+    result = Pipeline(catalogue, rawstore).run(FakeAdapter([official]), backfill=True)
+    assert result.stored == 1
+    assert catalogue.get_document(old.stable_id)['search_excluded'] == 1
+    assert catalogue.get_document(old.stable_id)['payload_hash'] == old.payload_hash
+    assert catalogue.document_meta(old.stable_id)['canonical_case_id'] == official.stable_id

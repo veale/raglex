@@ -2024,3 +2024,10 @@ table.two-col td:first-child { width: 55%; padding-right: var(--sp-4); }
 
 /* Pinpoint headings must clear the sticky application header on desktop and mobile. */
 .doc-main .reader .seg { scroll-margin-top: calc(var(--header-h, 64px) + 16px); }
+
+/* Updates never insert content above the passage being read. */
+.consolidation-toast { position: fixed; bottom: 24px; right: 24px; z-index: 60;
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  max-width: min(560px, calc(100vw - 48px)); padding: 16px;
+  background: var(--surface); color: var(--text); border: 1px solid var(--line);
+  border-radius: 8px; box-shadow: 0 4px 24px #0003; }

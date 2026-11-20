@@ -2105,8 +2105,30 @@ class Facade:
         with self._open() as (cat, _rs, _ts):
             doc = cat.get_document(stable_id)
             if doc is None:
+                held = cat.find_document_id(stable_id)
+                if held and held != stable_id:
+                    return {"requested_stable_id": stable_id, "stable_id": held, "redirected": True}
+            if doc is None:
                 return {"requested_stable_id": stable_id, "stable_id": stable_id,
                         "redirected": False}
+            if doc["source"] == "eu-cellar":
+                from .citations.eu_identity import bailii_case_identity, is_bailii_copy, official_case_target
+                meta = cat.document_meta(stable_id)
+                if meta.get("canonical_case_id"):
+                    target = cat.get_document(meta["canonical_case_id"])
+                    if target is not None and target["has_text"]:
+                        return {"requested_stable_id": stable_id, "stable_id": target["stable_id"],
+                                "redirected": True, "reason": "official_eurlex_rendition"}
+                if is_bailii_copy(doc, meta):
+                    from .adapters.bailii_corpus import bailii_path_to_slug
+                    slug = bailii_path_to_slug(doc["landing_url"]) or stable_id
+                    identity = bailii_case_identity(slug)
+                    if identity:
+                        identity["ecli"] = doc["ecli"] or (stable_id if stable_id.startswith("ECLI:") else None)
+                        target = official_case_target(cat, identity, excluding=stable_id)
+                        if target:
+                            return {"requested_stable_id": stable_id, "stable_id": target,
+                                    "redirected": True, "reason": "official_eurlex_rendition"}
             if original and doc["source"] == "uk-legislation" \
                     and doc["doc_type"] == "legislation" \
                     and not cat.consolidation_base_for(stable_id):
@@ -4047,7 +4069,8 @@ class Facade:
         m = self.document_mentions(held, anchor=anchor, sort=sort, offset=offset,
                                    limit=limit, jurisdiction=jurisdiction, kind=kind,
                                    snippet_docs=limit if snippets else 0)
-        doc = self.get_document(held).get("document", {}) or {}
+        view = self.get_document(held, reader_only=True)
+        doc = view.get("document", {}) or {}
         rows = []
         disputed = 0
         for g in m.get("groups", []):
@@ -4136,7 +4159,7 @@ class Facade:
                 "DIFFERENT case name beside the citation. Read the snippet before "
                 "counting them as citers.")
         return {
-            "target": held, "title": doc.get("title"), "oscola": self.get_document(held).get("oscola"),
+            "target": held, "title": doc.get("title"), "oscola": view.get("oscola"),
             "provision": anchor,
             "is_floor": bool(anchor),
             "count_note": ("minimum evidenced count: only resolved citations carrying "
@@ -4264,7 +4287,7 @@ class Facade:
         if cand:
             hit = {"candidate": cand, "held": held is not None}
             if held:
-                d = self.get_document(held)
+                d = self.get_document(held, reader_only=True)
                 hit.update({"stable_id": held, "title": (d.get("document") or {}).get("title"),
                             "oscola": d.get("oscola")})
                 hit["next"] = f"lookup(citation={q!r}) — add pincite='<Article/section>' for a provision + its citers"
@@ -6061,7 +6084,8 @@ class Facade:
         return raw, None
 
     def _bucket_of_id(self, stable_id: str) -> str | None:
-        doc = self.get_document(stable_id).get("document") or {}
+        with self._open() as (cat, _rs, _ts):
+            doc = dict(cat.get_document(stable_id) or {})
         if not doc:
             return None
         return self._doc_bucket(doc.get("source", ""), doc.get("court"))
@@ -9394,6 +9418,174 @@ class Facade:
             "samples": samples,
         }
 
+    def repair_eu_case_copies(self, *, apply: bool = False, fetch_official: bool = False,
+                             stable_ids: list[str] | None = None, limit: int = 200,
+                             after_stable_id: str = "", on_progress=None, cancel_check=None) -> dict:
+        """Reconcile proven BAILII renditions, retaining their bytes and annotations.
+
+        No name matching and no destructive merge: old nodes become hidden renditions
+        of the official ECLI. Their text offsets stay attached to their original text;
+        shared ECLI identity keeps incoming citations visible on the official reader.
+        """
+        from .adapters.bailii_corpus import bailii_path_to_slug
+        from .citations.eu_identity import bailii_case_identity, is_bailii_copy, official_case_target
+        stats = {"examined": 0, "classified": 0, "redirected": 0, "refreshed": 0,
+                 "unmatched": 0, "applied": apply, "changes": [], "failures": []}
+        after = last_done = after_stable_id
+        def completed(sid):
+            nonlocal last_done
+            last_done = sid
+            _progress(on_progress, stage="checking EU case renditions", done=stats["examined"], item=sid,
+                      **({"_checkpoint": {"after_stable_id": sid}} if apply else {}))
+        while stats["examined"] < limit:
+            if cancel_check and cancel_check():
+                stats["cancelled"] = True
+                break
+            with self._open() as (cat, _rs, _ts):
+                sql = ("SELECT * FROM documents WHERE source='eu-cellar' AND stable_id > ? "
+                       "AND (stable_id LIKE 'euecj/%' OR landing_url LIKE 'https://www.bailii.org/%') ")
+                params: list = [after]
+                if stable_ids is not None:
+                    if not stable_ids:
+                        break
+                    sql += "AND stable_id IN (" + ",".join("?" * len(stable_ids)) + ") "
+                    params.extend(stable_ids)
+                sql += "ORDER BY stable_id LIMIT 50"
+                rows = [dict(r) for r in cat.conn.execute(sql, params).fetchall()]
+            if not rows:
+                break
+            for row in rows:
+                if stats["examined"] >= limit or (cancel_check and cancel_check()):
+                    break
+                sid = after = row["stable_id"]
+                stats["examined"] += 1
+                _progress(on_progress, stage="checking EU case renditions", done=stats["examined"], item=sid)
+                try:
+                    meta = _row_meta(row)
+                    if not is_bailii_copy(row, meta) or meta.get("canonical_case_id"):
+                        completed(sid)
+                        continue
+                    slug = bailii_path_to_slug(row["landing_url"]) or sid
+                    raw = Path(row["raw_path"]).read_bytes() if row["raw_path"] else b""
+                    from .adapters.bailii_html import _decode, _body_text
+                    html = _decode(raw) if raw else ""
+                    identity = bailii_case_identity(slug, text=_body_text(html), html=html)
+                    if not identity:
+                        stats["unmatched"] += 1
+                        completed(sid)
+                        continue
+                    identity["ecli"] = identity.get("ecli") or row["ecli"] or (sid if sid.startswith("ECLI:") else None)
+                    with self._open() as (cat, _rs, _ts):
+                        target = official_case_target(cat, identity, excluding=sid)
+                    if apply and fetch_official and not target and identity.get("celex"):
+                        # Release catalogue connections while the publisher is being
+                        # contacted: a slow network must not occupy the reader's pool.
+                        _progress(on_progress, stage="fetching official EU case", done=stats["examined"] - 1, item=sid)
+                        target = self._refresh_bailii_eu_case(row, identity, cancel_check=cancel_check)
+                        stats["refreshed"] += 1
+                    change = {"stable_id": sid, "doc_type": identity["doc_type"],
+                              "celex": identity.get("celex"), "official_id": target}
+                    stats["changes"].append(change)
+                    if apply:
+                        with self._open() as (cat, _rs, _ts):
+                            current = cat.get_document(sid)
+                            if current is not None and is_bailii_copy(current, cat.document_meta(sid)):
+                                meta = cat.document_meta(sid)
+                                meta.update({"celex": identity.get("celex"), "bailii_identity_checked": True})
+                                ecli = identity.get("ecli")
+                                if target and target != sid:
+                                    official = cat.get_document(target)
+                                    ecli = official["ecli"] or (target if target.startswith("ECLI:") else ecli)
+                                    meta["canonical_case_id"] = target
+                                    cat.conn.execute("UPDATE documents SET search_excluded=1 WHERE stable_id=?", (sid,))
+                                    cat.put_alias(sid.casefold(), target, source="official-eu-rendition", commit=False)
+                                    for alias in meta.get("bailii_citations", []):
+                                        cat.put_alias(str(alias).casefold(), target, source="official-eu-rendition", commit=False)
+                                cat.conn.execute("UPDATE documents SET doc_type=?, ecli=COALESCE(?,ecli), court=? WHERE stable_id=?",
+                                                 (identity["doc_type"], ecli,
+                                                  "Advocate General" if identity["doc_type"] == "opinion" else current["court"], sid))
+                                cat.set_document_meta(sid, meta, commit=False)
+                                cat.commit()
+                    stats["classified"] += int(row["doc_type"] != identity["doc_type"])
+                    stats["redirected"] += int(bool(target and target != sid))
+                    stats["unmatched"] += int(not target)
+                    completed(sid)
+                except Exception as exc:
+                    stats["failures"].append({"stable_id": sid, "error": str(exc)})
+                    break
+            if stats["failures"]:
+                break
+        if apply:
+            self._invalidate_caches()
+        if stats["failures"]:
+            stats["error"] = "Some EU case renditions could not be reconciled; inspect failures"
+        stats["next_after_stable_id"] = last_done
+        stats["limit_reached"] = stats["examined"] >= limit
+        return stats
+
+    def _refresh_bailii_eu_case(self, row: dict, identity: dict, *, cancel_check=None) -> str:
+        """Fetch one exact official work, then refresh its projection and citations."""
+        from .adapters.eu_cellar import EUCellarAdapter
+        from .citations import extract_document
+        from .pipeline import Pipeline
+        from .pipeline.runner import RunStats
+        adapter = EUCellarAdapter(celexes=[identity["celex"]])
+        stubs = list(adapter.discover(None, max_pages=1))
+        exact = [s for s in stubs if s.hints.get("celex") == identity["celex"]]
+        if len(exact) != 1:
+            raise ValueError("EUR-Lex did not identify exactly one matching judicial work")
+        if identity.get("ecli") and exact[0].stable_id != identity["ecli"]:
+            raise ValueError("Official ECLI differs from the BAILII page's own ECLI")
+        if cancel_check and cancel_check():
+            raise RuntimeError("Cancelled before official fetch")
+        record = adapter.fetch(exact[0])
+        if record is None or not record.text or str(record.doc_type) != identity["doc_type"]:
+            raise ValueError("No readable official text with the expected judicial role")
+        if cancel_check and cancel_check():
+            raise RuntimeError("Cancelled before official store")
+        with self._open() as (cat, rs, ts):
+            manual = cat.conn.execute(
+                "SELECT 1 FROM relations WHERE src_id=? AND extracted_via='manual' LIMIT 1",
+                (record.stable_id,)).fetchone()
+            manual_span = cat.conn.execute(
+                "SELECT 1 FROM citations WHERE src_id=? AND method='manual' LIMIT 1",
+                (record.stable_id,)).fetchone()
+            if manual or manual_span:
+                # Keeping the old rendition intact is safer than carrying offsets
+                # into a different text. Surface this case for explicit reanchoring.
+                raise ValueError("Manual annotations require reanchoring before an in-place official refresh")
+            Pipeline(cat, rs, textstore=ts)._ingest(record, RunStats(source="eu-cellar"), refresh_projection=True)
+            extract_document(cat, ts, record.stable_id)
+            Resolver(cat).run_for(record.stable_id, record.ecli)
+            self._index_freetext_ids_open(cat, ts, [record.stable_id])
+        return record.stable_id
+
+    def eu_consolidation_check(self, stable_id: str) -> dict:
+        """Cheap local state for a background check; never query Cellar here."""
+        from .eu_law import consolidation_base
+        base = consolidation_base(stable_id) or stable_id
+        if not re.fullmatch(r"3\d{4}[RLD]\d{4}", base, re.I):
+            return {"eligible": False}
+        with self._open() as (cat, _rs, _ts):
+            doc = cat.get_document(base)
+            if doc is None or doc["source"] not in {"eu-legislation", "eu-cellar"} or doc["doc_type"] != "legislation":
+                return {"eligible": False}
+            meta = cat.document_meta(base)
+            checked = meta.get("consolidations_checked_at")
+            try:
+                stamp = datetime.fromisoformat(str(checked).replace("Z", "+00:00"))
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                recent = 0 <= (datetime.now(timezone.utc) - stamp).total_seconds() < 7 * 86400
+            except (TypeError, ValueError):
+                recent = False
+            current = cat.applicable_consolidation(base)
+            if current and not (dict(cat.get_document(current[0]) or {})).get("has_text"):
+                current = None
+            return {"eligible": True, "base_id": base, "needs_check": not recent,
+                    "checked_at": checked,
+                    "latest": {"stable_id": current[0], "as_at": current[1]} if current else None}
+
     def sync_eu_consolidations(self, *, stable_id: str, on_progress=None,
                                cancel_check=None) -> dict:
         """Import every dated Cellar expression for one held sector-3 act.
@@ -9423,6 +9615,8 @@ class Facade:
             on_progress=on_progress,
             cancel_check=cancel_check,
         )
+        if result.get("errors") and not result.get("error"):
+            result["error"] = "Consolidation check had fetch errors; no successful-check stamp was recorded"
         if not (cancel_check and cancel_check()) and not result.get("error"):
             with self._open() as (cat, _rs, _ts):
                 meta = cat.document_meta(base)
@@ -11126,6 +11320,11 @@ class Facade:
         RTF upload, a generic user import, or textless); a HoL scrape is replaced only by
         a copy at least comparably long (a truncated save must not beat a full scrape).
         Anything else — above all a Find Case Law XML — stays authoritative."""
+        if (existing["source"] == "eu-cellar" and existing["has_text"]
+                and "bailii.org" not in str(existing["landing_url"] or "")
+                and (existing_meta.get("format") in {"formex", "formex-case", "eurlex-html"}
+                     or "eur-lex.europa.eu" in str(existing["landing_url"] or ""))):
+            return False
         if not existing["has_text"]:
             return True
         if existing_meta.get("imported") in ("bailii-corpus", "bailii-html"):
@@ -11238,6 +11437,26 @@ class Facade:
                                       "title": parsed.title})
                     continue
                 slug, title = parsed.slug, parsed.title
+                if slug.startswith("euecj/"):
+                    from .adapters.bailii_html import _decode
+                    from .adapters.bailii_parquet import ParsedRow
+                    from .citations.eu_identity import bailii_case_identity
+                    identity = bailii_case_identity(slug, text=parsed.text, html=_decode(data))
+                    for key in ("enriched", "stub", "skipped"):
+                        st.setdefault(key, 0)
+                    self._ingest_bailii_row(cat, rs, ts, parsed=ParsedRow(
+                        slug=slug, primary_id=identity.get("ecli") or slug, source="eu-cellar",
+                        bailii_url=parsed.bailii_url, title=title,
+                        decision_date=parsed.decision_date, court_label=parsed.court_label,
+                        ecli=identity.get("ecli"), celex=identity.get("celex"),
+                        doc_type=identity.get("doc_type", "judgment"),
+                        self_citations=parsed.citations, text=parsed.text, segments=parsed.segments,
+                        pdf_only=parsed.pdf_only, pdf_url=parsed.pdf_url), raw_bytes=data,
+                        st=st, files=files)
+                    target = cat.find_document_id(identity.get("ecli") or slug)
+                    if target and target not in to_extract:
+                        to_extract.append(target)
+                    continue
 
                 # aliases: distinctive name variants + every "Cite as:" citation +
                 # the chamber-less slug — the same ladder as the corpus import.
@@ -12157,7 +12376,17 @@ class Facade:
 
         # -- reconcile identity: is this case already held under another id? --------
         target = parsed.primary_id
+        from .citations.eu_identity import is_bailii_copy, official_case_target
+        identity = {"ecli": parsed.ecli, "celex": parsed.celex, "doc_type": parsed.doc_type}
+        official = official_case_target(cat, identity) if parsed.source == "eu-cellar" else None
+        target = official or target
         existing = cat.get_document(target)
+        if existing is not None and is_bailii_copy(existing, cat.document_meta(target)):
+            # A reimport must repair the old hard-coded judgment type even when
+            # its text hash has not changed and the content dedup returns early.
+            cat.conn.execute("UPDATE documents SET doc_type=?, ecli=COALESCE(ecli,?), court=? WHERE stable_id=?",
+                             (parsed.doc_type, parsed.ecli,
+                              "Advocate General" if parsed.doc_type == "opinion" else existing["court"], target))
         if existing is None and target != slug:
             existing = cat.get_document(slug)
             if existing is not None:
@@ -12207,9 +12436,13 @@ class Facade:
                 cat.put_alias(key, dst_id, source=source, commit=False)
                 st["aliases"] += 1
 
+        if parsed.celex:
+            alias_pairs.append((fold(parsed.celex), "bailii-celex"))
+
         new_meta = {"imported": "bailii-parquet", "bailii_url": parsed.bailii_url,
                     "bailii_citations": list(parsed.self_citations),
-                    "bailii_court": parsed.court_label}
+                    "bailii_court": parsed.court_label,
+                    **({"celex": parsed.celex} if parsed.celex else {})}
 
         # -- stub (no transcript): keep identity + aliases, never store junk as text --
         if parsed.pdf_only or not parsed.text.strip():
@@ -12224,9 +12457,9 @@ class Facade:
                              **new_meta, "needs_pdf": bool(parsed.pdf_url),
                              "bailii_pdf_url": parsed.pdf_url}
                 rec = Record(
-                    source=parsed.source, stable_id=target, doc_type=DocType.JUDGMENT,
+                    source=parsed.source, stable_id=target, ecli=parsed.ecli, doc_type=DocType(parsed.doc_type),
                     title=title or (existing["title"] if existing is not None else None) or target,
-                    court=court_from_slug(slug), decision_date=parsed.decision_date,
+                    court="Advocate General" if parsed.doc_type == "opinion" else court_from_slug(slug), decision_date=parsed.decision_date,
                     language="en", source_language="en", landing_url=parsed.bailii_url,
                     raw_bytes=raw_bytes, raw_ext="html", payload_hash=sha256_bytes(raw_bytes),
                     text=None, segments=[], extracted_via=ExtractedVia.SCRAPE,
@@ -12264,9 +12497,9 @@ class Facade:
                 meta["alt_texts"] = alts
             rec = Record(
                 source=(existing["source"] if existing is not None else parsed.source),
-                stable_id=target, doc_type=DocType.JUDGMENT,
+                stable_id=target, ecli=parsed.ecli, doc_type=DocType(parsed.doc_type),
                 title=title or (existing["title"] if existing is not None else None) or target,
-                court=court_from_slug(slug), decision_date=parsed.decision_date,
+                court="Advocate General" if parsed.doc_type == "opinion" else court_from_slug(slug), decision_date=parsed.decision_date,
                 language="en", source_language="en", landing_url=parsed.bailii_url,
                 raw_bytes=raw_bytes, raw_ext="html", payload_hash=payload_hash,
                 text=parsed.text, segments=parsed.segments,

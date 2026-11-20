@@ -3935,8 +3935,9 @@ class Catalogue:
         (e.g. a CELEX → ECLI mapping, so "C-311/18" resolves to its ECLI-keyed
         judgment). The invariant: a *resolved* edge points at a real document (§5b)."""
         row = self.conn.execute(
-            "SELECT stable_id FROM documents WHERE stable_id = ? OR ecli = ? LIMIT 1",
-            (candidate, candidate),
+            "SELECT stable_id FROM documents WHERE stable_id = ? OR ecli = ? "
+            "ORDER BY CASE WHEN stable_id = ? THEN 0 WHEN search_excluded = 0 THEN 1 ELSE 2 END, stable_id LIMIT 1",
+            (candidate, candidate, candidate),
         ).fetchone()
         if row:
             return row["stable_id"]
@@ -4027,7 +4028,8 @@ class Catalogue:
                 if row["stable_id"] in candidates:
                     out[row["stable_id"]] = row["stable_id"]
                 if row["ecli"] and row["ecli"] in candidates:
-                    out[row["ecli"]] = row["stable_id"]
+                    if row["ecli"] not in out or row["stable_id"] == row["ecli"]:
+                        out[row["ecli"]] = row["stable_id"]
         # remaining candidates: resolve via aliases, then confirm the target exists
         remaining = [c for c in cands if c not in out]
         if remaining:

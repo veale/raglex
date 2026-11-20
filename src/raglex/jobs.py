@@ -43,7 +43,7 @@ SINGLETON_KINDS = frozenset({
     "rescan-citations", "backfill-metadata", "backfill-edge-keys", "repair-au-cth",
     "repair-de-citations", "repair-de-renditions", "repair-eu-repeals",
     "recase-titles",
-    "repair-eu-annexes",
+    "repair-eu-annexes", "repair-eu-case-copies",
     "repair-ee-superscripts",
     "backfill-eu-stubs",
     "rebuild-citation-counts", "rebuild-authority", "match-reports",
@@ -86,10 +86,10 @@ DEDUP_KINDS = frozenset({
 # little. Dedup still applies — a second click of the same export joins the first.
 #
 # A consolidation import is the same shape of work for the same reason: it is triggered by
-# a reader OPENING an EU act whose dated versions are absent, and it decides which text
-# that page shows. Queued behind a multi-hour harvest it arrives long after the reader has
-# gone, and the act keeps serving its un-consolidated text until then. It fetches one
-# act's expressions from Cellar — small, bounded, and mostly deduped before any download.
+# a reader opening an EU act, and offers newly discovered text without replacing the
+# current read. It should finish during that visit rather than wait behind a multi-hour
+# harvest. These checks have their own two-worker bound below so browser tabs cannot
+# create an unlimited set of publisher requests and database connections.
 QUEUE_EXEMPT_KINDS = frozenset({
     "static-export", "static-bundle", "sync-eu-consolidations",
 })
@@ -102,6 +102,7 @@ RESUME_POLICIES = {
     "rescan-citations": "checkpoint", "rescan": "checkpoint",
     "harvest-source": "deduplicate", "harvest-all": "deduplicate",
     "sync-eu-consolidations": "deduplicate",
+    "repair-eu-case-copies": "checkpoint",
     "embed": "deduplicate",
     # The builder selects the configured source set again and skips every document
     # already present in doc_fts, so a deploy must not strand a large jurisdiction
@@ -526,6 +527,9 @@ RUNNERS: dict[str, Callable] = {
     "repair-ee-superscripts": lambda f, p, cb, cancel: f.repair_estonian_superscript_anchors(
         **{k: v for k, v in p.items() if not k.startswith("_")},
         on_progress=cb, cancel_check=cancel),
+    "repair-eu-case-copies": lambda f, p, cb, cancel: f.repair_eu_case_copies(
+        **{k: v for k, v in p.items() if not k.startswith("_")},
+        on_progress=cb, cancel_check=cancel),
     "sync-eu-consolidations": lambda f, p, cb, cancel: f.sync_eu_consolidations(
         **{k: v for k, v in p.items() if not k.startswith("_")},
         on_progress=cb, cancel_check=cancel),
@@ -765,7 +769,11 @@ class JobManager:
                 params["_resume_run_id"] = root
             at_capacity = ((self._slots_used(running) >= self._max_concurrent()
                             and kind not in QUEUE_EXEMPT_KINDS)
-                           or (kind == "build-fts" and any(j["kind"] == "build-fts" for j in running)))
+                           or (kind == "build-fts" and any(j["kind"] == "build-fts" for j in running))
+                           # Reader-triggered checks bypass long harvests, but opening
+                           # many acts must not create an unbounded set of DB/network workers.
+                           or (kind == "sync-eu-consolidations"
+                               and sum(j["kind"] == kind for j in running) >= 2))
             status = "queued" if (queue or at_capacity or not job_window_open(kind, params, cat)) else "running"
             cat.create_job(job_id, kind, label, params, origin=self.origin,
                            root_job_id=root, resumed_from=resumed_from,
@@ -793,10 +801,13 @@ class JobManager:
         running: list = []
         while True:
             running = list(cat.running_jobs())
-            if self._slots_used(running) >= cap:
-                break
             picked = None
             for q in cat.queued_jobs():
+                if self._slots_used(running) >= cap and q["kind"] not in QUEUE_EXEMPT_KINDS:
+                    continue
+                if (q["kind"] == "sync-eu-consolidations"
+                        and sum(j["kind"] == q["kind"] for j in running) >= 2):
+                    continue
                 p = json.loads(q["params_json"] or "{}")
                 if not job_window_open(q["kind"], p, cat):
                     continue
@@ -1256,9 +1267,9 @@ class JobManager:
                 if checkpoint.get(key) is not None:
                     params[key] = checkpoint[key]
         # A whole-source reparse / re-anchor continues from the last stable_id it committed.
-        if (row.get("kind") in ("reparse-source", "reanchor-citations", "repair-eu-annexes")
+        if (row.get("kind") in ("reparse-source", "reanchor-citations", "repair-eu-annexes", "repair-eu-case-copies")
                 and checkpoint.get("after_stable_id")
-                and (row.get("kind") == "repair-eu-annexes"
+                and (row.get("kind") in {"repair-eu-annexes", "repair-eu-case-copies"}
                      or checkpoint.get("source") == params.get("source"))):
             params["after_stable_id"] = checkpoint["after_stable_id"]
         root = row.get("root_job_id") or row["job_id"]

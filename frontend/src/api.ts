@@ -256,8 +256,8 @@ export const api = {
     const p = new URLSearchParams({ q, k: String(k), ...filters });
     return req<Hit[]>(`/search?${p}`);
   },
-  document: (id: string, original = false, readerOnly = false) => req<any>(
-    `/documents/${encodeURIComponent(id)}?original=${original}&reader_only=${readerOnly}`),
+  document: (id: string, original = false, readerOnly = false, exact = false) => req<any>(
+    `/documents/${encodeURIComponent(id)}?original=${original}&reader_only=${readerOnly}&resolve_read=${!exact}`),
   // the stored ORIGINAL file (guidance PDF, styled BAILII page) as a Blob — fetched
   // with auth headers (an <iframe src> can't send them), then shown via an object URL
   fetchRaw: async (id: string) => {
@@ -480,6 +480,8 @@ export const api = {
   legislationChanges: (id: string) => req<any[]>(`/legislation/changes?id=${encodeURIComponent(id)}`),
   propagateChanges: (id: string) =>
     req<any>("/legislation/changes/propagate", { method: "POST", body: JSON.stringify({ id }) }),
+  consolidationCheck: (id: string, start = true) => req<any>(
+    `/legislation/consolidation-check?id=${encodeURIComponent(id)}&start=${start}`),
   legislativeStatus: (id: string) => req<any>(`/legislation/status?id=${encodeURIComponent(id)}`),
   legislationVersions: (id: string) => req<any>(`/legislation/versions?id=${encodeURIComponent(id)}`),
   refreshUkLegislation: (id: string) =>

@@ -122,6 +122,8 @@ class ParsedRow:
     decision_date: date | None = None
     court_label: str | None = None
     ecli: str | None = None
+    celex: str | None = None
+    doc_type: str = "judgment"
     appno: str | None = None
     # citations that NAME THIS CASE — minted as self-aliases so report-only references
     # resolve. Neutral citation, ICLR parallel reports, EU/ECHR ids.
@@ -248,9 +250,13 @@ def parse_parquet_row(row: dict) -> ParsedRow | None:
 
     # primary identity: hold EU cases under their ECLI (how the corpus already holds them),
     # everything else under the neutral-citation slug.
-    primary_id = ecli if (ecli and source == "eu-cellar") else slug
-
     text = _clean_body(_body_text(html))
+    from ..citations.eu_identity import bailii_case_identity
+    identity = bailii_case_identity(slug, text=text, html=html)
+    ecli = identity.get("ecli") or ecli
+    primary_id = ecli if (ecli and source == "eu-cellar") else slug
+    if ecli and ecli not in self_cites:
+        self_cites.append(ecli)
     _, pdf_url = _pdf_only_stub(html, text)
     # A stub is any page with no usable transcript: a PDF/paywall pointer, a "Moved to"
     # redirect, or a body too thin to be a judgment. Stored as metadata-only (has_text=0)
@@ -267,7 +273,7 @@ def parse_parquet_row(row: dict) -> ParsedRow | None:
         slug=slug, primary_id=primary_id, source=source, bailii_url=bailii_url,
         title=title, decision_date=_parse_bailii_date(row.get("date"), expect_year),
         court_label=(row.get("court") or "").strip() or None,
-        ecli=ecli, appno=appno,
+        ecli=ecli, celex=identity.get("celex"), doc_type=identity.get("doc_type", "judgment"), appno=appno,
         self_citations=tuple(dict.fromkeys(c for c in self_cites if c)),
         text="" if stub else text,
         segments=[] if stub else _para_segments(text),

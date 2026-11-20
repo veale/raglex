@@ -424,31 +424,21 @@ def create_app(config: Config | None = None) -> FastAPI:
         corrected + a consolidation snapshot, with the acts that did it (and per-article
         markers where pinpointed). Source-agnostic (UK + EU).
 
-        A held EU base act with no dated expression is self-healing: opening it starts
-        one deduplicated Cellar consolidation sync. A completion stamp suppresses repeat
-        lookups for seven days when an act genuinely has no consolidation.
+        This reads held currency only. The reader starts a separate background
+        consolidation check so this expensive diff cannot delay the publisher check.
         """
-        from datetime import datetime as _dt, timezone as _tz
+        return facade.legislative_status(id)
 
-        status = facade.legislative_status(id)
-        if (status.get("source") == "eu-legislation"
-                and not status.get("latest_applicable_readable_consolidation")
-                and re.fullmatch(r"3\d{4}[RLD]\d{4}", id or "", re.I)):
-            checked = status.get("consolidations_checked_at")
-            try:
-                checked_at = _dt.fromisoformat(str(checked).replace("Z", "+00:00"))
-                if checked_at.tzinfo is None:
-                    checked_at = checked_at.replace(tzinfo=_tz.utc)
-                recently_checked = (_dt.now(_tz.utc) - checked_at).total_seconds() < 7 * 86400
-            except (TypeError, ValueError):
-                recently_checked = False
-            if not recently_checked:
-                status["consolidation_sync"] = jobs.start(
-                    "sync-eu-consolidations",
-                    f"auto: import consolidations for {id}",
-                    {"stable_id": id},
-                )
-        return status
+    @app.get("/legislation/consolidation-check")
+    def consolidation_check_ep(id: str, start: bool = True) -> dict:
+        # Separate from the expensive status/diff payload so reading never waits
+        # on a publisher request or a per-provision amendment calculation.
+        state = facade.eu_consolidation_check(id)
+        if start and state.get("needs_check"):
+            state["job"] = jobs.start(
+                "sync-eu-consolidations", f"check consolidations for {state['base_id']}",
+                {"stable_id": state["base_id"]})
+        return state
 
     @app.get("/legislation/versions")
     def legislation_versions_ep(id: str) -> dict:
@@ -1662,12 +1652,14 @@ def create_app(config: Config | None = None) -> FastAPI:
         return facade.get_provision(id, label=label, char_start=start, char_end=end, context=n)
 
     @app.get("/documents/{stable_id:path}")
-    def document(stable_id: str, original: bool = False, reader_only: bool = False) -> dict:
+    def document(stable_id: str, original: bool = False, reader_only: bool = False,
+                 resolve_read: bool = True) -> dict:
         # Resolve a base act BEFORE assembling its expensive citator payload. The old
         # route spent several seconds building the GDPR base page solely to tell the
         # browser to request its applicable consolidation, then built that second page
         # from scratch. Explicit ``original`` keeps the base/enacted-text control intact.
-        target = facade.canonical_read_target(stable_id, original=original)
+        target = (facade.canonical_read_target(stable_id, original=original) if resolve_read
+                  else {"stable_id": stable_id, "redirected": False})
         view = (facade.get_document(target["stable_id"], reader_only=True)
                 if reader_only else facade.get_document(target["stable_id"]))
         if target.get("redirected"):

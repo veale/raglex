@@ -446,3 +446,26 @@ def test_reader_header_cannot_poison_complete_document_cache(client):
     assert complete["citations_loading"] is False
     assert complete["cited_by_count"] == 1
     assert complete["incoming"]
+
+
+def test_consolidation_check_starts_only_a_background_job(client, monkeypatch):
+    from raglex.facade import Facade
+    from raglex.jobs import JobManager
+    calls = []
+    monkeypatch.setattr(Facade, 'eu_consolidation_check', lambda self, sid:
+                        {'eligible': True, 'needs_check': True, 'base_id': '32016R0679', 'latest': None})
+    monkeypatch.setattr(JobManager, 'start', lambda self, kind, label, params:
+                        calls.append((kind, params)) or {'job_id': 'background'})
+    monkeypatch.setattr(Facade, 'legislative_status', lambda *a: pytest.fail('Waited for full currency diff'))
+    data = client.get('/legislation/consolidation-check?id=02016R0679-20180525').json()
+    assert data['job']['job_id'] == 'background'
+    assert calls == [('sync-eu-consolidations', {'stable_id': '32016R0679'})]
+    assert 'job' not in client.get('/legislation/consolidation-check?id=32016R0679&start=false').json()
+    assert len(calls) == 1
+
+
+def test_exact_document_details_cannot_switch_to_a_new_consolidation(client, monkeypatch):
+    from raglex.facade import Facade
+    monkeypatch.setattr(Facade, 'canonical_read_target', lambda *a, **kw: pytest.fail('Read changed during enrichment'))
+    data = client.get('/documents/ECLI:EU:C:2020:1?resolve_read=false').json()
+    assert data['document']['stable_id'] == 'ECLI:EU:C:2020:1'

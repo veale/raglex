@@ -772,3 +772,22 @@ def test_projected_mentions_are_unbounded_for_callers_that_count(tmp_path):
         assert len(cat.version_inherited_mentions_for(version, limit=None)) == 25
         assert len(cat.version_inherited_mentions_for(
             version, limit=None, anchor_prefixes=["article28"])) == 25
+
+
+def test_background_check_applies_to_existing_dated_versions_and_respects_success_ttl(tmp_path):
+    from datetime import datetime, timezone
+    f = _leg_facade(tmp_path)
+    state = f.eu_consolidation_check('02016R0679-20180525')
+    assert state['base_id'] == '32016R0679' and state['needs_check']
+    with f._open() as (cat, _rs, _ts):
+        cat.set_document_meta('32016R0679', {'consolidations_checked_at': datetime.now(timezone.utc).isoformat()})
+    assert not f.eu_consolidation_check('02016R0679-20180525')['needs_check']
+    assert f.eu_consolidation_check('ECLI:EU:C:2025:928') == {'eligible': False}
+
+
+def test_failed_consolidation_sync_never_claims_a_successful_check(tmp_path, monkeypatch):
+    f = _leg_facade(tmp_path)
+    monkeypatch.setattr(f, 'harvest', lambda *a, **kw: {'errors': 1, 'stored': 0})
+    assert f.sync_eu_consolidations(stable_id='32016R0679')['error']
+    with f._open() as (cat, _rs, _ts):
+        assert not cat.document_meta('32016R0679').get('consolidations_checked_at')

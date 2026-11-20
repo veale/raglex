@@ -1182,6 +1182,19 @@ def build_server(config: Config | None = None) -> MCPServer:
         )
 
     @admin
+    def repair_eu_case_copies(apply: bool = False, fetch_official: bool = False,
+                              stable_ids: Optional[list[str]] = None, limit: int = 200,
+                              after_stable_id: str = "") -> dict:
+        """Audit BAILII CJEU copies by exact ECLI/docket and judicial role. Apply hides
+        proven duplicate renditions from search and routes their links to EUR-Lex while
+        retaining their text and annotations; fetch_official recovers missing official copies."""
+        from .jobs import JobManager
+        return JobManager(facade, origin="mcp").start(
+            "repair-eu-case-copies", "reconcile BAILII EU case renditions",
+            {"apply": apply, "fetch_official": fetch_official,
+             "stable_ids": stable_ids, "limit": limit, "after_stable_id": after_stable_id})
+
+    @admin
     def repair_eu_opinions(after_stable_id: str = "", workers: int = 12) -> dict:
         """Start a resumable local repair of held CJEU Advocate General opinions.
         Re-derive titles, text and numbered paragraph segments from immutable Formex or

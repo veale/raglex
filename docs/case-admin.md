@@ -34,3 +34,32 @@ cannot silently purge another case.
 
 Ordinary source disappearance remains an upstream-status observation. A purge
 is an explicit admin operation, not an automatic reaction to a transient 404.
+
+## BAILII copies of EU cases
+
+EUR-Lex is the preferred readable rendition of a CJEU judicial work. BAILII pages
+are matched by their own ECLI or an unambiguous docket plus judicial role;
+matching names alone is insufficient. A BAILII `_O` opinion must not become the
+judgment in the same case. New imports preserve that role, and a later official
+harvest can replace a BAILII holding rather than silently skipping it as held.
+
+For existing copies, run the `repair-eu-case-copies` job (also exposed as MCP
+maintenance operation `repair_eu_case_copies`). It defaults to an audit. Scope
+`stable_ids` to a reviewed worklist; `apply: true` classifies opinions and hides
+proven duplicates from ordinary search, retaining their original text and
+annotations as alternate renditions. Their links open the official copy and
+shared ECLI identity includes their incoming citations. `fetch_official: true`
+fetches the exact missing official work before applying that preference.
+
+For example, the live audit on 20 November 2026 found the duplicate
+`euecj/2003/c10101` / `ECLI:EU:C:2003:596` (Lindqvist), and feedback #696 identified
+`ECLI:EU:C:2025:928` as a BAILII opinion incorrectly typed as a judgment.
+These are suitable `stable_ids` for a bounded first audit. This documents the
+findings and repair path; it does not assert that a live repair has run.
+
+The job checkpoints only completed items and accepts `after_stable_id` on resume.
+A fetch failure or identity disagreement retains the original copy and leaves
+an explicit failure, never a guessed match. Manual annotations on an in-place
+replacement require reanchoring before the text can be replaced. The `limit`
+bounds each attempt; `limit_reached` and `next_after_stable_id` identify remaining
+work rather than claiming corpus-wide completion.
