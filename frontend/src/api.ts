@@ -256,8 +256,8 @@ export const api = {
     const p = new URLSearchParams({ q, k: String(k), ...filters });
     return req<Hit[]>(`/search?${p}`);
   },
-  document: (id: string, original = false) => req<any>(
-    `/documents/${encodeURIComponent(id)}${original ? "?original=true" : ""}`),
+  document: (id: string, original = false, readerOnly = false) => req<any>(
+    `/documents/${encodeURIComponent(id)}?original=${original}&reader_only=${readerOnly}`),
   // the stored ORIGINAL file (guidance PDF, styled BAILII page) as a Blob — fetched
   // with auth headers (an <iframe src> can't send them), then shown via an object URL
   fetchRaw: async (id: string) => {

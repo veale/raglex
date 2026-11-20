@@ -2021,3 +2021,6 @@ table.two-col td:first-child { width: 55%; padding-right: var(--sp-4); }
    under assimilated GDPR Article 15 impossible to find. */
 .mb-via { font-weight: 600; }
 .mb-inherited + .mb-inherited { margin-top: 2px; }
+
+/* Pinpoint headings must clear the sticky application header on desktop and mobile. */
+.doc-main .reader .seg { scroll-margin-top: calc(var(--header-h, 64px) + 16px); }

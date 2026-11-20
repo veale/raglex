@@ -423,3 +423,26 @@ def test_document_biblatex_route(client):
     assert "keywords = {eu}" in data["bibtex"]
     assert "ecli = {ECLI:EU:C:2020:1}" in data["bibtex"]
     assert client.get("/document-biblatex", params={"id": "missing"}).json() == {"supported": False}
+
+
+def test_reader_header_does_not_assemble_citing_cases(client, monkeypatch):
+    from raglex.storage import Catalogue
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Reader header waited for citing documents")
+    monkeypatch.setattr(Catalogue, "top_citing_edges", forbidden)
+    response = client.get("/documents/ECLI:EU:C:2020:1?reader_only=true")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["document"]["stable_id"] == "ECLI:EU:C:2020:1"
+    assert data["citations_loading"] is True
+    assert data["incoming"] == []
+    assert client.get("/document-body?id=ECLI:EU:C:2020:1").json()["text"]
+
+
+def test_reader_header_cannot_poison_complete_document_cache(client):
+    header = client.get("/documents/ECLI:EU:C:2020:1?reader_only=true").json()
+    complete = client.get("/documents/ECLI:EU:C:2020:1").json()
+    assert header["citations_loading"] is True
+    assert complete["citations_loading"] is False
+    assert complete["cited_by_count"] == 1
+    assert complete["incoming"]

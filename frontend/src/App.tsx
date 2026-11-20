@@ -268,6 +268,12 @@ export function App() {
   useEffect(() => {
     if (restoreTo === null) return;
     const { y, hold } = restoreTo;
+    // A pinpoint owns its position, even when a cached body arrives before our
+    // second animation frame. Restoring zero here can otherwise undo its jump.
+    if (!hold) {
+      setRestoreTo(null);
+      return;
+    }
     let frame = 0, attempts = 0, done = false, settled = 0, lastHeight = -1;
     restoringRef.current = true;
     const stop = () => {
@@ -488,8 +494,8 @@ export function App() {
       )}
       {tab === "admin" && isAdmin && <AdminView open={open} navigate={navigateCorpus} />}
       {tab === "settings" && isAdmin && <SettingsView />}
-      {tab === "document" && docId && <DocumentView id={docId} open={open} openGraph={openGraph}
-        pinpoint={pinpoint} onCitation={labelCurrentDocument} />}
+      {tab === "document" && docId && <DocumentView key={docId} id={docId} open={open} openGraph={openGraph}
+        pinpoint={pinpoint} navigationKey={trailIndex} onCitation={labelCurrentDocument} />}
       {tab === "graph" && graphId && <GraphView focusId={graphId} open={open} />}
     </div>
     <PeekPanel open={open} />

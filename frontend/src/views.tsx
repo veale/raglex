@@ -1,3 +1,4 @@
+import { anchorKey, matchSegIndex, keepPinpointVisible } from "./readerNavigation";
 import { BiblatexButton } from "./BiblatexButton";
 import { Component, createContext, Fragment, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { api, CanliiBudget, Hit, ImportBatchResult, ImportItem, ImportOptions, LIIScope, LIITarget, Setting, StaticBundle, StaticBundleGroup, StaticBundleItem, StaticBundleWebhook, UsCaselawBudget } from "./api";
@@ -896,18 +897,24 @@ async function runJob(kind: "harvest-all", body: Record<string, unknown>,
 }
 
 function useAsync<T>(fn: () => Promise<T>, deps: unknown[]): [T | null, string, () => void, boolean] {
-  const [data, setData] = useState<T | null>(null);
-  const [err, setErr] = useState("");
+  const [result, setResult] = useState<{ value: T; deps: unknown[] } | null>(null);
+  const [failure, setFailure] = useState<{ message: string; deps: unknown[] } | null>(null);
   const [loading, setLoading] = useState(true);
   const [tick, setTick] = useState(0);
   useEffect(() => {
     let live = true;
-    setLoading(true); setErr("");
-    fn().then((d) => live && setData(d)).catch((e) => live && setErr(String(e)))
+    setLoading(true); setFailure(null);
+    fn().then((d) => live && setResult({ value: d, deps })).catch((e) => live && setFailure({ message: String(e), deps }))
       .finally(() => live && setLoading(false));
     return () => { live = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, tick]);
+  // Hide a previous document synchronously, before effects run: otherwise its
+  // canonical redirect and pinpoint effects can navigate/scroll the new request.
+  const data = result && deps.every((dep, i) => Object.is(dep, result.deps[i]))
+    ? result.value : null;
+  const err = failure && deps.every((dep, i) => Object.is(dep, failure.deps[i]))
+    ? failure.message : "";
   return [data, err, () => setTick((t) => t + 1), loading];
 }
 
@@ -1551,38 +1558,6 @@ function labelNum(label: string): string | null {
   return m ? m[1] : null;
 }
 
-// Canonical key for a pinpoint/segment so a citation anchor ("Article 4") matches the
-// segment that carries it even when the segment label also has the heading text ("Article 4
-// Definitions"). Typed (art/rec/s/…) so "Recital 5" and "Article 5" never collide; a bare
-// number ("1." / "[12]") stays number-only so judgment paragraphs still match.
-const _ANCHOR_TYPE: Record<string, string> = {
-  article: "art", art: "art", recital: "rec", rec: "rec", section: "s", sec: "s", s: "s",
-  schedule: "sch", sch: "sch", paragraph: "para", para: "para", regulation: "reg", reg: "reg",
-  rule: "rule", point: "pt", pt: "pt", annex: "annex",
-};
-function anchorKey(text: string): string | null {
-  const t = (text || "").trim().toLowerCase().replace(/^[[(]/, "");
-  const roman = (value: string) => {
-    if (/^\d+$/.test(value)) return value;
-    const vals: Record<string, number> = { i: 1, v: 5, x: 10, l: 50, c: 100 };
-    const chars = value.toLowerCase().split("");
-    return String(chars.reduce((sum, char, i) =>
-      sum + (chars.slice(i + 1).some((later) => vals[later] > vals[char])
-        ? -vals[char] : vals[char]), 0));
-  };
-  const reversed = /^(?:point|pt)\.?\s*(\d+[a-z]?)\s+of\s+annexe?\.?\s+([ivxlc]+|\d+)\b/i.exec(t);
-  if (reversed) return `annex:${roman(reversed[2])}:pt:${reversed[1]}`;
-  const annex = /^annexe?\.?\s+([ivxlc]+|\d+)(?![a-z0-9])(?:\s*,?\s*(?:point|pt)\.?\s*(\d+[a-z]?))?/i.exec(t);
-  if (annex) return `annex:${roman(annex[1])}${annex[2] ? `:pt:${annex[2]}` : ""}`;
-  // Multi-level numbers are real citation units: "paragraph 3.19" of a code of
-  // practice, "r 3.1" of the rules. Stopping at the first dot folded every paragraph of
-  // a chapter onto its chapter number. Must stay identical to the server's _anchor_key.
-  const m = /^([a-z]+)?\.?\s*(\d+(?:\.\d+)*[a-z]?)/.exec(t);
-  if (!m || !m[2]) return null;
-  const typ = m[1] ? _ANCHOR_TYPE[m[1]] : "";
-  return typ ? `${typ}:${m[2]}` : m[2];
-}
-
 // Render one segment's body, de-duplicating the paragraph number: judgments store the
 // number both as a label AND at the head of the prose ("1. This is an appeal…"). When the
 // prose already carries it, we drop the separate label and style the inline number instead
@@ -1846,23 +1821,6 @@ export function PeekPanel({ open }: { open: (id: string, a?: string) => void }) 
       </div>
     </aside>
   );
-}
-
-// match an anchor ("para 80", "Article 17", "s. 14") to a segment; paragraph
-// pinpoints match by number, legislation pinpoints by normalised label.
-function matchSegIndex(segs: any[], anchor?: string): number {
-  if (!anchor || !segs?.length) return -1;
-  const para = /para\.?\s*(\d+)|^\[?(\d+)\]?$/i.exec(anchor.trim());
-  const num = para && (para[1] || para[2]);
-  if (num) {
-    const i = segs.findIndex((s) => new RegExp(`^\\[?${num}[.\\]]?\\b`).test((s.label || "").trim()));
-    if (i >= 0) return i;
-  }
-  const norm = (x: string) => (x || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
-  const a = norm(anchor);
-  let i = segs.findIndex((s) => norm(s.label) === a);
-  if (i < 0 && a.length > 2) i = segs.findIndex((s) => norm(s.label).includes(a));
-  return i;
 }
 
 // A compact, self-contained preview of a cited authority — its name, how often it's
@@ -2219,10 +2177,10 @@ function LiiLinks({ id }: { id: string }) {
   );
 }
 
-function Reader({ id, incoming, pinpoint, oscola, landingUrl, title }:
-  { id: string; incoming: any[]; pinpoint?: string | null; oscola?: OscolaCite | null; landingUrl?: string; title?: string }) {
+function Reader({ id, incoming, pinpoint, navigationKey, oscola, landingUrl, title }:
+  { id: string; incoming: any[]; pinpoint?: string | null; navigationKey?: number; oscola?: OscolaCite | null; landingUrl?: string; title?: string }) {
   const { canWrite } = useAuth();  // gate per-paragraph "link authority" (＋) for readers
-  const [body, , reloadBody] = useAsync(() => api.documentBody(id), [id]);
+  const [body, bodyErr, reloadBody] = useAsync(() => api.documentBody(id), [id]);
   // "original" pane: the stored source file (guidance PDF via the linkified pdf.js
   // viewer, styled BAILII HTML in a sandboxed frame) alongside the extracted text
   const rawKind = body?.raw_ext === "pdf" ? "pdf"
@@ -2234,7 +2192,7 @@ function Reader({ id, incoming, pinpoint, oscola, landingUrl, title }:
   // per-paragraph "mentioned by" roll-up (who cites each paragraph, most-authoritative first).
   // Index it by a canonical anchor key so a citation to "Article 4" matches the segment whose
   // label is "Article 4 Definitions"; keep the real citation anchor for the "see all" filter.
-  const [mentions] = useAsync(() => api.mentions(id), [id]);
+  const [mentions, mentionsErr, reloadMentions] = useAsync(() => api.mentions(id), [id]);
   const byAnchor: Record<string, { anchor: string; list: any[] }> = {};
   for (const [k, list] of Object.entries((mentions?.by_anchor || {}) as Record<string, any[]>)) {
     const ck = anchorKey(k);
@@ -2289,8 +2247,11 @@ function Reader({ id, incoming, pinpoint, oscola, landingUrl, title }:
   useEffect(() => {
     if (!body || !pinpoint) return;
     const idx = matchSegIndex(allSegments, pinpoint);
-    if (idx >= 0) setTimeout(() => scrollToSeg(segId(allSegments[idx].label)), 80);
-  }, [body, pinpoint, allSegments]);
+    if (idx < 0 || view !== "text") return;
+    const el = readerRef.current?.querySelector<HTMLElement>(`#${segId(allSegments[idx].label)}`);
+    if (!el) return;
+    return keepPinpointVisible(el);
+  }, [body, pinpoint, navigationKey, allSegments, view]);
   // Announce this text as the one in the main window, so a sidebar's pincite into it
   // scrolls here instead of opening the same passage a second time alongside. Only
   // while there is text to scroll TO: with the reader still loading, or showing the
@@ -2306,6 +2267,7 @@ function Reader({ id, incoming, pinpoint, oscola, landingUrl, title }:
         // No matching provision — still not a second copy of this document: the top of
         // the text is what an unpinpointed citation of it means. But if there is no
         // segment at all to scroll to, say so and let the preview answer the click.
+        if (anchor && idx < 0) return false;
         const label = (idx >= 0 ? allSegments[idx] : allSegments[0])?.label;
         if (!label) return false;
         scrollToSeg(segId(label));
@@ -2314,6 +2276,7 @@ function Reader({ id, incoming, pinpoint, oscola, landingUrl, title }:
     });
     return () => setMainDoc(null);
   }, [id, allSegments, canReveal, setMainDoc]);
+  if (bodyErr) return <p className="err">Text could not load. <button onClick={reloadBody}>Retry</button></p>;
   if (!body) return <p className="muted">Loading text…</p>;
   if (!body.text && !rawKind) return (
     <div>
@@ -2405,6 +2368,8 @@ function Reader({ id, incoming, pinpoint, oscola, landingUrl, title }:
                   {r.src_anchor && <span className="muted"> ({r.src_anchor})</span>}
                 </div>
               ))}
+              {!mentions && !mentionsErr && <div className="muted">Loading citations…</div>}
+              {mentionsErr && <div className="err">Citations unavailable. <button onClick={reloadMentions}>Retry</button></div>}
               {mb && mb.list.length > 0
                 && <MentionedBy list={mb.list} target={id} anchor={s.label} />}
               <PendingOnProvision rows={pendingFor(s.label)} target={id} anchor={s.label} />
@@ -2465,6 +2430,8 @@ function Reader({ id, incoming, pinpoint, oscola, landingUrl, title }:
               <div className="pinned" key={j}>💬 {r.relationship_type}: <DocLink id={r.src_id} onOpen={() => peek.push({ kind: "doc", id: r.src_id })}>{r.src_title || r.src_id}</DocLink>
                 {r.src_anchor && <span className="muted"> ({r.src_anchor})</span>}</div>
             ))}
+            {!mentions && !mentionsErr && <div className="muted">Loading citations…</div>}
+            {mentionsErr && <div className="err">Citations unavailable. <button onClick={reloadMentions}>Retry</button></div>}
             {mb && mb.list.length > 0
               && <MentionedBy list={mb.list} target={id} anchor={s.label} />}
             <PendingOnProvision rows={pendingFor(s.label)} target={id} anchor={s.label} />
@@ -2516,7 +2483,10 @@ function Reader({ id, incoming, pinpoint, oscola, landingUrl, title }:
       <div className="doc-layout">
         <DocNav segs={navSegs} text={navText} oscola={oscola} title={title} landingUrl={landingUrl} id={id} />
         <MobileJumpNav segs={navSegs} />
-        <div className="doc-main" ref={readerRef}>{languageBanner}{chips}{pdfBanner}{tabs}{main}</div>
+        <div className="doc-main" ref={readerRef}>
+          {pinpoint && view === "text" && matchSegIndex(allSegments, pinpoint) < 0
+            && <p role="alert" className="err">Could not find {pinpoint} in this text. Choose a provision from the document index.</p>}
+          {languageBanner}{chips}{pdfBanner}{tabs}{main}</div>
         {view === "text" && body.text && (
           <Minimap containerRef={readerRef} segs={segs || []} cites={cites}
             mentionAnchors={mentionAnchors} textLen={body.text.length} />
@@ -3177,11 +3147,12 @@ function DocumentExportButton({ id, title, citation }: { id: string; title: stri
   </>;
 }
 
-export function DocumentView({ id, open, openGraph, pinpoint, onCitation }: {
+export function DocumentView({ id, open, openGraph, pinpoint, navigationKey, onCitation }: {
   id: string;
   open: (id: string, a?: string, replace?: boolean) => void;
   openGraph: (id: string) => void;
   pinpoint?: string | null;
+  navigationKey?: number;
   onCitation?: (citation: string) => void;
 }) {
   const [displayId, setDisplayId] = useState(id);
@@ -3190,8 +3161,12 @@ export function DocumentView({ id, open, openGraph, pinpoint, onCitation }: {
     setDisplayId(id);
     setShowingOriginal(false);
   }, [id]);
-  const [doc, err, reload] = useAsync(
-    () => api.document(displayId, showingOriginal), [displayId, showingOriginal]);
+  const [header, err, reload] = useAsync(
+    () => api.document(displayId, showingOriginal, true), [displayId, showingOriginal]);
+  const [details, detailsErr, reloadDetails] = useAsync(
+    () => header ? api.document(displayId, showingOriginal) : Promise.resolve(null),
+    [displayId, showingOriginal, header]);
+  const doc = details || header;
   const canonicalRead = doc?.read_target?.redirected
     ? doc.read_target.stable_id
     : doc?.canonical_read?.stable_id;
@@ -3247,13 +3222,13 @@ export function DocumentView({ id, open, openGraph, pinpoint, onCitation }: {
               const el = document.getElementById("cited-by-panel");
               if (el) { el.scrollIntoView({ behavior: "smooth", block: "start" }); el.classList.add("seg-flash"); setTimeout(() => el.classList.remove("seg-flash"), 1500); }
               else tray.push({ kind: "mentions", target: d.stable_id, label: "Citations to this decision" });
-            }}>Cited by <b>{doc.cited_by_count ?? 0}</b> ↓</a>
+            }}>Cited by <b>{doc.citations_loading ? "loading…" : doc.cited_by_count ?? 0}</b> ↓</a>
           <span className="summary-sep">|</span>
           <a className="summary-stat" title="Distinct cases this document cites"
-            onClick={() => tray.push({ kind: "cites", target: d.stable_id, family: "cases", label: "Cases cited" })}>Cases cited <b>{doc.cases_cited_count ?? 0}</b></a>
+            onClick={() => tray.push({ kind: "cites", target: d.stable_id, family: "cases", label: "Cases cited" })}>Cases cited <b>{doc.citations_loading ? "loading…" : doc.cases_cited_count ?? 0}</b></a>
           <span className="summary-sep">|</span>
           <a className="summary-stat" title="Distinct statutory material this document cites"
-            onClick={() => tray.push({ kind: "cites", target: d.stable_id, family: "statute", label: "Statutory material cited" })}>Statutory material cited <b>{doc.statute_cited_count ?? 0}</b></a>
+            onClick={() => tray.push({ kind: "cites", target: d.stable_id, family: "statute", label: "Statutory material cited" })}>Statutory material cited <b>{doc.citations_loading ? "loading…" : doc.statute_cited_count ?? 0}</b></a>
         </div>
         <CitatorStrip id={d.stable_id} />
         {/* Who decided it, and who argued it — read off the judgment's own first page
@@ -3356,9 +3331,11 @@ export function DocumentView({ id, open, openGraph, pinpoint, onCitation }: {
       {d.doc_type === "legislation" && <PendingReferencesBox id={d.stable_id} open={open} />}
       {d.doc_type === "legislation" && <LegStatusBanner id={d.stable_id} open={open} />}
       <div className="panel">
-        <Reader id={d.stable_id} incoming={doc.incoming || []} pinpoint={pinpoint}
+        <Reader key={d.stable_id} id={d.stable_id} incoming={doc.incoming || []} pinpoint={pinpoint} navigationKey={navigationKey}
           oscola={doc.oscola} title={d.title || d.stable_id} landingUrl={d.landing_url} />
       </div>
+      {doc.citations_loading && <p className="muted loading-pulse">Loading citing documents…</p>}
+      {detailsErr && <p className="err">Citing documents could not load. <button onClick={reloadDetails}>Retry</button></p>}
       {(doc.incoming || []).length > 0 &&
         <div id="cited-by-panel"><CitedByPanel id={d.stable_id} incoming={doc.incoming}
           count={doc.version_cited_by_count ?? doc.direct_cited_by_count ?? doc.cited_by_count}

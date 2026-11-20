@@ -5,10 +5,12 @@ body for the first plausible reference, or use PDF page counts as journal pages.
 """
 from __future__ import annotations
 
+import hashlib
 import io
 from pathlib import Path
 import re
 import zipfile
+import unicodedata
 from urllib.parse import quote
 
 from .courts import COURT_ISSUED, lookup
@@ -111,6 +113,43 @@ def journal_reference(raw: bytes) -> dict:
     return {}
 
 
+def citation_key(doc: dict, fields: dict, jurisdiction: str) -> str:
+    """Short ASCII words plus the authority's own identifier; never Python's hash.
+
+    Retain court/year/number (not just the title) so similarly named authorities
+    stay distinct. Opinions and orders must not share their judgment's key.
+    """
+    def words(value: str) -> list[str]:
+        ascii_text = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode()
+        return re.findall(r"[A-Za-z0-9]+", ascii_text)
+
+    stop = {"the", "a", "an", "of", "and", "in", "on", "for", "v", "vs"}
+    name = [word for word in words(fields.get("title", ""))
+            if word.lower() not in stop and not word.isdigit()][:3]
+    prefix = "".join(word[:1].upper() + word[1:] for word in name)[:36] or "Authority"
+    sid = doc["stable_id"]
+    if jurisdiction == "European Union" and doc["doc_type"] != "legislation":
+        # CELEX distinguishes the opinion, order and application in the same docket.
+        role = re.match(r"6\d{4}(CJ|CC|CO|CN)", sid, re.I)
+        suffix = "".join(words(fields.get("number") or fields.get("ecli") or sid))
+        if len(suffix) > 32:
+            # Joined cases can list dozens of dockets; retain the lead case and a
+            # deterministic digest of the complete list rather than a giant key.
+            lead = re.search(r"[CTF]-\d+/\d+", fields.get("number", ""))
+            digest = hashlib.sha256(suffix.encode()).hexdigest()[:8]
+            suffix = ("".join(words(lead[0])) if lead else suffix[:16]) + digest
+        if not role and fields.get("number") and sid.startswith("ECLI:"):
+            # An ECLI-only holding may be a later order in the same case. Its
+            # publication year and sequence distinguish it without punctuation.
+            publication_year, sequence = sid.rsplit(":", 2)[-2:]
+            suffix += "E" + "".join(words(publication_year + sequence))
+        suffix += {"CC": "Opinion", "CO": "Order", "CN": "Application"}.get(
+            role[1].upper() if role else "", "Opinion" if doc["doc_type"] == "opinion" else "")
+    else:
+        suffix = "".join(words(sid))
+    return prefix + suffix
+
+
 def export_entry(doc: dict, meta: dict, jurisdiction: str, *, journal: dict | None = None) -> dict | None:
     sid = doc["stable_id"]
     kind = doc["doc_type"]
@@ -204,7 +243,7 @@ def export_entry(doc: dict, meta: dict, jurisdiction: str, *, journal: dict | No
     fields["url"] = quote(str(url), safe=":/?#[]@!$&'()*+,;=%~")
     if year:
         fields.setdefault("date", year)
-    key = "raglex-" + re.sub(r"[^A-Za-z0-9:-]+", "-", sid).strip("-")
+    key = citation_key(doc, fields, jurisdiction)
     entrytype = "legislation" if kind == "legislation" else "jurisdiction"
     bib = f"@{entrytype}{{{key},\n" + "".join(
         f"  {k} = {{{'{' + _escape(v) + '}' if k == 'title' else v if k == 'url' else _escape(v)}}},\n"

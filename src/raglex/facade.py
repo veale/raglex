@@ -2145,10 +2145,12 @@ class Facade:
             "redirected": bool(current),
         }
 
-    def get_document(self, stable_id: str) -> dict:
+    def get_document(self, stable_id: str, *, reader_only: bool = False) -> dict:
         """The reader/citator payload for one document. Cached (see _doc_cache): assembling
         a mega-authority's cited-by panel is expensive, and it's re-opened far more often
         than the graph changes under it."""
+        if reader_only:
+            return self._get_document_uncached(stable_id, reader_only=True)
         import os as _os
         import time as _time
         try:
@@ -2172,7 +2174,7 @@ class Facade:
                     self._doc_cache.pop(next(iter(self._doc_cache)))
         return view
 
-    def _get_document_uncached(self, stable_id: str) -> dict:
+    def _get_document_uncached(self, stable_id: str, *, reader_only: bool = False) -> dict:
         with self._open() as (cat, _rs, ts):
             doc = cat.get_document(stable_id)
             if doc is None:
@@ -2189,7 +2191,7 @@ class Facade:
                 cat.applicable_consolidation(stable_id)
                 if doc["doc_type"] == "legislation" and not version_base else None
             )
-            rels = [dict(r) for r in cat.relations_for(stable_id)]
+            rels = [] if reader_only else [dict(r) for r in cat.relations_for(stable_id)]
             suppressed = [r for r in rels if r["relationship_type"] == "suppressed"]
             # "Cited by" (JADE's reverse-citation gloss) — one row per citing document
             # (a doc may cite this many times), enriched with the citing doc's name +
@@ -2201,69 +2203,77 @@ class Facade:
             # Python and pinned a pool connection for seconds per page view
             # (a prime suspect in the pool-exhaustion freezes). `inferred` edges
             # (heuristic carry-forwards) are excluded there and counted apart.
-            ids_self = cat.document_identity_ids(stable_id)
-            direct_edges = [dict(r) for r in cat.top_citing_edges(ids_self, limit=600)]
-            version_edges: list[dict] = []
-            for row in cat.version_inherited_mentions_for(stable_id, limit=5000):
-                projected = dict(row)
-                projected["version_inherited"] = True
-                projected["dst_id"] = stable_id
-                version_edges.append(projected)
-            # A citer can name both the base CELEX and the dated expression in the same
-            # passage. Prefer its literal direct-to-version edge and do not paint it twice.
-            seen_edges = {
-                (r["src_id"], r["dst_anchor"], r["context_start"], r["context_end"])
-                for r in direct_edges
-            }
-            version_edges = [
-                r for r in version_edges
-                if (r["src_id"], r["dst_anchor"], r["context_start"], r["context_end"])
-                not in seen_edges
-            ]
-            combined_edges = self._collapse_version_citers(
-                cat, [*direct_edges, *version_edges])
-            combined_edges.sort(
-                key=lambda r: float(r.get("src_pagerank") or 0.0), reverse=True)
-            incoming = self._assemble_cited_by(cat, combined_edges, cap=200)
-            collapsed_version_edges = self._collapse_version_citers(cat, version_edges)
-            # A dated consolidation can carry hundreds of thousands of inferred
-            # ``applicable_version`` occurrence edges projected from its base act. They
-            # are internal routing scaffolding, not an extra citator panel (the version
-            # family count below is the reader-facing number). Counting their distinct
-            # sources delayed opening the GDPR by ~2 seconds for a value never shown.
-            incoming_summary = cat.cited_by_summary(
-                ids_self, include_inferred=not bool(version_base))
-            cited_by_total = incoming_summary["documents"]
-            version_cited_by_total = cat.cited_by_family_count(
-                [*ids_self, *([version_base] if version_base else [])])
-            mapping_rows = [dict(r) for r in cat.provision_mappings(stable_id)]
-            inherited_edges = [dict(r) for r in cat.inherited_mentions_for(
-                stable_id, limit=1200)]
-            inherited_incoming = self._assemble_cited_by(
-                cat, inherited_edges, cap=400)
-            direct_citer_ids = {row["src_id"] for row in incoming}
-            inherited_citer_ids = {row["src_id"] for row in inherited_incoming}
-            inherited_by_mapping: dict[int, set[str]] = {}
-            for row in inherited_edges:
-                inherited_by_mapping.setdefault(int(row["mapping_id"]), set()).add(
-                    row["src_id"])
-            for row in mapping_rows:
-                row["mentioned_by_count"] = len(
-                    inherited_by_mapping.get(int(row["mapping_id"]), set()))
-            inferred_total = incoming_summary["inferred_documents"]
-            preparatory_count = incoming_summary["preparatory_documents"]
-            # Summary line: distinct authorities this document cites, split into cases vs
-            # statutory material by the citation's entity_kind (OSCOLA's two source families).
-            _STATUTE = {"act", "regulation", "directive", "treaty", "eu_instrument"}
-            cases_cited: set = set()
-            statute_cited: set = set()
-            for c in cat.citations_for(stable_id):
-                ek = (c["entity_kind"] or "").lower()
-                key = c["candidate_id"] or c["raw"]
-                if ek in _STATUTE:
-                    statute_cited.add(key)
-                elif ek:
-                    cases_cited.add(key)
+            # The web reader must not wait for reverse-citation aggregation. Keep
+            # the complete API contract as the default for MCP and other callers.
+            incoming, inherited_incoming, mapping_rows = [], [], []
+            direct_citer_ids, inherited_citer_ids = set(), set()
+            collapsed_version_edges = []
+            cited_by_total = version_cited_by_total = inferred_total = preparatory_count = 0
+            cases_cited, statute_cited = set(), set()
+            if not reader_only:
+                ids_self = cat.document_identity_ids(stable_id)
+                direct_edges = [dict(r) for r in cat.top_citing_edges(ids_self, limit=600)]
+                version_edges: list[dict] = []
+                for row in cat.version_inherited_mentions_for(stable_id, limit=5000):
+                    projected = dict(row)
+                    projected["version_inherited"] = True
+                    projected["dst_id"] = stable_id
+                    version_edges.append(projected)
+                # A citer can name both the base CELEX and the dated expression in the same
+                # passage. Prefer its literal direct-to-version edge and do not paint it twice.
+                seen_edges = {
+                    (r["src_id"], r["dst_anchor"], r["context_start"], r["context_end"])
+                    for r in direct_edges
+                }
+                version_edges = [
+                    r for r in version_edges
+                    if (r["src_id"], r["dst_anchor"], r["context_start"], r["context_end"])
+                    not in seen_edges
+                ]
+                combined_edges = self._collapse_version_citers(
+                    cat, [*direct_edges, *version_edges])
+                combined_edges.sort(
+                    key=lambda r: float(r.get("src_pagerank") or 0.0), reverse=True)
+                incoming = self._assemble_cited_by(cat, combined_edges, cap=200)
+                collapsed_version_edges = self._collapse_version_citers(cat, version_edges)
+                # A dated consolidation can carry hundreds of thousands of inferred
+                # ``applicable_version`` occurrence edges projected from its base act. They
+                # are internal routing scaffolding, not an extra citator panel (the version
+                # family count below is the reader-facing number). Counting their distinct
+                # sources delayed opening the GDPR by ~2 seconds for a value never shown.
+                incoming_summary = cat.cited_by_summary(
+                    ids_self, include_inferred=not bool(version_base))
+                cited_by_total = incoming_summary["documents"]
+                version_cited_by_total = cat.cited_by_family_count(
+                    [*ids_self, *([version_base] if version_base else [])])
+                mapping_rows = [dict(r) for r in cat.provision_mappings(stable_id)]
+                inherited_edges = [dict(r) for r in cat.inherited_mentions_for(
+                    stable_id, limit=1200)]
+                inherited_incoming = self._assemble_cited_by(
+                    cat, inherited_edges, cap=400)
+                direct_citer_ids = {row["src_id"] for row in incoming}
+                inherited_citer_ids = {row["src_id"] for row in inherited_incoming}
+                inherited_by_mapping: dict[int, set[str]] = {}
+                for row in inherited_edges:
+                    inherited_by_mapping.setdefault(int(row["mapping_id"]), set()).add(
+                        row["src_id"])
+                for row in mapping_rows:
+                    row["mentioned_by_count"] = len(
+                        inherited_by_mapping.get(int(row["mapping_id"]), set()))
+                inferred_total = incoming_summary["inferred_documents"]
+                preparatory_count = incoming_summary["preparatory_documents"]
+                # Summary line: distinct authorities this document cites, split into cases vs
+                # statutory material by the citation's entity_kind (OSCOLA's two source families).
+                _STATUTE = {"act", "regulation", "directive", "treaty", "eu_instrument"}
+                cases_cited: set = set()
+                statute_cited: set = set()
+                for c in cat.citations_for(stable_id):
+                    ek = (c["entity_kind"] or "").lower()
+                    key = c["candidate_id"] or c["raw"]
+                    if ek in _STATUTE:
+                        statute_cited.add(key)
+                    elif ek:
+                        cases_cited.add(key)
             # "Also cited as" — the report citations / application numbers aliased to this
             # document (parallel mining, report matching, user confirmations). Human-citable
             # forms only: a bracketed-year report or an ECHR appno; machine ids stay hidden.
@@ -2287,9 +2297,10 @@ class Facade:
             inherited_recitals = (
                 self._inherited_recitals(
                     cat, ts, stable_id, include_citations=False)
-                if version_base else None
+                if version_base and not reader_only else None
             )
             return {
+                "citations_loading": reader_only,
                 "document": dict(doc),
                 "oscola": _oscola_cite(doc, meta),  # this document's own OSCOLA citation
                 # the reader shows names, never slugs: "Court of Appeal (Civil

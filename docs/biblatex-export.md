@@ -36,3 +36,10 @@ metadata. A PDF-only holding without an extracted OJ masthead will therefore nee
 manual verification. The local corpus can be empty, so regression coverage uses
 representative source headers, plus API integration tests. Example exports were also
 compiled with LaTeX, Biber and the installed oscola style.
+
+Clipboard citation keys contain ASCII letters and digits only. They use up to three
+significant title words in CamelCase followed by the case number (for example,
+`EcoleCommissionC1224`), with `Opinion` or `Order` to distinguish companion EU
+publications. UK authorities retain their court/year/number; legislation retains its
+stable act identifier. Long joined-case lists use the lead docket and a short,
+deterministic digest. Existing bibliography entries are not rewritten.

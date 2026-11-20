@@ -1,4 +1,5 @@
 import io
+import re
 import zipfile
 from contextlib import contextmanager
 
@@ -139,3 +140,35 @@ def test_modern_formex_no_doc_oj_identifier_from_live_ai_act():
     assert oj["eid"] == "2024/1689"
     assert not result["warnings"] and "pages =" not in result["bibtex"]
     assert "journaltitle = {OJ L, 2024/1689}" in result["bibtex"]
+
+
+def test_readable_punctuation_free_keys():
+    def key(document, jurisdiction):
+        bib = export_entry(document, {}, jurisdiction)["bibtex"]
+        return re.search(r"@\w+\{([^,]+),", bib)[1]
+    case = doc("62024CJ0012", "École & Commission (Case C-12/24)", "judgment")
+    assert key(case, "European Union") == "EcoleCommissionC1224"
+    opinion = {**case, "stable_id": "62024CC0012", "doc_type": "opinion"}
+    assert key(opinion, "European Union") == "EcoleCommissionC1224Opinion"
+    for document, jurisdiction in [
+        (case, "European Union"), (opinion, "European Union"),
+        (doc("uksc/2021/12", "O'Brien v Secretary of State", "judgment"), "United Kingdom"),
+        (doc("32022R2065", "Regulation (EU) 2022/2065"), "European Union"),
+    ]:
+        assert re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", key(document, jurisdiction))
+
+
+def test_citation_keys_distinguish_orders_ecli_publications_and_bound_joined_cases():
+    from raglex.citations.biblatex import citation_key
+    fields = {"title": "Alpha v Beta", "number": "C-12/24"}
+    judgment = citation_key(doc("62024CJ0012", "", "judgment"), fields, "European Union")
+    order = citation_key(doc("62024CO0012", "", "judgment"), fields, "European Union")
+    assert judgment == "AlphaBetaC1224"
+    assert order == "AlphaBetaC1224Order"
+    ecli_keys = [citation_key(doc(f"ECLI:EU:C:2025:{n}", "", "judgment"), fields, "European Union")
+                 for n in (1, 2)]
+    assert len(set(ecli_keys)) == 2
+    fields["number"] = " and ".join(f"C-{n}/24" for n in range(1, 50))
+    joined = citation_key(doc("62024CJ0001", "", "judgment"), fields, "European Union")
+    assert len(joined) < 40
+    assert joined == citation_key(doc("62024CJ0001", "", "judgment"), fields, "European Union")
