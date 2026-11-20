@@ -492,7 +492,8 @@ def test_official_eu_harvest_replaces_bailii_instead_of_deduping_it(catalogue, r
     secondary = _rec(sid, 'BAILII opinion text')
     secondary.source = 'eu-cellar'
     secondary.landing_url = 'https://www.bailii.org/eu/cases/EUECJ/2025/C42124_O.html'
-    secondary.extra = {'imported': 'bailii-parquet'}
+    secondary.extra = {'imported': 'bailii-parquet', 'search_excluded': True,
+                       'search_exclusion_reason': 'unverified_bailii_eu_rendition'}
     catalogue.upsert_document(secondary)
     official = _rec(sid, 'Official EUR-Lex opinion text', raw=b'<official/>')
     official.source = 'eu-cellar'
@@ -509,6 +510,7 @@ def test_official_eu_harvest_replaces_bailii_instead_of_deduping_it(catalogue, r
     assert result.fetched == 1 and result.stored == 1
     assert catalogue.get_document(sid)['doc_type'] == 'opinion'
     assert catalogue.get_document(sid)['landing_url'] == official.landing_url
+    assert catalogue.get_document(sid)['search_excluded'] == 0
     repeat = Pipeline(catalogue, rawstore).run(adapter, backfill=True)
     assert repeat.fetched == 0 and repeat.deduped == 1
 

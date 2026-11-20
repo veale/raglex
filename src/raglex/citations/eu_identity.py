@@ -90,3 +90,69 @@ def prefer_official_rendition(cat, old_id: str, official_id: str) -> bool:
     for alias in meta.get("bailii_citations", []):
         cat.put_alias(str(alias).casefold(), official_id, source="official-eu-rendition", commit=False)
     return True
+
+
+BAILII_REVIEW_REASON = "unverified_bailii_eu_rendition"
+
+
+def verified_bailii_fallback(doc, meta: dict) -> bool:
+    """A recorded comparison, bound to this exact copy, can justify a fallback.
+
+    Imports cannot declare themselves better. A reviewer must document the official
+    identity, checked URLs and actual gap; 'not held locally' and text length are
+    deliberately not accepted findings. This validates a review record, not quality.
+    """
+    from datetime import datetime
+    from ..adapters.bailii_corpus import bailii_path_to_slug
+    if not doc["has_text"] or not doc["payload_hash"]:
+        return False
+    review = meta.get("bailii_fallback_review")
+    if not isinstance(review, dict) or review.get("verified") is not True:
+        return False
+    finding = review.get("finding")
+    if finding not in {"official_unavailable", "official_incomplete", "official_extraction_defect"}:
+        return False
+    if not str(review.get("evidence") or "").strip() or review.get("bailii_payload_hash") != doc["payload_hash"]:
+        return False
+    try:
+        datetime.fromisoformat(str(review["reviewed_at"]).replace("Z", "+00:00"))
+    except (KeyError, TypeError, ValueError):
+        return False
+    identity = bailii_case_identity(bailii_path_to_slug(doc["landing_url"]) or doc["stable_id"])
+    identifiers = {identity.get("celex"), meta.get("celex"), doc["ecli"], doc["stable_id"]}
+    if review.get("official_identifier") not in {i for i in identifiers if i and re.match(r"^(?:ECLI:EU:|6\d{4}[CTF])", i)}:
+        return False
+    urls = review.get("official_urls")
+    if not isinstance(urls, list) or not urls or not all(
+        urlparse(str(url)).scheme == "https"
+        and urlparse(str(url)).hostname in {"eur-lex.europa.eu", "publications.europa.eu", "curia.europa.eu"}
+        for url in urls
+    ):
+        return False
+    return finding == "official_unavailable" or bool(review.get("official_payload_hash"))
+
+
+def apply_bailii_review_policy(cat, doc, meta: dict) -> bool:
+    """Quarantine unreviewed imports without deleting their evidence or annotations."""
+    if not is_bailii_copy(doc, meta):
+        return False
+    approved = verified_bailii_fallback(doc, meta)
+    if approved:
+        # A fallback review never reverses an unrelated exclusion or withdrawal.
+        if meta.get("search_exclusion_reason") == BAILII_REVIEW_REASON and not meta.get("publication_withdrawn"):
+            cat.conn.execute("UPDATE documents SET search_excluded=0 WHERE stable_id=?", (doc["stable_id"],))
+            meta.pop("search_exclusion_reason", None)
+    else:
+        cat.conn.execute("UPDATE documents SET search_excluded=1 WHERE stable_id=?", (doc["stable_id"],))
+        meta.setdefault("search_exclusion_reason", BAILII_REVIEW_REASON)
+    meta["bailii_review_status"] = "verified_fallback" if approved else "unverified"
+    cat.set_document_meta(doc["stable_id"], meta, commit=False)
+    return not approved
+
+
+def bailii_reader_notice(doc, meta: dict) -> str | None:
+    if not is_bailii_copy(doc, meta):
+        return None
+    if verified_bailii_fallback(doc, meta):
+        return "Verified BAILII fallback. The recorded comparison identifies a gap in the official text: " + meta["bailii_fallback_review"]["evidence"]
+    return "Unreviewed BAILII copy. This copy has not been shown to fill a gap in the official EUR-Lex text."

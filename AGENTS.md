@@ -110,7 +110,21 @@ to a new one. A third-party dump of a source we already harvest is usually *wors
 so importing it wholesale puts worse documents in front of better ones and reports it as a
 successful backfill. Scope the import to what the live source cannot supply.
 
-## 6. Another agent may be working in this checkout
+## 6. EUR-Lex is the default for EU court decisions
+
+Do not serve BAILII copies as ordinary alternatives to CJEU/General Court judgments,
+orders or AG opinions. If a readable official copy is held, retain useful report/id
+aliases without importing another BAILII text. Unmatched BAILII imports stay excluded
+from ordinary search pending comparison with the official source.
+
+An exception needs a documented, case-specific finding that the official text is
+unavailable, incomplete or incorrectly extracted, with checked official URLs and the
+actual evidence. An item not held locally, a transient fetch failure, or a longer
+BAILII text is not proof. Bind reviews to the compared payloads and retain provenance;
+do not silently replace an official text. Preserve existing archives and annotations
+while auditing them rather than deleting them wholesale.
+
+## 7. Another agent may be working in this checkout
 
 Stage the exact paths you changed and commit them together — a module and its registration
 in one commit. Never `git commit -a`: it sweeps up the other agent's uncommitted work. If

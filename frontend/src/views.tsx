@@ -1869,6 +1869,7 @@ function DocPeek({ id, anchor, raw, onCite, openFull }:
   const cites = body?.citations || [];
   return (
     <SelectionShorthand docId={id} onLinked={reloadBody}>
+      {doc.rendition_notice && <p className="leg-version-state" role="note">{doc.rendition_notice}</p>}
       <div className="peek-doc-head">
         <b><Oscola c={(doc as any)?.oscola} fallback={d?.title || id} /></b>
         <div className="muted" style={{ fontSize: 12 }}>
@@ -3228,6 +3229,7 @@ export function DocumentView({ id, open, openGraph, pinpoint, navigationKey, onC
     <div>
       {d.doc_type === "legislation" && <ConsolidationNotice id={d.stable_id}
         open={(target) => open(target, pinpoint || undefined)} />}
+      {doc.rendition_notice && <p className="leg-version-state" role="note">{doc.rendition_notice}</p>}
       <div className="panel">
         <div className="doc-title-row">
           <h2 className="doc-title" style={{ marginTop: 0 }}><Oscola c={doc.oscola} fallback={d.title || d.stable_id} /></h2>

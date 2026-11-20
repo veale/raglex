@@ -27,6 +27,7 @@ from typing import Iterator
 
 from .citations.snowball import TARGETED_ADAPTERS as _SNOWBALL_TARGETED
 from .core.dates import date_fields, source_date_fields
+from .citations.eu_identity import apply_bailii_review_policy, bailii_reader_notice, verified_bailii_fallback
 
 log = logging.getLogger("raglex.facade")
 
@@ -2347,6 +2348,7 @@ class Facade:
                 "link_label": self.link_label(doc["landing_url"], doc["source"]),
                 "also_cited_as": also_cited[:10],
                 "meta": meta,
+                "rendition_notice": bailii_reader_notice(doc, meta),
                 "cases_cited_count": len(cases_cited),
                 "statute_cited_count": len(statute_cited),
                 "tags": [dict(t) for t in cat.tags_for(stable_id)],
@@ -9448,7 +9450,7 @@ class Facade:
         from .adapters.bailii_corpus import bailii_path_to_slug
         from .citations.eu_identity import bailii_case_identity, is_bailii_copy, official_case_target
         stats = {"examined": 0, "classified": 0, "redirected": 0, "refreshed": 0,
-                 "unmatched": 0, "applied": apply, "changes": [], "failures": []}
+                 "unmatched": 0, "quarantined": 0, "verified_fallbacks": 0, "applied": apply, "changes": [], "failures": []}
         after = last_done = after_stable_id
         def completed(sid):
             nonlocal last_done
@@ -9483,6 +9485,15 @@ class Facade:
                     if not is_bailii_copy(row, meta) or meta.get("canonical_case_id"):
                         completed(sid)
                         continue
+                    approved = verified_bailii_fallback(row, meta)
+                    stats["verified_fallbacks"] += int(approved)
+                    stats["quarantined"] += int(not approved)
+                    if apply:
+                        # Do this before any network request: a temporary publisher
+                        # failure does not justify leaving an unverified import visible.
+                        with self._open() as (cat, _rs, _ts):
+                            apply_bailii_review_policy(cat, cat.get_document(sid), meta)
+                            cat.commit()
                     slug = bailii_path_to_slug(row["landing_url"]) or sid
                     raw = Path(row["raw_path"]).read_bytes() if row["raw_path"] else b""
                     from .adapters.bailii_html import _decode, _body_text
@@ -9490,6 +9501,8 @@ class Facade:
                     identity = bailii_case_identity(slug, text=_body_text(html), html=html)
                     if not identity:
                         stats["unmatched"] += 1
+                        stats["changes"].append({"stable_id": sid, "identity_unresolved": True,
+                                                "policy_action": "verified-fallback" if approved else "unverified-quarantine"})
                         completed(sid)
                         continue
                     identity["ecli"] = identity.get("ecli") or row["ecli"] or (sid if sid.startswith("ECLI:") else None)
@@ -9502,7 +9515,9 @@ class Facade:
                         target = self._refresh_bailii_eu_case(row, identity, cancel_check=cancel_check)
                         stats["refreshed"] += 1
                     change = {"stable_id": sid, "doc_type": identity["doc_type"],
-                              "celex": identity.get("celex"), "official_id": target}
+                              "celex": identity.get("celex"), "official_id": target,
+                              "policy_action": "official-preferred" if target else
+                                               "verified-fallback" if approved else "unverified-quarantine"}
                     stats["changes"].append(change)
                     if apply:
                         with self._open() as (cat, _rs, _ts):
@@ -12399,12 +12414,6 @@ class Facade:
         official = official_case_target(cat, identity) if parsed.source == "eu-cellar" else None
         target = official or target
         existing = cat.get_document(target)
-        if existing is not None and is_bailii_copy(existing, cat.document_meta(target)):
-            # A reimport must repair the old hard-coded judgment type even when
-            # its text hash has not changed and the content dedup returns early.
-            cat.conn.execute("UPDATE documents SET doc_type=?, ecli=COALESCE(ecli,?), court=? WHERE stable_id=?",
-                             (parsed.doc_type, parsed.ecli,
-                              "Advocate General" if parsed.doc_type == "opinion" else existing["court"], target))
         if existing is None and target != slug:
             existing = cat.get_document(slug)
             if existing is not None:
@@ -12423,6 +12432,14 @@ class Facade:
                 cat, target, parsed.self_citations):
             existing = cat.get_document(target)
             st["merged_surrogate"] = st.get("merged_surrogate", 0) + 1
+
+        if existing is not None and is_bailii_copy(existing, cat.document_meta(target)):
+            apply_bailii_review_policy(cat, existing, cat.document_meta(target))
+            # A reimport must repair the old hard-coded judgment type even when
+            # its text hash has not changed and the content dedup returns early.
+            cat.conn.execute("UPDATE documents SET doc_type=?, ecli=COALESCE(ecli,?), court=? WHERE stable_id=?",
+                             (parsed.doc_type, parsed.ecli,
+                              "Advocate General" if parsed.doc_type == "opinion" else existing["court"], target))
 
         # -- alias ladder: distinctive name variants + self-citations + chamberless -
         alias_pairs: list[tuple[str, str]] = []
@@ -12462,6 +12479,27 @@ class Facade:
                     "bailii_court": parsed.court_label,
                     **({"celex": parsed.celex} if parsed.celex else {})}
 
+        if (parsed.source == "eu-cellar" and existing is not None and existing["has_text"]
+                and existing["source"] == "eu-cellar"
+                and not is_bailii_copy(existing, cat.document_meta(target))):
+            # EUR-Lex already supplies this work. Keep useful report/id aliases,
+            # but do not store another text just because the dump supplied one.
+            meta = cat.document_meta(target)
+            meta.setdefault("bailii_url", parsed.bailii_url)
+            meta["bailii_citations"] = list(dict.fromkeys([
+                *meta.get("bailii_citations", []), *parsed.self_citations]))
+            cat.set_document_meta(target, meta, commit=False)
+            _mint(target)
+            st["enriched"] = st.get("enriched", 0) + 1
+            if len(files) < 500:
+                files.append({"path": parsed.bailii_url, "stable_id": target,
+                              "title": title, "disposition": "official-aliases-only"})
+            return
+        if parsed.source == "eu-cellar":
+            previous_reason = cat.document_meta(target).get("search_exclusion_reason") if existing is not None else None
+            new_meta.update(search_excluded=True,
+                            search_exclusion_reason=previous_reason or "unverified_bailii_eu_rendition")
+
         # -- stub (no transcript): keep identity + aliases, never store junk as text --
         if parsed.pdf_only or not parsed.text.strip():
             if existing is not None and existing["has_text"]:
@@ -12484,6 +12522,8 @@ class Facade:
                     added_by=AddedBy.USER, extra=stub_meta)
                 raw_path = str(rs.path_for(rs.put(raw_bytes, ext="html"), "html"))
                 cat.upsert_document(rec, raw_path=raw_path, text_path=None)
+                if parsed.source == "eu-cellar":
+                    apply_bailii_review_policy(cat, cat.get_document(target), stub_meta)
                 disp = "stub"
             st["stub"] += 1
             _mint(target)
@@ -12526,6 +12566,8 @@ class Facade:
             text_path = str(ts.put(payload_hash, parsed.text))
             ts.put_segments(payload_hash, parsed.segments)
             cat.upsert_document(rec, raw_path=raw_path, text_path=text_path)
+            if parsed.source == "eu-cellar":
+                apply_bailii_review_policy(cat, cat.get_document(target), meta)
             # no in-memory extraction queue: the run's extraction pass finds this document
             # (text, no citation rows) by query, so an interrupted run loses nothing.
             disp = "imported" if existing is None else "superseded"

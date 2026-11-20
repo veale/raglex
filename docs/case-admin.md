@@ -37,7 +37,7 @@ is an explicit admin operation, not an automatic reaction to a transient 404.
 
 ## BAILII copies of EU cases
 
-EUR-Lex is the preferred readable rendition of a CJEU judicial work. BAILII pages
+EUR-Lex is the default text for a CJEU/General Court judicial work. BAILII pages
 are matched by their own ECLI or an unambiguous docket plus judicial role;
 matching names alone is insufficient. A BAILII `_O` opinion must not become the
 judgment in the same case. New imports preserve that role, and a later official
@@ -45,10 +45,11 @@ harvest can replace a BAILII holding rather than silently skipping it as held.
 
 For existing copies, run the `repair-eu-case-copies` job (also exposed as MCP
 maintenance operation `repair_eu_case_copies`). It defaults to an audit. Scope
-`stable_ids` to a reviewed worklist; `apply: true` classifies opinions and hides
-proven duplicates from ordinary search, retaining their original text and
-annotations as alternate renditions. Their links open the official copy and
-shared ECLI identity includes their incoming citations. `fetch_official: true`
+`stable_ids` to a reviewed worklist; `apply: true` classifies opinions, hides
+proven duplicates, and quarantines unmatched, unverified BAILII copies from ordinary
+search. Original text and annotations remain available for comparison. Proven
+duplicates link to the official copy, and shared ECLI identity includes their
+incoming citations. `fetch_official: true`
 fetches the exact missing official work before applying that preference.
 
 For example, the live audit on 20 November 2026 found the duplicate
@@ -63,3 +64,24 @@ an explicit failure, never a guessed match. Manual annotations on an in-place
 replacement require reanchoring before the text can be replaced. The `limit`
 bounds each attempt; `limit_reached` and `next_after_stable_id` identify remaining
 work rather than claiming corpus-wide completion.
+
+New imports contribute report/id aliases without storing an additional BAILII text
+when a readable official copy is already held. An unmatched BAILII import is
+quarantined; being absent locally is not evidence that EUR-Lex cannot supply it.
+Explicit access to an unreviewed archived copy displays a provenance notice.
+
+An exception must have a case-specific `bailii_fallback_review` in its metadata,
+recorded after inspecting the actual official work/renditions. It requires
+`verified: true`, an ISO `reviewed_at`, a matching `official_identifier`, checked
+HTTPS `official_urls`, the exact `bailii_payload_hash`, and written `evidence`.
+Accepted findings are `official_unavailable`, `official_incomplete` or
+`official_extraction_defect`; quality comparisons additionally record the compared
+`official_payload_hash`. The metadata validator checks that this review record is
+present and bound to the copy; it does not itself prove textual quality. Do not
+populate a review from length comparisons, a missing local row, or a temporary
+publisher failure. A changed BAILII payload requires a new review. No exception
+has been established by this policy change.
+
+A successful official replacement clears only the BAILII-review quarantine;
+unrelated maintainer exclusions and withdrawals remain effective. Existing
+archived renditions are preserved rather than deleted en masse.

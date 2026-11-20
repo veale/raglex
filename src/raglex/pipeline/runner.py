@@ -703,11 +703,17 @@ class Pipeline:
                 record.extra["search_exclusion_reason"] = (
                     "no_recognized_case_or_legislation"
                 )
+        release_bailii_quarantine = False
         if record.source == "eu-cellar":
-            from ..citations.eu_identity import is_bailii_copy
+            from ..citations.eu_identity import is_bailii_copy, BAILII_REVIEW_REASON
             held = self.catalogue.get_document(record.stable_id)
             if (held is not None and is_bailii_copy(held, _json_meta(held["meta_json"]))
                     and not is_bailii_copy({"source": record.source, "landing_url": record.landing_url}, record.extra)):
+                held_meta = _json_meta(held["meta_json"])
+                release_bailii_quarantine = bool(
+                    held_meta.get("search_exclusion_reason") == BAILII_REVIEW_REASON
+                    and not held_meta.get("publication_withdrawn")
+                    and not record.extra.get("search_excluded"))
                 manual = self.catalogue.conn.execute(
                     "SELECT 1 FROM citations WHERE src_id=? AND method='manual' LIMIT 1",
                     (record.stable_id,)).fetchone()
@@ -771,6 +777,9 @@ class Pipeline:
                     self.textstore.put_segments(record.payload_hash, record.segments)
                 self.catalogue.upsert_document(
                     record, raw_path=held_same["raw_path"], text_path=text_path)
+                if release_bailii_quarantine:
+                    self.catalogue.conn.execute("UPDATE documents SET search_excluded=0 WHERE stable_id=?", (record.stable_id,))
+                    self.catalogue.commit()
                 return True
             stats.deduped += 1
             return False
@@ -790,6 +799,11 @@ class Pipeline:
             self.textstore.put_segments(record.payload_hash, record.segments)
 
         self.catalogue.upsert_document(record, raw_path=raw_path, text_path=text_path)
+        if release_bailii_quarantine:
+            # The official copy must not inherit the alternate's review quarantine.
+            # Other exclusions and maintainer withdrawals remain sticky.
+            self.catalogue.conn.execute("UPDATE documents SET search_excluded=0 WHERE stable_id=?", (record.stable_id,))
+            self.catalogue.commit()
         # A CN/TN notice is useful while the case is pending, but becomes duplicate
         # search noise once the dossier's full English judgment/order is held.  Keep the
         # notice append-only and auditable; only remove it from retrieval surfaces.

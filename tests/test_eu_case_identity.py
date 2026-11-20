@@ -85,7 +85,7 @@ def test_does_not_merge_ag_opinion_with_judgment_of_the_same_case(facade):
     with facade._open() as (cat, _rs, _ts):
         row = cat.get_document(sid)
         assert row['doc_type'] == 'opinion'
-        assert row['search_excluded'] == 0
+        assert row['search_excluded'] == 1  # no demonstrated need for the BAILII opinion
         assert cat.document_meta(sid)['celex'] == '62024CC0421'
 
 
@@ -107,6 +107,7 @@ def test_future_bailii_import_matches_official_celex_and_never_replaces_it(facad
         assert cat.get_document(parsed.slug) is None
         assert cat.get_document(official.stable_id)['payload_hash'] == official.payload_hash
         assert cat.get_alias(parsed.slug) == official.stable_id
+        assert not cat.document_meta(official.stable_id).get('alt_texts')
 
 
 def test_cancellation_does_not_start_a_publisher_fetch(facade, monkeypatch):
@@ -140,3 +141,103 @@ def test_official_fetch_identity_failure_never_advances_repair_cursor(facade, mo
     with facade._open() as (cat, _rs, _ts):
         assert cat.get_document(sid)['payload_hash'] == old.payload_hash
         assert cat.get_document(sid)['doc_type'] == 'judgment'
+
+
+def test_new_bailii_eu_text_is_quarantined_until_a_case_specific_review(facade):
+    parsed = parse_parquet_row({'path': '/eu/cases/EUECJ/2003/C10101.html',
+                                'title': 'Lindqvist', 'html_content': '<p>Another rendition.</p>' * 30})
+    stats = dict(imported=0, superseded=0, secondary=0, enriched=0, stub=0, skipped=0, aliases=0)
+    with facade._open() as (cat, rs, ts):
+        facade._ingest_bailii_row(cat, rs, ts, parsed=parsed, raw_bytes=b'<p>BAILII</p>', st=stats, files=[])
+        cat.commit()
+        row = cat.get_document(parsed.slug)
+        assert row['has_text'] and row['search_excluded'] == 1
+        assert cat.search_documents(query='Lindqvist') == []
+        assert cat.document_meta(parsed.slug)['bailii_review_status'] == 'unverified'
+    assert 'Unreviewed BAILII' in facade.get_document(parsed.slug, reader_only=True)['rendition_notice']
+
+
+def test_official_match_import_stores_aliases_without_copying_secondary_text(facade, monkeypatch):
+    official = store(facade, 'ECLI:EU:C:2003:596', ecli='ECLI:EU:C:2003:596', celex='62001CJ0101')
+    parsed = parse_parquet_row({'path': '/eu/cases/EUECJ/2003/C10101.html',
+                                'title': 'Lindqvist', 'html_content': '<p>BAILII text.</p>' * 50})
+    stats = dict(imported=0, superseded=0, secondary=0, enriched=0, stub=0, skipped=0, aliases=0)
+    with facade._open() as (cat, rs, ts):
+        monkeypatch.setattr(ts, 'put', lambda *a, **kw: pytest.fail('Stored an unnecessary BAILII text'))
+        monkeypatch.setattr(rs, 'put', lambda *a, **kw: pytest.fail('Stored unnecessary BAILII raw bytes'))
+        facade._ingest_bailii_row(cat, rs, ts, parsed=parsed, raw_bytes=b'<p>BAILII</p>', st=stats, files=[])
+        cat.commit()
+        assert cat.get_document(parsed.slug) is None
+        assert cat.get_alias(parsed.slug) == official.stable_id
+
+
+def test_missing_official_text_does_not_make_an_unreviewed_copy_eligible(facade):
+    sid = 'euecj/2003/c10101'
+    original = store(facade, sid, bailii=True)
+    result = facade.repair_eu_case_copies(apply=True)
+    assert result['quarantined'] == 1
+    assert result['changes'][0]['policy_action'] == 'unverified-quarantine'
+    with facade._open() as (cat, _rs, _ts):
+        row = cat.get_document(sid)
+        assert row['payload_hash'] == original.payload_hash
+        assert row['search_excluded'] == 1
+
+
+def test_review_requires_specific_identity_evidence_and_matching_payload(facade):
+    from raglex.citations.eu_identity import verified_bailii_fallback, apply_bailii_review_policy
+    sid = 'euecj/2003/c10101'
+    original = store(facade, sid, bailii=True)
+    review = {'verified': True, 'finding': 'official_unavailable',
+              'evidence': 'The checked official work and its renditions did not supply readable reasons; review records the publisher responses.',
+              'reviewed_at': '2026-11-20T12:00:00+00:00',
+              'official_identifier': '62001CJ0101',
+              'official_urls': ['https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:62001CJ0101'],
+              'bailii_payload_hash': original.payload_hash}
+    with facade._open() as (cat, _rs, _ts):
+        row = cat.get_document(sid)
+        assert verified_bailii_fallback(row, {'bailii_fallback_review': review})
+        for changes in ({'finding': 'not_held_locally'}, {'finding': 'longer_text'},
+                        {'evidence': ''}, {'bailii_payload_hash': 'changed'},
+                        {'official_identifier': '62001CJ0999'}, {'official_urls': []}):
+            assert not verified_bailii_fallback(row, {'bailii_fallback_review': {**review, **changes}})
+        meta = cat.document_meta(sid)
+        apply_bailii_review_policy(cat, row, meta)
+        meta['bailii_fallback_review'] = review
+        apply_bailii_review_policy(cat, cat.get_document(sid), meta)
+        cat.commit()
+        assert cat.get_document(sid)['search_excluded'] == 0
+        assert cat.document_meta(sid)['bailii_review_status'] == 'verified_fallback'
+
+
+def test_a_review_does_not_reverse_an_unrelated_maintainer_exclusion(facade):
+    from raglex.citations.eu_identity import apply_bailii_review_policy
+    sid = 'euecj/2003/c10101'
+    original = store(facade, sid, bailii=True)
+    with facade._open() as (cat, _rs, _ts):
+        meta = cat.document_meta(sid)
+        meta.update(search_exclusion_reason='maintainer_exclusion', bailii_fallback_review={
+            'verified': True, 'finding': 'official_unavailable', 'evidence': 'Reviewed official rendition gap.',
+            'reviewed_at': '2026-11-20T12:00:00+00:00', 'official_identifier': '62001CJ0101',
+            'official_urls': ['https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:62001CJ0101'],
+            'bailii_payload_hash': original.payload_hash})
+        cat.conn.execute('UPDATE documents SET search_excluded=1 WHERE stable_id=?', (sid,))
+        apply_bailii_review_policy(cat, cat.get_document(sid), meta)
+        cat.commit()
+        assert cat.get_document(sid)['search_excluded'] == 1
+        assert cat.document_meta(sid)['search_exclusion_reason'] == 'maintainer_exclusion'
+
+
+def test_reimport_quarantines_same_text_found_under_the_legacy_slug(facade):
+    from dataclasses import replace
+    parsed = parse_parquet_row({'path': '/eu/cases/EUECJ/2003/C10101.html',
+                                'title': 'Lindqvist', 'html_content': '<p>Another rendition.</p>' * 30})
+    stats = dict(imported=0, superseded=0, secondary=0, enriched=0, stub=0, skipped=0, aliases=0)
+    with facade._open() as (cat, rs, ts):
+        facade._ingest_bailii_row(cat, rs, ts, parsed=parsed, raw_bytes=b'<p>BAILII</p>', st=stats, files=[])
+        cat.conn.execute('UPDATE documents SET search_excluded=0 WHERE stable_id=?', (parsed.slug,))
+        newer = replace(parsed, primary_id='ECLI:EU:C:2003:596', ecli='ECLI:EU:C:2003:596')
+        facade._ingest_bailii_row(cat, rs, ts, parsed=newer, raw_bytes=b'<p>BAILII</p>', st=stats, files=[])
+        cat.commit()
+        assert stats['skipped'] == 1
+        assert cat.get_document(parsed.slug)['search_excluded'] == 1
+        assert cat.get_document(newer.primary_id) is None
