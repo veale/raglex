@@ -106,3 +106,19 @@ Clients that cached the previous tool definitions must refresh/reconnect the Rag
 connector. A stale string-only `pincite` schema can reject an array before it reaches
 the server and will not yet advertise `lookup_many`. Scalar calls still work with
 that old schema; this client-side validation is distinct from provision retrieval.
+
+## Citer dates and paragraph lists
+
+A citer's `date` may contain a year only (`"2026"`). Check `date_precision`
+(`day`, `month`, `year`, `unknown`), `date_inferred` and `date_provenance` before
+using it as an exact judgment date. `effective_date` is an internal indexed sort
+key: an ECLI-only year may be represented there as 31 December. That is not the
+day of judgment. Within a year, chronology involving year-only records is unknown.
+Genuine publisher-supplied dates of 31 December retain day precision.
+
+`citing_documents(anchor="[68]-[73]")` matches stored paragraph lists as well as
+ranges: `para 69 and 70`, `paras 60, 69`, and `para 69–70` all overlap it. A list
+is a union, so `para 69 and 90` does not imply a citation to paragraphs 70–89.
+This retrieves existing pinpoint evidence; it does not invent pinpoints for
+citers whose stored references have none. The response retains its coverage
+warning and counts of pinpointed/unpinpointed citers.

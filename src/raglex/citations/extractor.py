@@ -1802,6 +1802,18 @@ def _attach_carry_forward(text: str, kept: list[Citation], *,
                 host_id, host_kind = home_id, home_kind
         if not host_id:
             continue
+        # A case changes the authority being discussed. Do not reach backwards
+        # through it to an old statute just because that statute accepts this cue
+        # ('section 85' of a judgment became Communications Act s.85 in GDPRhub).
+        # A named/anaphoric host and a statute's own self-references remain valid.
+        # Articles/recitals still identify legislation, even after discussing a case.
+        ambiguous_case_cue = cue.startswith(("section", "subsection", "sub-section", "para")) or cue in {"s", "ss"}
+        if ambiguous_case_cue and not home_id and not anaphor and prior and any(
+            c.entity_kind in {"case", "opinion"} and c.candidate_id
+            and prior[-1].char_end <= c.char_start and c.char_end <= s
+            for c in all_sorted
+        ):
+            continue
         if cue_raw.lower().startswith("artikel") and _is_eu_candidate(host_id, host_kind):
             pinpoint = "Article " + re.sub(r"\s+", "", number)
             for part in (m.groupdict().get("dkstk"), m.groupdict().get("dklitra"), m.groupdict().get("dknr")):

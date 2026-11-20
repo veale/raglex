@@ -533,6 +533,8 @@ function MentionReader({ id, highlightTarget, highlightAnchor, occurrenceStart, 
 // dressed up as a judgment date: it shows the year alone, with a marker.
 function docDate(d: any): { text: string; inferred: boolean } | null {
   if (!d) return null;
+  if (d.date && (d.date_precision === "year" || d.date_precision === "month"))
+    return { text: String(d.date), inferred: true };
   if (d.decision_date) return { text: String(d.decision_date).slice(0, 10), inferred: false };
   if (d.effective_date) return { text: String(d.effective_date).slice(0, 4), inferred: true };
   return null;
@@ -541,8 +543,13 @@ function docDate(d: any): { text: string; inferred: boolean } | null {
 function DocDate({ d, prefix = " · " }: { d: any; prefix?: string }) {
   const dd = docDate(d);
   if (!dd) return null;
-  return <span title={dd.inferred ? "no judgment date on the record — the year comes from the citation" : undefined}>
-    {prefix}{dd.text}{dd.inferred && <span className="muted"> (from the citation)</span>}</span>;
+  const sourcePrecision = String(d?.date_provenance || "").startsWith("source_");
+  return <span title={dd.inferred
+    ? sourcePrecision ? `The publisher supplied only the ${d.date_precision}.`
+      : "No exact judgment date is held; the year comes from the citation."
+    : undefined}>
+    {prefix}{dd.text}{dd.inferred && <span className="muted">
+      {sourcePrecision ? ` (${d.date_precision} only)` : " (from the citation)"}</span>}</span>;
 }
 
 

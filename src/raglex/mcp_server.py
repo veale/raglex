@@ -420,7 +420,9 @@ def build_server(config: Config | None = None) -> MCPServer:
         Matching is by NUMERIC OVERLAP, so a court that pinpointed "[135]-[140]" is returned
         for ``anchor='[138]'`` and vice versa — 15% of paragraph pinpoints in this corpus
         span a range, and counting only exact ones makes the total a floor. You can pass a
-        range yourself (``anchor='[135]-[140]'``). Then:
+        range yourself (``anchor='[135]-[140]'``). Lists such as 'para 69 and 90'
+        match those paragraphs only, not the intervening ones. Returned dates carry
+        date_precision/date_inferred; a known year is not an exact judgment date. Then:
         • ``sort``: pagerank (most authoritative, default) | cited | newest | oldest | passages
         • ``jurisdiction``: an ISO code ("fr", "gb", "eu") or a name — narrow to one place
         • ``kind``: "cases" | "administrative" (DPA/regulator decisions) | "legislation" | "guidance"

@@ -338,7 +338,7 @@ def test_range_guard_covers_every_dash_the_corpus_uses():
 
 def test_a_wide_range_falls_back_to_one_broad_guard():
     """A hundred LIKE branches is not a guard."""
-    assert _paragraph_anchor_like((1, 500)) == ["para%"]
+    assert _paragraph_anchor_like((1, 500)) == ["%"]
 
 
 def test_a_date_that_cannot_be_honoured_is_never_silently_ignored():

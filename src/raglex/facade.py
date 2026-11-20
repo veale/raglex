@@ -26,6 +26,7 @@ from typing import Iterator
 
 
 from .citations.snowball import TARGETED_ADAPTERS as _SNOWBALL_TARGETED
+from .core.dates import date_fields, source_date_fields
 
 log = logging.getLogger("raglex.facade")
 
@@ -1144,7 +1145,7 @@ def _provision_sort_key(anchor: str) -> tuple:
 #: to 18". 369,230 of the corpus's 2,395,763 paragraph pinpoints are written this way
 #: (15%), because a court citing a passage cites the passage, not its first line.
 _PARA_RANGE = re.compile(
-    r"^\s*(?:paras?\.?|paragraphs?)?\s*\[?(\d+)\]?\s*(?:[-–—]+|\bto\b)\s*\[?(\d+)\]?\s*$",
+    r"^\s*(?:paras?\.?|paragraphs?)?\s*\[?(\d+)\]?\s*(?:[-‐‑‒–—−]+|\bto\b)\s*\[?(\d+)\]?\s*$",
     re.IGNORECASE)
 _PARA_SINGLE = re.compile(
     r"^\s*(?:paras?\.?|paragraphs?)?\s*\[?(\d+)\]?[.\]]?\s*$", re.IGNORECASE)
@@ -1180,22 +1181,35 @@ _PARA_ENUMERATE_MAX = 40
 
 
 def _paragraph_anchor_like(span: tuple[int, int]) -> list[str]:
-    """Whole LIKE patterns admitting every pinpoint that could overlap ``span``.
+    """Coarse SQL guard, followed by exact interval/list matching in Python.
 
-    Two shapes have to survive the SQL guard and neither is reachable by a prefix of
-    the request: a RANGE that contains the paragraph asked for ("para 135-140" for
-    [138]), and — when a range is what was asked for — each single paragraph inside
-    it. Coarse on purpose; ``_paragraph_spans_overlap`` is what decides."""
+    A later list member can overlap even when its first member does not, so every
+    list/range must survive. Queries are already bounded by the indexed target id.
+    """
     lo, hi = span
     if hi - lo >= _PARA_ENUMERATE_MAX:
-        return ["para%"]
-    # EVERY dash a court uses. LIKE is literal, so a pattern built with the ASCII
-    # hyphen alone silently misses "para 80–81" — and the corpus writes both, in the
-    # same document. That mistake is this whole class of bug in miniature.
+        return ["%"]
     out = [f"para%{dash}%" for dash in ("-", "–", "—")]
+    out += [f"%{separator}%" for separator in ("-", "‐", "‑", "‒", "–", "—", "−", "to", "and", ",", ";", "&")]
     for n in range(lo, hi + 1):
-        out += [f"para{n}%", f"{n}%"]       # "para 138" and the bare "[138]" form
-    return out
+        out += [f"{prefix}{n}%" for prefix in ("para", "paras", "paragraph", "paragraphs", "", "[", "(")]
+    return list(dict.fromkeys(out))
+
+
+def _paragraph_spans(anchor: str | None) -> list[tuple[int, int]] | None:
+    """Exact union of paragraph numbers/ranges, never the envelope of a list.
+
+    '69 and 90' must not count as citing paragraphs 70–89. Typed statute units
+    and decimal code paragraphs stay outside this judgment-paragraph grammar.
+    """
+    text = (anchor or "").strip()
+    if len(text) > 2048:
+        return None
+    parts = re.split(r"\s*(?:[,;]\s*(?:and\b\s*)?|&|\band\b)\s*", text, flags=re.I)
+    if len(parts) > 64:
+        return None
+    spans = [_paragraph_span(part) for part in parts]
+    return [span for span in spans if span is not None] if all(spans) else None
 
 
 def _paragraph_spans_overlap(want: tuple[int, int], stored: str | None) -> bool:
@@ -1205,8 +1219,8 @@ def _paragraph_spans_overlap(want: tuple[int, int], stored: str | None) -> bool:
     "[135]-[140]", and "who cites [135]-[140]" must find the one that wrote "[138]".
     Without this the paragraph-level citer count is a floor, not a count — and it
     reads as a count."""
-    span = _paragraph_span(stored)
-    return span is not None and span[0] <= want[1] and want[0] <= span[1]
+    spans = _paragraph_spans(stored)
+    return bool(spans and any(span[0] <= want[1] and want[0] <= span[1] for span in spans))
 
 
 def _anchor_key_variants(key: str | None) -> set[str]:
@@ -2323,7 +2337,7 @@ class Facade:
             )
             return {
                 "citations_loading": reader_only,
-                "document": dict(doc),
+                "document": {**dict(doc), **date_fields(doc)},
                 "oscola": _oscola_cite(doc, meta),  # this document's own OSCOLA citation
                 # the reader shows names, never slugs: "Court of Appeal (Civil
                 # Division)" + "England & Wales", not "ewca"
@@ -2596,7 +2610,7 @@ class Facade:
             src_oscola = _oscola_cite(src, _row_meta(src)) if src else None
             incoming.append({**r, "src_title": src["title"] if src else None,
                              "src_court": src["court"] if src else None,
-                             "src_date": (src["decision_date"] or src["effective_date"]) if src else None,
+                             **source_date_fields(src),
                              "src_authority": r.get("src_pagerank") or 0.0,
                              # jurisdiction × kind, so the cited-by list can be
                              # sliced the way a lawyer actually reads it
@@ -3505,11 +3519,12 @@ class Facade:
             # prefix guard dropped every one of them before the span test could run —
             # 15% of the corpus's paragraph pinpoints, silently, making a
             # paragraph-level citer count a floor that read as a count.
-            want_span = (_paragraph_span(anchor) if anchor and not exact else None)
-            anchor_prefixes = ([] if want_span else
+            want_spans = (_paragraph_spans(anchor) if anchor and not exact else None)
+            anchor_prefixes = ([] if want_spans else
                                _anchor_sql_prefixes(anchor) if anchor and not exact
                                else [])
-            anchor_like = _paragraph_anchor_like(want_span) if want_span else []
+            anchor_like = list(dict.fromkeys(pattern for span in (want_spans or [])
+                                               for pattern in _paragraph_anchor_like(span)))
             identity_ids = cat.document_identity_ids(stable_id)
             rels = []
             # The heuristic edges are excluded from the answer — they aren't citations —
@@ -3578,13 +3593,13 @@ class Facade:
                         return re.sub(r"\s+", "", (a or "")).lower()
                     want = _norm(anchor)
                     return [r for r in rows if _norm(r["dst_anchor"]) == want]
-                if anchor and want_span:
+                if anchor and want_spans:
                     # A JUDGMENT PARAGRAPH — the citable unit of case law, and the one the
                     # string matcher below cannot handle. The unit word is optional on both
                     # sides ("[110]" / "para 110"), and a pinpoint may span a RANGE, so the
                     # test is numeric overlap rather than a match on the written form.
                     return [r for r in rows
-                            if _paragraph_spans_overlap(want_span, r["dst_anchor"])]
+                            if any(_paragraph_spans_overlap(span, r["dst_anchor"]) for span in want_spans)]
                 if anchor and any(k.startswith("para:") for k in
                                   _anchor_key_variants(_anchor_key(anchor))):
                     # Multi-level paragraph numbering ("para 3.19" of a code of practice):
@@ -3680,10 +3695,9 @@ class Facade:
                     "src_id": sid,
                     "src_oscola": _oscola_cite(sdoc, _row_meta(sdoc)),
                     "src_court": sdoc["court"],
-                    # decision_date where the source gave one, else the year the
-                    # identifier carries — otherwise a newest-first sort buries every
-                    # undated judgment at the bottom regardless of its year
-                    "src_date": sdoc["decision_date"] or sdoc["effective_date"],
+                    # Preserve the known year without leaking the synthetic
+                    # year-end index key as though it were a judgment date.
+                    **source_date_fields(sdoc),
                     # name the citing court and its jurisdiction, as the explorer does
                     "src_court_label": self.court_label(sdoc["court"], sdoc["source"]) if sdoc["court"] else None,
                     "src_jurisdiction": self._doc_bucket(sdoc["source"], sdoc["court"]),
@@ -3978,7 +3992,7 @@ class Facade:
                 return result
             rows = []
             for row in result.get("results", []):
-                item = {k: row[k] for k in ("stable_id", "date", "court") if k in row}
+                item = {k: row[k] for k in ("stable_id", "date", "date_precision", "date_inferred", "date_provenance", "court") if k in row}
                 snippet = row.get("snippet")
                 if isinstance(snippet, dict):
                     item["snippet"] = {"where": snippet.get("where"),
@@ -4043,7 +4057,7 @@ class Facade:
                 "stable_id": d["stable_id"], "title": d.get("title"),
                 "court": self.court_label(d.get("court"), d.get("source")) if d.get("court") else None,
                 "jurisdiction": j, "kind": k,
-                "date": str(d.get("decision_date") or d.get("effective_date") or "")[:10] or None,
+                **date_fields(d),
                 "authority": d.get("pagerank") or 0, "cited_by_count": d.get("cited_by") or 0,
             })
         if sort == "newest":
@@ -4087,7 +4101,10 @@ class Facade:
             rows.append({k: v for k, v in {
                 "stable_id": g["src_id"], "cite": g.get("src_oscola"),
                 "court": g.get("src_court_label"), "jurisdiction": g.get("src_jurisdiction"),
-                "kind": g.get("src_kind"), "date": str(g.get("src_date") or "")[:10] or None,
+                "kind": g.get("src_kind"), "date": g.get("src_date"),
+                "date_precision": g.get("src_date_precision"),
+                "date_inferred": g.get("src_date_inferred"),
+                "date_provenance": g.get("src_date_provenance"),
                 "authority": g.get("authority"), "passages": g.get("count"),
                 "cites_provisions": g.get("anchors"), "snippet": snip,
                 # a row the reader should check before treating it as a citer
@@ -4165,6 +4182,7 @@ class Facade:
             "count_note": ("minimum evidenced count: only resolved citations carrying "
                            "this provision anchor are included" if anchor else None),
             "sort": sort, "sorts": dict(self.MENTION_SORTS),
+            "date_sort_note": "Year-only dates are approximate; order within those years is unknown.",
             "jurisdiction": m.get("jurisdiction"), "kind": kind,
             "total": total, "offset": offset, "showing": [offset + 1 if rows else 0, shown_to],
             "has_more": m.get("has_more", False),
@@ -4315,7 +4333,7 @@ class Facade:
             results.append({
                 "stable_id": r["stable_id"], "title": r.get("title"),
                 "jurisdiction": j, "kind": kd, "court": r.get("court_label"),
-                "date": str(r.get("decision_date") or "")[:10] or None,
+                **date_fields(r),
                 "doc_type": r.get("doc_type"), "source": r.get("source"),
             })
             if len(results) >= k:
@@ -5061,7 +5079,7 @@ class Facade:
             "queried_as": raw,
             "title": d.get("title"), "oscola": doc.get("oscola"), "url": d.get("landing_url"),
             "jurisdiction": doc.get("jurisdiction"), "court": doc.get("court_label"),
-            "date": str(d.get("decision_date"))[:10] if d.get("decision_date") else None,
+            **date_fields(d),
             "doc_type": d.get("doc_type"), "source": doc.get("source_label"),
             "text_available": bool(d.get("has_text")),
             # every way this authority is cited — parallel citations & shorthands
