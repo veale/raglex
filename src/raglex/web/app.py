@@ -968,6 +968,11 @@ def create_app(config: Config | None = None) -> FastAPI:
             params["workers"] = int(payload["workers"])
         return _start_job("reparse-source", f"reparse {source} from raw", params, queue=bool(payload.get("queue")))
 
+    @app.post("/jobs/prepare-search-indexes")
+    def job_prepare_search_indexes_ep() -> dict:
+        """Install court/type query indexes concurrently without blocking writers."""
+        return _start_job("prepare-search-indexes", "prepare search scope indexes")
+
     @app.post("/jobs/reanchor-citations")
     def job_reanchor_citations_ep(payload: dict = Body(...)) -> dict:
         """Re-anchor a source's stored citation offsets to its current text — the light

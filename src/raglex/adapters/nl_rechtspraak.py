@@ -40,7 +40,7 @@ from ..core.models import (
     Stub,
     TypedRelation,
 )
-from ..core.segmentation import assemble, blocks_by_localname, element_text
+from ..core.segmentation import assemble, element_text, flow_text
 
 ZOEKEN_URL = "https://data.rechtspraak.nl/uitspraken/zoeken"
 CONTENT_URL = "https://data.rechtspraak.nl/uitspraken/content"
@@ -192,7 +192,30 @@ def parse_content(xml_bytes: bytes) -> ParsedContent:
     segments: list[Segment] = []
     body: str | None = None
     if body_el is not None:
-        blocks = blocks_by_localname(body_el, {"para", "p"}, kind="paragraph", counter_label="para")
+        blocks = []
+
+        def visit(elem: ET.Element) -> None:
+            name = _localname(elem.tag)
+            number = next((element_text(c).strip().rstrip(".") for c in elem
+                           if _localname(c.tag) == "nr"), None)
+            if name == "paragroup" and number:
+                # The court numbers the group, which may contain several paras and
+                # quoted lists. Splitting its children loses the real pinpoint.
+                blocks.append((f"para {number}", "paragraph",
+                               flow_text(elem, skip_tags={"nr"},
+                                         line_tags={"para", "p", "listitem"})))
+                return
+            if name in {"title", "bridgehead"}:
+                blocks.append((element_text(elem), "heading", element_text(elem)))
+                return
+            if name in {"para", "p"}:
+                # A position in the XML is not a paragraph number a reader can cite.
+                blocks.append((f"block {len(blocks) + 1}", "block", element_text(elem)))
+                return
+            for child in elem:
+                visit(child)
+
+        visit(body_el)
         if not blocks:
             blocks = [("body", "section", element_text(body_el))]
         body, segments = assemble(blocks)
@@ -354,6 +377,6 @@ class NLRechtspraakAdapter(BaseAdapter):
             segments=parsed.segments,
             relations=relations,
             extracted_via=ExtractedVia.STRUCTURED,
-            extra={k: v for k, v in {"rechtsgebied": parsed.rechtsgebied,
+            extra={k: v for k, v in {"format": "rechtspraak-xml", "rechtsgebied": parsed.rechtsgebied,
                                       "aliases": aliases or None}.items() if v},
         )

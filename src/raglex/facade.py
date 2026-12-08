@@ -647,6 +647,8 @@ def _sniff_format(raw: bytes) -> str | None:
     """Infer the structural format of stored raw bytes (for re-parsing) — a zip or
     Formex ``<ACT>`` → Formex; Akoma Ntoso; a BWB ``<toestand>`` → BWB."""
     head = raw[:4096]
+    if b"rechtspraak.nl/schema/rechtspraak" in raw[:10000]:
+        return "rechtspraak-xml"
     if raw[:2] == b"PK":
         return "formex-legislation"  # CELLAR Formex zip
     low = head.lower()
@@ -853,6 +855,9 @@ def _candidate_jurisdiction(candidate: str | None) -> str:
         return "uk"
     if candidate.lower().startswith("uscode/"):
         return "us"
+    from .citations.austrian import ris_source
+    if ris_source(candidate):
+        return "at"
     ecli = re.match(r"(?i)^ECLI:([A-Z]{2}):", candidate)
     if ecli:
         # ECLI states its country explicitly.  Going through the adapter taxonomy loses
@@ -1029,6 +1034,17 @@ def _targeted_fr_legislation(candidate: str):
 
 # adapter key (from the snowball classifier) → a builder that returns a one-item
 # adapter run for a given candidate id. Extend as adapters gain id-fetch support.
+def _targeted_at_ris(candidate: str):
+    from .adapters.registry import get_adapter
+    from .citations.austrian import ris_source
+
+    source = ris_source(candidate)
+    if not source:
+        raise ValueError(f"Unsupported Austrian citation: {candidate}")
+    ident = candidate.split(":", 3)[3] if candidate.startswith("at:case:") else candidate
+    return get_adapter(source, ids=[ident], document_type="entscheidungstext")
+
+
 _TARGETED_HARVEST = {
     "uk-legislation": _targeted_uk_legislation,
     "eu-legislation": _targeted_eu_legislation,
@@ -1043,6 +1059,8 @@ _TARGETED_HARVEST = {
     "ca-canlii": _targeted_ca_canlii,
     "fr-legislation": _targeted_fr_legislation,
     "fr-conseil-etat": _targeted_fr_conseil_etat,
+    **{source: _targeted_at_ris for source in
+       ("at-justiz", "at-vwgh", "at-vfgh", "at-bvwg", "at-lvwg")},
 }
 # The worklist decides what to offer the drain from the same set (a citation whose
 # source has no id-fetch is reported, but never queued) — keep the two in step.
@@ -4895,9 +4913,17 @@ class Facade:
         if cand:
             form, _juris, adapter = _classify(cand, "case")
         routable = adapter in _TARGETED_HARVEST
-        # 2. silent autofetch when routable but not held
+        # A metadata-only node resolves citations, but cannot satisfy a read. Retry
+        # official acquisition just as for an unheld authority, preserving the node
+        # if the publisher is still unavailable.
+        readable = False
+        if held_id:
+            with self._open() as (cat, _rs, _ts):
+                held = cat.get_document(held_id)
+                readable = bool(held is not None and held["has_text"])
         fetched = False
-        if held_id is None and autofetch and cand and routable:
+        hr: dict = {}
+        if not readable and autofetch and cand and routable:
             try:
                 hr = self.harvest_reference(ref=raw, candidate=cand)
             except Exception:  # noqa: BLE001 — a fetch failure just falls through to the URL
@@ -4957,13 +4983,21 @@ class Facade:
         # 3b. not held → external links (the agent reads / scrapes it itself)
         links = self.reference_links(ref=cand or raw, raw=raw)
         bucket = _candidate_jurisdiction(cand) if cand else None
+        from .adapters.registry import JURISDICTION_LABELS
         return {
             "citation": raw, "candidate": cand, "held": False,
             "form": form, "routable": routable,
-            "jurisdiction": dict(RETRIEVAL_JURISDICTIONS).get(bucket, bucket) if bucket else None,
+            "jurisdiction": dict(RETRIEVAL_JURISDICTIONS).get(
+                bucket, JURISDICTION_LABELS.get((bucket or "").upper(), bucket)),
             "autofetch_attempted": bool(autofetch and cand and routable),
+            **({"candidates": hr["candidates"], "ambiguous": True}
+               if hr.get("candidates") else {}),
+            **({"fetch_error": hr["error"]} if hr.get("error") else {}),
             "external_links": links["links"],
-            "note": ("Not held, and could not be fetched automatically — read it at one of "
+            "note": ("This citation identifies several cases. Choose a CourtListener "
+                     "cluster_id from candidates for targeted acquisition."
+                     if hr.get("candidates") else
+                     "Not held, and could not be fetched automatically — read it at one of "
                      "the external links (a free legal-information institute) and, if useful, "
                      "add it with the maintenance import tools."
                      if links["links"] else
@@ -5132,11 +5166,12 @@ class Facade:
                                    "count": inherited_recitals.get("count")}
             elif held_recitals:
                 out["recitals"] = {"status": "held", "count": len(held_recitals)}
-            elif held_id.startswith("european/"):
+            elif held_id.startswith("european/") or (
+                    d.get("source") == "eu-legislation"
+                    and re.match(r"^[03]\d{4}[RLD]", held_id)):
                 out["recitals"] = {
                     "status": "not_held",
-                    "note": ("This assimilated-EU instrument's operative UK text is held, "
-                             "but its recitals are absent from the source rendition. Absence "
+                    "note": ("The recitals are absent from the held source rendition. Absence "
                              "here is a corpus holding gap, not a statement that the "
                              "instrument has no recitals."),
                 }
@@ -7509,6 +7544,36 @@ class Facade:
         with self._open() as (cat, _rs, _ts):
             return cat.db_health()
 
+    def prepare_search_indexes(self, *, on_progress=None, cancel_check=None) -> dict:
+        """Install query-scope indexes online, outside request/startup migrations."""
+        indexes = {
+            "documents_search_court_idx": "lower(court), source, stable_id",
+            "documents_search_type_idx": "doc_type, source, stable_id",
+        }
+        built = []
+        with self._open() as (cat, _rs, _ts):
+            if cat.backend != "postgres":
+                return {"skipped": True, "backend": cat.backend}
+            with cat._maintenance_timeout():
+                for name, columns in indexes.items():
+                    if cancel_check and cancel_check():
+                        return {"cancelled": True, "indexes": built}
+                    _progress(on_progress, stage="preparing search scope indexes",
+                              done=len(built), total=len(indexes), item=name)
+                    state = cat.conn.execute(
+                        "SELECT i.indisvalid FROM pg_index i JOIN pg_class c "
+                        "ON c.oid=i.indexrelid WHERE c.relname=? AND "
+                        "i.indrelid='documents'::regclass", (name,)).fetchone()
+                    if state and not state["indisvalid"]:
+                        # Interrupted concurrent builds leave an invalid index with
+                        # the right name; IF NOT EXISTS alone would never repair it.
+                        cat.conn.execute(f"DROP INDEX CONCURRENTLY {name}")
+                    cat.conn.execute(f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} "
+                                     f"ON documents ({columns}) WHERE search_excluded=0")
+                    built.append(name)
+                cat.conn.execute("ANALYZE documents")
+        return {"indexes": built, "complete": True}
+
     def db_maintenance(self, *, analyze: bool = True, vacuum: bool = False) -> dict:
         """Run ANALYZE (refresh planner stats — the cheap big lever after a corpus grows) and
         optionally VACUUM ANALYZE (reclaim dead-tuple bloat; online, no exclusive lock)."""
@@ -8860,6 +8925,12 @@ class Facade:
                 from .adapters.fr_conseil_etat import parse_ariane
                 parsed = parse_ariane(raw, stable_id)
                 text, segments, fmt = parsed.text, parsed.segments, "arianeweb"
+            elif (doc["source"] == "uk-caselaw"
+                  and _row_meta(doc).get("imported") == "bailii-parquet"):
+                from .adapters.bailii_html import _body_text, _decode, _para_segments
+                from .adapters.bailii_parquet import _clean_body
+                text = _clean_body(_body_text(_decode(raw)))
+                segments, fmt = _para_segments(text), "bailii-html"
             elif doc["source"] == "uk-caselaw":
                 # Find Case Law stores LegalDocML judgments.  Byte sniffing sees the
                 # Akoma Ntoso envelope and would otherwise send these through the
@@ -9695,7 +9766,8 @@ class Facade:
         # _would_flatten insists) skips it — and a parser fix reaches nothing already
         # held. The adapter records the name going forward; this reaches the back
         # catalogue without a metadata migration.
-        source_format = {"coe-treaties": "coe-treaty-pdf", "uk-cpr": "uk-cpr-html"}.get(source)
+        source_format = {"coe-treaties": "coe-treaty-pdf", "uk-cpr": "uk-cpr-html",
+                         "nl-rechtspraak": "rechtspraak-xml"}.get(source)
 
         with self._open() as (cat, _rs, ts):
             # KEYSET pagination, not one fetchall: a source with millions of rows would
@@ -10353,7 +10425,9 @@ class Facade:
             c = first_candidate(ref)
             cand = c.value if c else ref
         cand = _act_level(cand)  # never fetch a section in isolation — fetch its Act
-        if cat.find_document_id(cand) is not None:
+        held_id = cat.find_document_id(cand)
+        held = cat.get_document(held_id) if held_id else None
+        if held is not None and held["has_text"]:
             return {"candidate": cand, "present": True, "stored": 0, "outcome": "present"}
         _form, _juris, adapter_key = _classify(cand, "case")
         builder = _TARGETED_HARVEST.get(adapter_key)
@@ -10380,7 +10454,8 @@ class Facade:
         real = getattr(adapter, "celex", None)
         if real and real.upper() != cand.upper():
             held = cat.find_document_id(real)
-            if held is not None:
+            held_doc = cat.get_document(held) if held else None
+            if held_doc is not None and held_doc["has_text"]:
                 cat.put_alias(cand.casefold(), held, source="celex-ecli")
                 return {"candidate": cand, "present": True, "stored": 0,
                         "outcome": "present", "aliased_to": held}
@@ -10395,6 +10470,10 @@ class Facade:
         except Exception as exc:  # noqa: BLE001
             return {"candidate": cand, "adapter": adapter_key, "stored": 0,
                     "outcome": "transient", "error": str(exc)}
+        if candidates := getattr(adapter, "ambiguous_candidates", None):
+            return {"candidate": cand, "adapter": adapter_key, "stored": 0,
+                    "outcome": "ambiguous", "candidates": candidates,
+                    "error": "The reporter citation matches several CourtListener cases"}
         # Old House of Lords judgments (ukhl/YYYY/N, 1996–2009) often aren't on Find Case
         # Law — fall back to the publications.parliament.uk scrape for those (§5a).
         if (stats.outcome == "absent" and adapter_key == "uk-caselaw"
@@ -12165,6 +12244,14 @@ class Facade:
 
         slug = (ref or "").strip()
         raw_s = (raw or "").strip() or None
+        from .citations.austrian import ris_source
+        if ris_source(slug):
+            from urllib.parse import urlencode
+            ident = slug.split(":", 3)[3] if slug.startswith("at:case:") else slug
+            query = {"Abfrage": "Gesamtabfrage", "Suchworte": ident}
+            return {"ref": ref, "links": [{"site": "ris", "site_name": "RIS",
+                    "url": "https://www.ris.bka.gv.at/Ergebnis.wxe?" + urlencode(query),
+                    "kind": "search"}]}
         # a slug-shaped ref ("nzsc/2012/12") is a neutral citation we can build direct
         # pages from; a bare name or a raw report citation is not.
         cand = slug if (("/" in slug and not slug.lower().startswith("http"))
@@ -16418,6 +16505,17 @@ class Facade:
             filters["doc_type"] = wanted
         if year_from:
             filters["year_from"] = year_from
+        if court:
+            from .citations.courts import KNOWN_COURTS
+
+            # Agent facets expose display labels; the web rail uses stored tokens.
+            # Resolve both before counting/ranking/paging, never on the shown page.
+            wanted_courts = {c.casefold() for c in court}
+            tokens = set(wanted_courts)
+            for code in {*KNOWN_COURTS, *self._BODY_NAMES}:
+                if self.court_label(code).casefold() in wanted_courts:
+                    tokens.add(code.casefold())
+            filters["court"] = sorted(tokens)
         with self._open() as (cat, _rs, ts):
             positional_risk = cat.fts_positional_risk_count()
             if positional_risk:
@@ -16448,10 +16546,6 @@ class Facade:
                 # which paragraph the match falls in, so the result links to the
                 # passage rather than the top of a 400-paragraph judgment
                 seg_label = _segment_at(ts, doc, h.char_start)
-                # a court sub-gate is applied here rather than in SQL: the tick-list
-                # is per-source and sparse, and the candidate set is already small
-                if court and doc["court"] not in court:
-                    continue
                 items.append({
                     "stable_id": h.doc_id,
                     "title": doc["title"],
@@ -16472,6 +16566,7 @@ class Facade:
         return {
             "items": items, "total": res.total, "verified": res.verified,
             **({"error": res.error} if res.error else {}),
+            **({"timed_out": True} if res.timed_out else {}),
             "candidates": res.candidates, "truncated": res.truncated,
             "notes": [*notes, *res.notes], "took_ms": res.took_ms, "exact": exact,
             "tsquery": res.tsquery, "scope": allowed,
@@ -16748,6 +16843,7 @@ class Facade:
                          if n != res["error"]), None)
             return {k: v for k, v in {
                 "query": query, "error": res["error"],
+                "timed_out": res.get("timed_out"),
                 "did_you_mean": res.get("did_you_mean") or None,
                 "accepts": res.get("accepts"),
                 "hint": hint,

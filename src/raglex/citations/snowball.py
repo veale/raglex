@@ -53,6 +53,7 @@ TARGETED_ADAPTERS = frozenset({
     "uk-legislation", "eu-legislation", "eu-preparatory", "uk-caselaw", "uk-hol",
     "eu-cellar", "echr", "nl-rechtspraak", "nl-legislation", "us-caselaw", "ca-canlii",
     "fr-legislation", "fr-conseil-etat",
+    "at-justiz", "at-vwgh", "at-vfgh", "at-bvwg", "at-lvwg",
 })
 
 
@@ -123,6 +124,9 @@ class Frontier:
 def _classify(candidate: str, kind: str) -> tuple[str, str | None, str | None]:
     """(form, jurisdiction, adapter) for a candidate id, from its shape alone."""
     low = candidate.lower()
+    from .austrian import ris_source
+    if source := ris_source(candidate):
+        return "Austrian decision", "AT", source
     if low.startswith("fr:code:") or low.startswith("fr:text:") or candidate.upper().startswith(("LEGIARTI", "LEGITEXT", "JORFARTI", "JORFTEXT")):
         return "French legislation", "FR", "fr-legislation"
     if low.startswith("fr:pourvoi:") or candidate.upper().startswith("JURITEXT"):

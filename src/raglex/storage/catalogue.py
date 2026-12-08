@@ -819,6 +819,10 @@ def _apply_filters(sql: str, params: list, filters: dict | None) -> tuple[str, l
         vals = filters["doc_type"]
         sql += f" AND d.doc_type IN ({','.join('?' * len(vals))})"
         params.extend(vals)
+    if filters.get("court"):
+        vals = filters["court"]
+        sql += f" AND lower(d.court) IN ({','.join('?' * len(vals))})"
+        params.extend(v.casefold() for v in vals)
     if filters.get("year_from"):
         sql += " AND d.decision_date >= ?"
         params.append(f"{filters['year_from']}-01-01")
@@ -5905,10 +5909,14 @@ class Catalogue:
                "WHERE f.tsv @@ query")
         params: list[object] = [tsquery]
         sql, params = _apply_filters(sql, params, filters)
+        if self._fts_filter_first(filters):
+            sql, params = self._fts_scoped_sql(
+                "f.doc_id, f.part, f.char_start, f.heading, ts_rank_cd(f.tsv, query) AS rank",
+                tsquery, filters)
         sql += " ORDER BY rank DESC LIMIT ?"
         params.append(limit)
         try:
-            rows = self.conn.execute(sql, params).fetchall()
+            rows = self._fts_query(sql, params)
         except Exception as exc:
             # A malformed tsquery is user input, not a bug — but "no hits" is the wrong
             # way to say so. Zero results is an ANSWER ABOUT THE CORPUS, and a reader
@@ -5931,10 +5939,44 @@ class Catalogue:
                "WHERE f.tsv @@ query")
         params: list[object] = [tsquery]
         sql, params = _apply_filters(sql, params, filters)
+        if self._fts_filter_first(filters):
+            sql, params = self._fts_scoped_sql("count(DISTINCT f.doc_id) AS n", tsquery, filters)
         try:
-            return self.conn.execute(sql, params).fetchone()["n"]
+            return self._fts_query(sql, params)[0]["n"]
         except Exception as exc:
             raise FtsQueryError(str(exc)) from exc
+
+    def _fts_query(self, sql: str, params: list) -> list:
+        # A pool's maintenance timeout (180s) exceeds clients' total request budget
+        # when counting and ranking both run. SET LOCAL also restores the pool
+        # connection's original limit after success or cancellation.
+        with self.conn.transaction():
+            self.conn.execute("SET LOCAL statement_timeout = '15s'")
+            return self.conn.execute(sql, params).fetchall()
+
+    @staticmethod
+    def _fts_filter_first(filters: dict | None) -> bool:
+        filters = filters or {}
+        return bool(filters.get("court") or (
+            filters.get("doc_type") == ["legislation"]
+            and (filters.get("source") or filters.get("source_or_court"))))
+
+    @staticmethod
+    def _fts_scoped_sql(selection: str, tsquery: str, filters: dict) -> tuple[str, list]:
+        scoped, params = _apply_filters("SELECT d.stable_id FROM documents d WHERE 1=1", [], filters)
+        # A selective court/legislation scope must bound phrase evaluation. Without
+        # the materialized scope and lateral fence PostgreSQL may evaluate common OR
+        # branches across every jurisdiction before applying the user's filters.
+        sql = (f"WITH scoped AS MATERIALIZED ({scoped}) SELECT {selection} "
+               "FROM scoped d CROSS JOIN to_tsquery('english', ?) AS query "
+               "CROSS JOIN LATERAL ("
+               "SELECT doc_id,part,char_start,tsv,NULL::text AS heading FROM "
+               "(SELECT * FROM doc_fts WHERE doc_id=d.stable_id OFFSET 0) body "
+               "WHERE tsv @@ query UNION ALL "
+               "SELECT doc_id,-1,char_start,tsv,label AS heading FROM "
+               "(SELECT * FROM doc_headings WHERE doc_id=d.stable_id OFFSET 0) headings "
+               "WHERE tsv @@ query OFFSET 0) f")
+        return sql, params + [tsquery]
 
     def count_learned_shorthands(self) -> int:
         return self.conn.execute(

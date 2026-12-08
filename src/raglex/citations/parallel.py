@@ -99,7 +99,12 @@ def adjacency_groups(text: str, occs: list[Occurrence]) -> list[list[str]]:
     def flush() -> None:
         raws = list(dict.fromkeys(o.raw for o in run))
         neutrals = {n for o in run if (n := occ_neutral(o))}
-        if len(raws) >= 2 and len(neutrals) <= 1:
+        neutral_years = [_year_of(o.raw) for o in run if neutral_slug(o.raw)]
+        report_years = [_year_of(o.raw) for o in run if is_report_citation(o.raw)]
+        # An appeal can share parties and an adjacent citation list with the court
+        # below. A report published before the neutral decision cannot report it.
+        impossible_year = any(n and r and n > r for n in neutral_years for r in report_years)
+        if len(raws) >= 2 and len(neutrals) <= 1 and not impossible_year:
             groups.append(raws)
 
     for o in ordered:
@@ -126,11 +131,15 @@ class ClusterIndex:
     def __init__(self) -> None:
         self._parent: dict[str, str] = {}
         self._neutral: dict[str, str | None] = {}
+        self._report_year: dict[str, int | None] = {}
 
     def add(self, key: str, *, neutral: str | None = None) -> None:
         if key not in self._parent:
             self._parent[key] = key
             self._neutral[key] = neutral
+            # Keys have already been folded to lower case; reporter recognition is
+            # case-sensitive. Non-neutral dated cluster members are report forms.
+            self._report_year[key] = _year_of(key) if neutral is None else None
 
     def _find(self, x: str) -> str:
         root = x
@@ -149,8 +158,13 @@ class ClusterIndex:
         na, nb = self._neutral[ra], self._neutral[rb]
         if na and nb and na != nb:
             return False  # veto: two distinct neutral citations can't be one case
+        report_years = [y for y in (self._report_year[ra], self._report_year[rb]) if y]
+        neutral_year = re.search(r"/((?:19|20)\d{2})/", na or nb or "")
+        if neutral_year and report_years and int(neutral_year[1]) > min(report_years):
+            return False
         self._parent[rb] = ra
         self._neutral[ra] = na or nb
+        self._report_year[ra] = min(report_years) if report_years else None
         return True
 
     def clusters(self) -> list[list[str]]:

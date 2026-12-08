@@ -1567,6 +1567,8 @@ def _cue_allows(cue: str, kind: str, candidate_id: str | None = None) -> bool:
     if c.startswith("considerando"):
         return eu or kind in {"regulation", "named"}
     if c.startswith("recital"):
+        if candidate_id == "echr/convention" or re.match(r"^1\d{4}", candidate_id or ""):
+            return False  # Treaties have articles; the ECHR has no numbered recitals.
         # Recitals belong to EU instruments (regulations included — the GDPR is one) and
         # never to a UK Act, which has no recitals.
         return eu or kind in {"regulation", "named"}
@@ -1721,6 +1723,7 @@ def _attach_carry_forward(text: str, kept: list[Citation], *,
                       for cs, ce in ((c.start(), c.end()) for c in compound.values())))],
         key=lambda m: m.start(),
     )
+    recital_home = None
     for m in matches:
         s, e = m.start(), m.end()
         if any(os < e and s < oe for os, oe in occupied):
@@ -1791,6 +1794,13 @@ def _attach_carry_forward(text: str, kept: list[Citation], *,
                 a.entity_kind, a.candidate_id, anaphor.group("kind"))]
         host_id, host_kind = (prior[-1].candidate_id, prior[-1].entity_kind) if prior \
             else (None, None)
+        if (recital_home and cue.startswith(("art", "recital"))
+                and (not prior or prior[-1].char_end <= recital_home[0])):
+            _at, host_id, host_kind = recital_home
+        if cue.startswith("recital") and host_id:
+            # A recital re-establishes the directive/regulation being discussed
+            # after an incidental Convention reference inside a quoted passage.
+            recital_home = (e, host_id, host_kind)
         # Self-reference inside legislation. A cross-reference to another instrument
         # governs its own SENTENCE — "in accordance with Article 33(4) of Regulation
         # (EU) 2022/2065 and Article 35 thereof" is all about that regulation. Once

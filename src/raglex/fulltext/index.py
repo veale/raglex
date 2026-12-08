@@ -47,6 +47,7 @@ class Hit:
 
 @dataclass(slots=True)
 class SearchResult:
+    timed_out: bool = False
     hits: list[Hit] = field(default_factory=list)
     #: EVERY matching document id, best-ranked first — not just the page. The facet
     #: counts have to describe the whole result set (a reader told "912 documents"
@@ -252,10 +253,17 @@ def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = Tr
     from ..storage.catalogue import FtsQueryError
 
     try:
-        out.total = cat.fts_total(tsq, filters=filters)
         rows = cat.fts_search(tsq, filters=filters, limit=budget)
+        # Exact results must be verified anyway. A complete candidate set already
+        # supplies its count; an extra corpus-wide COUNT only doubles query latency.
+        if len(rows) >= budget or not parsed.needs_verification:
+            out.total = cat.fts_total(tsq, filters=filters)
     except FtsQueryError as exc:
-        out.error = (f"the search index refused this query: {exc}. "
+        out.timed_out = "statement timeout" in str(exc).lower()
+        out.error = ("Search exceeded its server time budget; narrow the query or add "
+                     "a source, court or jurisdiction filter. No complete result is available."
+                     if out.timed_out else
+                     f"the search index refused this query: {exc}. "
                      "Check the operators — quotes must be paired, and NEAR/N takes a "
                      "term or a group on each side.")
         out.notes.append(out.error)

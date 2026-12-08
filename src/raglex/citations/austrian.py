@@ -362,6 +362,17 @@ def case_id(court: str, docket: str) -> str:
     return f"at:case:{(court or '').upper()}:{flat}"
 
 
+def ris_source(candidate: str) -> str | None:
+    """The RIS partition encoded by a docket alias or Austrian ECLI."""
+    parts = (candidate or "").split(":")
+    court = (parts[2].upper() if len(parts) >= 4 and
+             (parts[:2] == ["at", "case"] or parts[:2] == ["ECLI", "AT"]) else "")
+    if court.startswith("LVWG"):
+        return "at-lvwg"
+    return {"OGH": "at-justiz", "VWGH": "at-vwgh", "VFGH": "at-vfgh",
+            "BVWG": "at-bvwg"}.get(court)
+
+
 def rechtssatz_id(number: str) -> str:
     return f"at/rs/{(number or '').upper()}"
 

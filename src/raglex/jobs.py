@@ -61,6 +61,7 @@ SINGLETON_KINDS = frozenset({
     "hpc-embed",
     # the whole point is serial: one maintenance pass at a time, never competing with itself
     "maintenance-run",
+    "prepare-search-indexes",
     # one publisher-paced walk over every held UK instrument and the global IA feed
     "backfill-uk-materials",
 })
@@ -602,6 +603,8 @@ RUNNERS: dict[str, Callable] = {
     # Serial DB maintenance + safe repair pass — diagnoses and works a queue of repairs/
     # rescans/roll-ups ONE at a time (never over-parallelises), no LLM. See maintenance.py.
     "maintenance-run": lambda f, p, cb, cancel: _maintenance(f, p, cb, cancel),
+    "prepare-search-indexes": lambda f, p, cb, cancel: f.prepare_search_indexes(
+        on_progress=cb, cancel_check=cancel),
     # Decorate held Canadian decisions with CanLII metadata + citator edges —
     # budget-metered, resumable (each checked case is stamped, so a re-run walks on).
     "canlii-enrich": lambda f, p, cb, cancel: f.canlii_enrich(

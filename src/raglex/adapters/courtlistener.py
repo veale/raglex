@@ -216,6 +216,7 @@ class CourtListenerAdapter(BaseAdapter):
         self.min_interval = min_interval_for(self.budget.windows or windows)
         self.ids = _listify(ids)
         self.cluster_ids = _listify(cluster_ids)
+        self.ambiguous_candidates: list[dict] = []
         self.courts = _listify(courts) or list(FEDERAL_APPELLATE)
         # An opinion carries up to seven text representations; pulling them all would
         # balloon every response. plain_text is what this corpus's consumers want
@@ -320,6 +321,14 @@ class CourtListenerAdapter(BaseAdapter):
         attach the citing edges to the wrong authority — the caller must disambiguate.
         """
         status = item.get("status")
+        if status == 300:
+            for cluster in item.get("clusters") or []:
+                stub = _stub_for_cluster(cluster, cited_as=item.get("citation"))
+                if stub:
+                    self.ambiguous_candidates.append({
+                        "cluster_id": stub.hints["cluster_id"], "title": stub.title,
+                        "url": stub.landing_url,
+                    })
         if status != 200:
             return
         for cluster in item.get("clusters") or []:

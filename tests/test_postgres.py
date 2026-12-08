@@ -137,3 +137,55 @@ def test_ops_aggregates_on_pg(pg):
     counts = cat.corpus_counts()
     assert counts["total"] == 2 and counts["by_doc_type"]["opinion"] == 1
     assert cat.queue_depths()["text_not_embedded"] == 2
+
+
+def test_fts_court_scope_applies_to_candidates_and_total(pg):
+    cat, ts = pg
+    for sid, court in [('court-filter-sc', 'uksc'), ('court-filter-hl', 'ukhl'),
+                       ('court-filter-ca', 'ewca')]:
+        record = _rec(sid, 'Current Legal Problems')
+        record.court = court
+        cat.upsert_document(record)
+        cat.put_doc_fts(sid, 'Current Legal Problems')
+    filters = {'court': ['UKSC', 'UKHL']}
+    query = "'current' <-> 'legal' <-> 'problem'"
+    assert cat.fts_total(query, filters=filters) == 2
+    assert {row['doc_id'] for row in cat.fts_search(query, filters=filters)} == {
+        'court-filter-sc', 'court-filter-hl'}
+
+
+def test_fts_timeout_does_not_poison_or_change_pooled_connection(pg):
+    import psycopg
+
+    cat, ts = pg
+    before = cat.conn.execute('SHOW statement_timeout').fetchone()['statement_timeout']
+    with pytest.raises(psycopg.errors.QueryCanceled):
+        cat._fts_query('SELECT pg_sleep(20)', [])
+    after = cat.conn.execute('SHOW statement_timeout').fetchone()['statement_timeout']
+    assert after == before
+    assert cat.conn.execute('SELECT 1 AS n').fetchone()['n'] == 1
+
+
+def test_search_index_job_reports_skipped_work_and_resumes_after_cancel(pg, tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from raglex.config import Config
+    from raglex.facade import Facade
+
+    cat, ts = pg
+    f = Facade(Config(data_dir=tmp_path, catalogue_path=PG_URL, raw_dir=tmp_path/'raw',
+                      text_dir=tmp_path/'text', settings_path=tmp_path/'settings.json',
+                      embed_provider='local-hashing', embed_model=None))
+    @contextmanager
+    def opened():
+        yield cat, None, ts
+    monkeypatch.setattr(f, '_open', opened)
+    progress = []
+    cancelled = f.prepare_search_indexes(on_progress=lambda **event: progress.append(event),
+                                         cancel_check=lambda: len(progress) == 1)
+    assert cancelled['cancelled'] and len(cancelled['indexes']) == 1
+    resumed = f.prepare_search_indexes(on_progress=lambda **event: progress.append(event))
+    assert resumed['complete'] and len(resumed['indexes']) == 2
+    repeated = f.prepare_search_indexes(on_progress=lambda **event: progress.append(event))
+    assert repeated['complete']
+    assert {e['item'] for e in progress} == set(resumed['indexes'])
+    assert all(e['total'] == 2 for e in progress)

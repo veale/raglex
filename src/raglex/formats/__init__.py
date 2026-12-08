@@ -27,6 +27,7 @@ from . import (  # noqa: F401  (register on import)
     legifrance_json,
     lims_xml,
     nz_pco_xml,
+    rechtspraak_xml,
     rii_xml,
     rtf,
     uk_cpr_html,
