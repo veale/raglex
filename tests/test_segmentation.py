@@ -159,6 +159,52 @@ def test_a_judge_named_in_prose_is_not_a_byline():
     assert not [s for s in syn(text) if s.kind == "heading"]
 
 
+def test_title_case_bylines_in_a_legacy_reader_preserve_paragraph_offsets(tmp_path):
+    from raglex.config import Config
+    from raglex.core.models import DocType, Record
+    from raglex.facade import Facade
+
+    text = ("Before:\n\nLORD JUSTICE BUXTON\n\nLADY JUSTICE ARDEN\n\n"
+            "Lord Justice Buxton :\n\nPreliminary\n\n"
+            "1. A judicial reference in prose.\n\nLord Justice Smith:\n\n"
+            "This is a quotation in the first paragraph.\n\n"
+            "80. No reference is needed.\n\nLady Justice Arden:\n\n"
+            "81. I agree save on one issue.\n\n"
+            "152. I would dismiss this appeal.\n\nLord Justice Longmore:\n\n153. I agree.")
+    offsets = [(n, text.index(f"{n}. ")) for n in (1, 80, 81, 152, 153)]
+    stored = [Segment(f"para {n}", start, offsets[i+1][1] if i+1 < len(offsets) else len(text))
+              for i, (n, start) in enumerate(offsets)]
+    facade = Facade(Config(data_dir=tmp_path, catalogue_path=tmp_path/"test.sqlite",
+                           raw_dir=tmp_path/"raw", text_dir=tmp_path/"text",
+                           settings_path=tmp_path/"settings.json", embed_provider="local-hashing",
+                           embed_model=None))
+    sid = "ewca/civ/2007/262"
+    with facade._open() as (cat, _, ts):
+        record = Record(source="uk-caselaw", stable_id=sid, doc_type=DocType.JUDGMENT,
+                        title="Example", text=text, raw_bytes=text.encode())
+        ph = record.ensure_payload_hash()
+        path = ts.put(ph, text)
+        ts.put_segments(ph, stored)
+        sidecar = path.with_suffix(".seg.json")
+        original_sidecar = sidecar.read_bytes()
+        cat.upsert_document(record, text_path=str(path))
+
+    body = facade.document_body(sid)
+    assert body["text"] == text
+    assert [(s["author"], s["starts_at"]) for s in body["opinion_sections"]] == [
+        ("Lord Justice Buxton", "para 1"), ("Lady Justice Arden", "para 81"),
+        ("Lord Justice Longmore", "para 153"),
+    ]
+    assert [(s["label"], s["char_start"]) for s in body["segments"] if s["kind"] == "paragraph"] == [
+        (f"para {n}", start) for n, start in offsets
+    ]
+    assert facade.document_body(sid, segments_only=True)["opinion_sections"] == body["opinion_sections"]
+    passage = facade.get_provision(sid, label="[80]", context=0)
+    assert [segment["text"] for segment in passage["segments"]] == ["80. No reference is needed."]
+    assert facade.lookup(citation=sid, cited_by=False, similar=False)["opinion_sections"] == body["opinion_sections"]
+    assert sidecar.read_bytes() == original_sidecar
+
+
 def test_bylines_can_be_added_without_disturbing_an_existing_segmentation():
     """A third of uk-caselaw has import-derived segments with MORE paragraphs than flat
     text yields, so the byline split has to be applied to what is stored rather than

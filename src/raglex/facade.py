@@ -3266,6 +3266,16 @@ class Facade:
     # judgment and a heavily-cross-referenced act, so the budget is set for the dense case.
     _BODY_DEFAULT_WINDOW = 120_000
 
+    @staticmethod
+    def _reader_segments(doc, text, stored):
+        from .core.segmentation import judgment_author_sections, recover_numbered_segments
+
+        segments, synthesised = recover_numbered_segments(text, stored)
+        sections = []
+        if doc["source"] == "uk-caselaw" and doc["doc_type"] == "judgment":
+            segments, sections = judgment_author_sections(text, segments)
+        return segments, synthesised, sections
+
     def document_body(self, stable_id: str, *, offset: int = 0,
                       limit: int | None = None, segments_only: bool = False,
                       max_chars: int | None = None) -> dict:
@@ -3283,6 +3293,10 @@ class Facade:
         ``offset``/``limit`` window the text in characters, carrying only the segments
         and citations that overlap the window, so a large document can be read in
         pieces instead of not at all.
+
+        For UK judgments, ``opinion_sections`` lists detected source bylines and
+        their first numbered paragraphs. These are navigation anchors, with no
+        classification of judicial agreement, disagreement or treatment.
         """
         with self._open() as (cat, _rs, ts):
             doc = cat.get_document(stable_id)
@@ -3301,10 +3315,10 @@ class Facade:
                 return {"stable_id": stable_id, "text": None, "segments": [],
                         "doc_type": doc["doc_type"], "text_available": False,
                         "error": "Stored EUR-Lex error page; document body unavailable; re-harvest required"}
+            segments, synthesised, opinion_sections = self._reader_segments(
+                doc, text or "", ts.get_segments(ph))
+            bylines = {"opinion_sections": opinion_sections} if opinion_sections else {}
             if segments_only:
-                from .core.segmentation import recover_numbered_segments
-                segments, synthesised = recover_numbered_segments(
-                    text or "", ts.get_segments(ph))
                 return {
                     "stable_id": stable_id,
                     "title": doc["title"],
@@ -3315,6 +3329,7 @@ class Facade:
                     "segmentation": ("none" if (text and not segments)
                                      else "synthesised" if synthesised else "structural"),
                     "text_chars": len(text or ""),
+                    **bylines,
                     "segments": [
                         {"label": s.label, "kind": s.kind, "level": s.level,
                          "char_start": s.char_start, "char_end": s.char_end}
@@ -3344,9 +3359,6 @@ class Facade:
                 })
             raw_path = doc["raw_path"]
             meta = _row_meta(doc)
-            from .core.segmentation import recover_numbered_segments
-            segments, synthesised = recover_numbered_segments(
-                text or "", ts.get_segments(ph))
             total_chars = len(text or "")
             segments_total = len(segments)
             segs = [asdict(s) for s in segments]
@@ -3464,6 +3476,7 @@ class Facade:
                     f"The rest is at offset={window['next_offset']}.")}
                    if truncated else {}),
                 "segments": segs,
+                **bylines,
                 # How much structure this document HAS, against how much of it this
                 # window carries — "three recitals and nothing operative" is otherwise
                 # indistinguishable from "a commencement SI that says little", and the
@@ -5179,6 +5192,8 @@ class Facade:
             if body.get("error"):
                 out["text_note"] = body["error"]
             segs = body.get("segments") or []
+            if body.get("opinion_sections"):
+                out["opinion_sections"] = body["opinion_sections"]
             inherited_recitals = body.get("inherited_recitals")
             held_recitals = [s for s in segs
                              if str(s.get("kind") or "").lower() == "recital"]
@@ -5432,8 +5447,7 @@ class Facade:
                 if not error and _eu_error_body(doc["source"], text):
                     error = "Stored EUR-Lex error page; document body unavailable; re-harvest required"
                 if not error:
-                    from .core.segmentation import recover_numbered_segments
-                    segs, _ = recover_numbered_segments(text, ts.get_segments(doc["payload_hash"]))
+                    segs, _, _ = self._reader_segments(doc, text, ts.get_segments(doc["payload_hash"]))
             entries = []
             inherited_cache = {}
             for label in labels:
@@ -5495,9 +5509,7 @@ class Facade:
             if _eu_error_body(doc["source"], text):
                 return {"error": "Stored EUR-Lex error page; document body unavailable; re-harvest required",
                         "stable_id": stable_id}
-            from .core.segmentation import recover_numbered_segments
-            segs, _synthesised = recover_numbered_segments(
-                text, ts.get_segments(doc["payload_hash"]))
+            segs, _, _ = self._reader_segments(doc, text, ts.get_segments(doc["payload_hash"]))
             return self._provision_from_segments(cat, ts, doc, text, segs, label=label,
                                                   char_start=char_start, char_end=char_end, context=context)
 

@@ -11,6 +11,7 @@ citable unit it came from.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left, bisect_right
 from dataclasses import replace
 from typing import Iterable, Iterator
 from xml.etree import ElementTree as ET
@@ -270,6 +271,93 @@ def _split_author_labels(text: str, segs: list[Segment]) -> list[Segment]:
         out.append(Segment(label="", kind="heading", level=0,
                            char_start=head_start, char_end=head_end))
     return out
+
+
+# A mixed-case byline is useful when it names a judicial office and ends with a
+# colon. Ordinary references to a judge, and the panel list, don't meet that test.
+_JUDICIAL_BYLINE = re.compile(
+    r"(?m)^[ \t]*(?P<label>(?:(?i:lord|lady)[ \t]+(?i:justice)|"
+    r"(?i:mr|mrs|ms)[ \t]+(?i:justice))"
+    r"[ \t]+[A-Z][A-Za-z’'\-]+(?:[ \t]+(?:[A-Z][A-Za-z’'\-]+|of|the)){0,5})"
+    r"[ \t]*:[ \t]*$"
+)
+
+
+def judgment_author_sections(text: str, segments: list[Segment]) -> tuple[list[Segment], list[dict]]:
+    """Expose visible bylines at paragraph boundaries without rewriting the text.
+
+    The opening byline can be in an uncovered preamble. Later ones can be
+    separate headings or trailing blocks of the preceding paragraph. Do not
+    infer an author from the panel list or from a judge named inside a paragraph.
+    """
+    paragraph_starts = [s.char_start for s in segments if s.kind == "paragraph"]
+    if not paragraph_starts:
+        return segments, []
+    starts = [s.char_start for s in segments]
+    paragraph_labels = {s.char_start: s.label for s in segments if s.kind == "paragraph"}
+    replacements = {}
+    added = []
+    sections = []
+
+    def clipped(segment, start, end):
+        marks = tuple({**mark, "char_start": max(start, mark["char_start"]),
+                       "char_end": min(end, mark["char_end"])}
+                      for mark in segment.formatting
+                      if mark["char_start"] < end and mark["char_end"] > start)
+        return replace(segment, char_start=start, char_end=end, formatting=marks)
+
+    for match in _JUDICIAL_BYLINE.finditer(text):
+        label = " ".join(match["label"].split())
+        if _NOT_AN_AUTHOR.search(label):
+            continue
+        start, end = match.start("label"), match.end()
+        upcoming = bisect_left(paragraph_starts, end)
+        if upcoming == len(paragraph_starts):
+            continue
+        following = paragraph_starts[upcoming]
+        if following - end > 90:
+            continue
+        # Permit a short topic heading between the lead author and [1].
+        continuation = text[end:following].strip()
+        if continuation and (upcoming or not re.fullmatch(r"[A-Za-z][A-Za-z &’'\-]{0,40}", continuation)):
+            continue
+        # Require a separate block. This rules out a soft-wrapped line of prose
+        # and a name inside a quoted passage that then continues.
+        if match.start() and not text[max(0, match.start() - 3):match.start()].endswith("\n\n"):
+            continue
+        owner = bisect_right(starts, start) - 1
+        segment = segments[owner] if owner >= 0 else None
+        heading = Segment(label=label, kind="heading", char_start=start, char_end=end)
+        if segment is not None and start < segment.char_end:
+            if end > segment.char_end or owner in replacements:
+                continue
+            if segment.kind not in {"paragraph", "header", "heading"}:
+                continue
+            if upcoming and text[end:segment.char_end].strip():
+                continue
+            parts = []
+            if text[segment.char_start:start].strip():
+                parts.append(clipped(segment, segment.char_start, start))
+            parts.append(replace(clipped(segment, start, end), label=label, kind="heading", level=0))
+            if text[end:segment.char_end].strip():
+                parts.append(clipped(segment, end, segment.char_end))
+            replacements[owner] = parts
+        else:
+            if owner + 1 < len(segments) and end > starts[owner + 1]:
+                continue
+            added.append(heading)
+        sections.append({"author": label, "heading_offset": start,
+                         "starts_at": paragraph_labels[following], "paragraph_offset": following})
+
+    if not sections:
+        return segments, []
+    for index, section in enumerate(sections):
+        section["next_detected_heading_offset"] = (
+            sections[index + 1]["heading_offset"] if index + 1 < len(sections) else None
+        )
+    result = [part for index, segment in enumerate(segments)
+              for part in replacements.get(index, [segment])]
+    return sorted([*result, *added], key=lambda s: s.char_start), sections
 
 
 def synthesise_numbered_segments(text: str, *, min_paras: int = 3) -> list[Segment]:
