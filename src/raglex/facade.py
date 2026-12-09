@@ -16517,14 +16517,6 @@ class Facade:
                     tokens.add(code.casefold())
             filters["court"] = sorted(tokens)
         with self._open() as (cat, _rs, ts):
-            positional_risk = cat.fts_positional_risk_count()
-            if positional_risk:
-                notes.append(
-                    f"{positional_risk:,} indexed documents still have legacy oversized "
-                    "parts while the positional-index repair runs; phrase/proximity misses "
-                    "in those documents are not conclusive. Use search_within_document() "
-                    "for a known authority."
-                )
             res = fts.search(cat, ts, query, filters=filters, exact=exact,
                              limit=limit, offset=offset)
             # Facets over the WHOLE result set, never the page. One metadata read
