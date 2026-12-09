@@ -774,6 +774,38 @@ def test_projected_mentions_are_unbounded_for_callers_that_count(tmp_path):
             version, limit=None, anchor_prefixes=["article28"])) == 25
 
 
+def test_consolidation_mentions_count_citers_beyond_the_old_passage_cap(tmp_path):
+    f = _leg_facade(tmp_path)
+    base, version = "32016R0679", "02016R0679-20160504"
+    with f._open() as (cat, _rs, _ts):
+        cat.conn.executemany(
+            "INSERT INTO documents(stable_id,source,doc_type,title,fetched_at) VALUES (?,?,?,?,'2026-01-01')",
+            [(version, "eu-legislation", "legislation", version),
+             ("frequent-citer", "uk-caselaw", "judgment", "Frequent citer"),
+             ("late-citer", "ie-caselaw", "judgment", "Late citer")],
+        )
+        cat.conn.execute(
+            "INSERT INTO relations(src_id,dst_id,relationship_type,resolution_status,dst_anchor) "
+            "VALUES (?,?,'consolidates','resolved','2016-05-04')", (version, base),
+        )
+        cat.conn.execute("INSERT INTO doc_authority(doc_id,pagerank,rebuilt_at) VALUES ('frequent-citer',1,'2026-01-01')")
+        cat.conn.executemany(
+            "INSERT INTO relations(src_id,dst_id,relationship_type,resolution_status,dst_anchor,context_start) "
+            "VALUES (?,?,'mentions','resolved','Article 28',?)",
+            [("frequent-citer", base, n) for n in range(20_000)] + [("late-citer", base, 0)],
+        )
+        cat.commit()
+
+    result = f.document_mentions(version, anchor="Article 28", limit=1, snippet_docs=0)
+    assert result["total"] == 2 and result["has_more"]
+    assert {row["jurisdiction"]: row["documents"] for row in result["facets"]["jurisdiction"]} == {
+        "United Kingdom": 1, "Ireland": 1,
+    }
+    narrowed = f.document_mentions(version, anchor="Article 28", jurisdiction="IE", limit=1, snippet_docs=0)
+    assert narrowed["total"] == 1
+    assert [row["src_id"] for row in narrowed["groups"]] == ["late-citer"]
+
+
 def test_background_check_applies_to_existing_dated_versions_and_respects_success_ttl(tmp_path):
     from datetime import datetime, timezone
     f = _leg_facade(tmp_path)

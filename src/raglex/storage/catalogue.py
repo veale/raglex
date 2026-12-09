@@ -2323,6 +2323,7 @@ class Catalogue:
         self, version_id: str, *, limit: int | None = 5000,
         anchor_exact: str | None = None, anchor_prefixes: list[str] | None = None,
         anchor_like: list[str] | None = None,
+        ranked: bool = True,
     ) -> list:
         """Literal mentions of a consolidation's base act, projected onto the version.
 
@@ -2332,14 +2333,9 @@ class Catalogue:
         even though that anchor is absent from the enacted text.  Direct citations to the
         dated version are combined by callers and take precedence when deduplicating.
 
-        ``limit=None`` means every row. Interactive readers pass a bound because they
-        show a page at a time and report the true total separately; anything that COUNTS
-        — the static export above all — must not, because the ordering here is
-        PageRank-descending and a bound therefore deletes the long tail specifically
-        rather than a random slice. The GDPR consolidation has 87,558 projectable
-        mentions: capped at 20,000, its exported editions lost three quarters of every
-        provision's citers, and the loss was invisible because the survivors were the
-        famous ones.
+        ``limit=None`` means every row. Use it when counting or applying filters
+        that determine membership. An unranked walk lets the mentions tray group
+        evidence before fetching PageRank for each distinct citing document.
         """
         base_id = self.consolidation_base_for(version_id)
         if not base_id:
@@ -2368,15 +2364,18 @@ class Catalogue:
             anchor_sql = f" AND ({likes})"
             anchor_params.extend(prefix + "%" for prefix in (anchor_prefixes or []))
             anchor_params.extend(anchor_like or [])
+        pagerank = "COALESCE(a.pagerank, 0)" if ranked else "0"
+        authority_join = "LEFT JOIN doc_authority a ON a.doc_id = r.src_id" if ranked else ""
+        order = "src_pagerank DESC, r.relation_id" if ranked else "r.relation_id"
         return self.conn.execute(
             f"""
             SELECT r.*, ? AS version_inherited_from_id,
                    ? AS version_inherited_current_id,
                    d.title AS version_inherited_from_title,
-                   COALESCE(a.pagerank, 0) AS src_pagerank
+                   {pagerank} AS src_pagerank
             FROM relations r
             LEFT JOIN documents d ON d.stable_id = ?
-            LEFT JOIN doc_authority a ON a.doc_id = r.src_id
+            {authority_join}
             WHERE (r.dst_id = ? OR r.candidate_id = ?)
               AND r.src_id NOT IN (?, ?)
               AND r.relationship_type IN (
@@ -2385,7 +2384,7 @@ class Catalogue:
               )
               AND r.extracted_via <> 'inferred'
               {anchor_sql}
-            ORDER BY src_pagerank DESC, r.relation_id
+            ORDER BY {order}
             {"" if limit is None else "LIMIT ?"}
             """,
             tuple((
@@ -3443,11 +3442,16 @@ class Catalogue:
         ids = [i for i in dict.fromkeys(ids) if i]
         if not ids:
             return {}
-        qs = ",".join("?" * len(ids))
-        rows = self.conn.execute(
-            f"SELECT candidate_id, MAX(occurrences) AS occ FROM citation_counts "
-            f"WHERE candidate_id IN ({qs}) GROUP BY candidate_id", ids).fetchall()
-        return {r["candidate_id"]: r["occ"] for r in rows}
+        out: dict[str, int] = {}
+        # A complete citer set plus aliases can exceed the driver's bind limit.
+        for start in range(0, len(ids), 800):
+            batch = ids[start:start + 800]
+            qs = ",".join("?" * len(batch))
+            rows = self.conn.execute(
+                f"SELECT candidate_id, MAX(occurrences) AS occ FROM citation_counts "
+                f"WHERE candidate_id IN ({qs}) GROUP BY candidate_id", batch).fetchall()
+            out.update((r["candidate_id"], r["occ"]) for r in rows)
+        return out
 
     def rolled_up_cited_by_counts(self, ids: list[str]) -> dict[str, int]:
         """Recent distinct-citer counts for display-only authority badges.
@@ -3583,8 +3587,8 @@ class Catalogue:
                       max_citers: int = 500) -> list[dict]:
         """Documents most often cited *together with* this one (in the same citing
         document) — the classic "related cases" signal. Bounded: at most
-        ``max_citers`` citing documents are sampled, so a GDPR-scale node can't
-        explode the join."""
+        ``max_citers`` citing documents are sampled in PageRank order, with
+        document IDs breaking ties, so a GDPR-scale node can't explode the join."""
         ids = [i for i in dict.fromkeys(ids) if i]
         if not ids:
             return []
@@ -3593,35 +3597,41 @@ class Catalogue:
             f"""
             SELECT r.dst_id AS id, COUNT(DISTINCT r.src_id) AS n
             FROM relations r
-            JOIN (SELECT DISTINCT src_id FROM relations
-                  WHERE dst_id IN ({qs}) AND resolution_status = 'resolved'
-                    AND extracted_via <> 'inferred' LIMIT ?) citers
+            JOIN (SELECT candidates.src_id
+                  FROM (SELECT DISTINCT src_id FROM relations
+                        WHERE dst_id IN ({qs}) AND resolution_status = 'resolved'
+                          AND extracted_via <> 'inferred') candidates
+                  LEFT JOIN doc_authority a ON a.doc_id = candidates.src_id
+                  ORDER BY COALESCE(a.pagerank, 0) DESC, candidates.src_id
+                  LIMIT ?) citers
               ON r.src_id = citers.src_id
             WHERE r.dst_id IS NOT NULL AND r.dst_id NOT IN ({qs})
               AND r.resolution_status = 'resolved' AND r.extracted_via <> 'inferred'
-            GROUP BY r.dst_id ORDER BY n DESC LIMIT ?
+            GROUP BY r.dst_id ORDER BY n DESC, r.dst_id LIMIT ?
             """,
             (*ids, max_citers, *ids, limit),
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def documents_citing_all(self, ids: list[str], *, limit: int = 10000) -> list[str]:
+    def documents_citing_all(self, ids: list[str]) -> list[str]:
         """Held source documents with a real resolved citation to EVERY target.
 
         This is the exact co-citation intersection used for doctrinal conflict mapping;
         inferred carry-forward edges are excluded because a guessed provision host must
         not manufacture the claim that a court considered two authorities together.
+        The caller filters and pages this complete set.
         """
         ids = list(dict.fromkeys(i for i in ids if i))
         if len(ids) < 2:
             return []
         qs = ",".join("?" * len(ids))
         rows = self.conn.execute(
-            f"SELECT r.src_id FROM relations r JOIN documents d ON d.stable_id = r.src_id "
+            f"SELECT citers.src_id FROM (SELECT r.src_id FROM relations r "
             f"WHERE r.dst_id IN ({qs}) AND r.resolution_status = 'resolved' "
             f"AND r.relationship_type <> 'cited_by' AND r.extracted_via <> 'inferred' "
-            f"GROUP BY r.src_id HAVING COUNT(DISTINCT r.dst_id) = ? LIMIT ?",
-            (*ids, len(ids), limit),
+            f"GROUP BY r.src_id HAVING COUNT(DISTINCT r.dst_id) = ?) citers "
+            f"JOIN documents d ON d.stable_id = citers.src_id",
+            (*ids, len(ids)),
         ).fetchall()
         return [r["src_id"] for r in rows]
 

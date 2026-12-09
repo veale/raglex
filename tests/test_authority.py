@@ -117,6 +117,16 @@ def test_related_co_citation_and_coupling(catalogue, tmp_path):
     assert any(r["id"] == "D" and r["n"] == 2 for r in coupled)
 
 
+def test_co_citation_sample_prefers_the_highest_ranked_citer(catalogue):
+    for src, other in [("a-low", "other-a"), ("z-high", "other-z")]:
+        _edge(catalogue, src, "target")
+        _edge(catalogue, src, other)
+    catalogue.conn.execute(
+        "INSERT INTO doc_authority(doc_id,pagerank,rebuilt_at) VALUES ('z-high',1,'2026-01-01')"
+    )
+    assert catalogue.co_cited_with(["target"], max_citers=1) == [{"id": "other-z", "n": 1}]
+
+
 def test_cited_by_stats_and_top_citors(catalogue, tmp_path):
     _mini_graph(catalogue, tmp_path)
     catalogue.rebuild_authority()

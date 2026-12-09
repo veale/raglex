@@ -3584,7 +3584,7 @@ class Facade:
             }
             version_base = cat.consolidation_base_for(stable_id)
             for row in cat.version_inherited_mentions_for(
-                stable_id, limit=20000,
+                stable_id, limit=None, ranked=False,
                 anchor_exact=anchor_exact,
                 anchor_prefixes=anchor_prefixes,
                 anchor_like=anchor_like,
@@ -3599,8 +3599,6 @@ class Facade:
                 projected["dst_id"] = stable_id
                 projected["version_inherited"] = True
                 rels.append(projected)
-            rels = self._collapse_version_citers(cat, rels)
-
             def _anchor_matched(rows: list[dict]) -> list[dict]:
                 """``rows`` narrowed to the ones pinned to ``anchor``. Factored out so the
                 heuristic edges can be tested against exactly the same rules — a count of
@@ -3679,14 +3677,15 @@ class Facade:
                     return matched
                 return rows
 
-            rels = _anchor_matched(rels)
+            # Pick the applicable snapshot among those that actually cite this pinpoint.
+            rels = self._collapse_version_citers(cat, _anchor_matched(rels))
             withheld_inferred = (
                 len({r["src_id"] for r in _anchor_matched(dropped_inferred)})
                 if anchor and dropped_inferred else 0)
             by_src: dict[str, list] = {}
             for r in rels:
                 by_src.setdefault(r["src_id"], []).append(r)
-            srcs = {sid: cat.get_document(sid) for sid in by_src}
+            srcs = cat.get_documents(list(by_src))
             # rank citers by their own authority (occurrences in the citation-count roll-up)
             auth_ids: list[str] = []
             for sid, sdoc in srcs.items():
@@ -3708,7 +3707,7 @@ class Facade:
 
             groups = []
             for sid, rs in by_src.items():
-                sdoc = srcs[sid]
+                sdoc = srcs.get(sid)
                 if not sdoc:
                     continue
                 anchors = sorted({r["dst_anchor"] for r in rs if r["dst_anchor"]})
@@ -3753,7 +3752,6 @@ class Facade:
                 "oldest": lambda g: (_year(g) or 9999, *_tie(g)),
                 "passages": lambda g: (-g["count"], *_tie(g)),
             }
-            groups.sort(key=keys[sort])
             # Legislative history is useful but qualitatively different from case-law
             # treatment. Keep it in a conditional, separately named section at the foot
             # of the mentions tray (and expose it to MCP clients), rather than intermixing
@@ -3807,8 +3805,11 @@ class Facade:
             # (a heavily-cited authority used to show snippets for the first 40 and then a
             # long tail of preview-less rows). preparatory snippets ride the first page.
             total_groups = len(groups)
+            groups.sort(key=keys[sort])
+            if offset == 0:
+                preparatory_groups.sort(key=keys[sort])
             page = groups[offset: offset + limit] if limit else groups[offset:]
-            snippet_groups = [*page, *(preparatory_groups[:snippet_docs] if offset == 0 else [])]
+            snippet_groups = [*page[:snippet_docs], *(preparatory_groups[:snippet_docs] if offset == 0 else [])]
             for g in snippet_groups:
                 sdoc = srcs[g["src_id"]]
                 text = None
@@ -3869,7 +3870,7 @@ class Facade:
 
             # per-paragraph roll-up for the reader's inline "Mentioned by …" line
             by_anchor: dict[str, list] = {}
-            for r in rels:
+            for r in rels if offset == 0 else ():
                 lab = r["dst_anchor"]
                 if not lab:
                     continue
@@ -3892,9 +3893,13 @@ class Facade:
             # reader never implies they are. Deliberately confined to this roll-up: the
             # ``groups``/``total`` half of this reply is the citation record, and
             # citing_documents() reads it.
+            mapped_mentions_truncated = False
             if offset == 0:
                 inherited_srcs: dict[str, object] = {}
-                for row in cat.inherited_mentions_for(stable_id, limit=1200):
+                mapped_preview_limit = 1200
+                mapped_rows = cat.inherited_mentions_for(stable_id, limit=mapped_preview_limit + 1)
+                mapped_mentions_truncated = len(mapped_rows) > mapped_preview_limit
+                for row in mapped_rows[:mapped_preview_limit]:
                     lab = row["inherited_current_anchor"]
                     seen = by_anchor.setdefault(lab, {})
                     if not lab or row["src_id"] in seen:
@@ -3944,7 +3949,8 @@ class Facade:
                     # document-level one as though the difference were courts that
                     # considered the provision and passed over it.
                     **(self._pinpoint_coverage(cat, stable_id) if anchor else {}),
-                    "by_anchor": by_anchor if offset == 0 else {}}
+                    "by_anchor": by_anchor if offset == 0 else {},
+                    **({"mapped_mentions_truncated": True} if mapped_mentions_truncated else {})}
 
     def _pinpoint_coverage(self, cat, stable_id: str) -> dict:
         """How many citing DOCUMENTS pinpoint anything at all, and how many never do.
@@ -4086,9 +4092,9 @@ class Facade:
         elif sort == "oldest":
             rows.sort(key=lambda r: (r.get("date") or "9999", r["stable_id"]))
         elif sort == "cited":
-            rows.sort(key=lambda r: (r["cited_by_count"], r["authority"]), reverse=True)
+            rows.sort(key=lambda r: (-r["cited_by_count"], -r["authority"], r["stable_id"]))
         else:
-            rows.sort(key=lambda r: (r["authority"], r["cited_by_count"]), reverse=True)
+            rows.sort(key=lambda r: (-r["authority"], -r["cited_by_count"], r["stable_id"]))
         total = len(rows)
         page = rows[offset:offset + limit]
         return {

@@ -338,6 +338,36 @@ def test_citing_documents_intersects_multiple_authorities():
     assert [r["stable_id"] for r in found["results"]] == ["citer/both"]
 
 
+def test_large_citation_intersection_filters_and_pages_the_complete_set():
+    f = _facade()
+    targets = ["authority/A", "authority/B"]
+    ireland = ["zz/irish/1", "zz/irish/2"]
+    uk = [f"aa/uk/{i:05d}" for i in range(10_001)]
+    with f._open() as (cat, _rs, _ts):
+        cat.conn.executemany(
+            "INSERT INTO documents(stable_id,source,doc_type,title,fetched_at) VALUES (?,?,?,?,'2026-01-01')",
+            [(sid, "uk-caselaw", "judgment", sid) for sid in [*targets, *uk]]
+            + [(sid, "ie-caselaw", "judgment", sid) for sid in ireland],
+        )
+        cat.conn.executemany(
+            "INSERT INTO relations(src_id,dst_id,resolution_status,relationship_type,extracted_via) "
+            "VALUES (?,?,'resolved','mentions','regex')",
+            [(src, dst) for src in [*uk, *ireland] for dst in targets]
+            + [(ireland[0], targets[0])],
+        )
+        cat.commit()
+
+    all_citers = f.citing_documents(targets, mode="intersection", limit=1)
+    assert all_citers["total"] == len(uk) + len(ireland)
+    assert all_citers["has_more"]
+    for offset, expected in enumerate(ireland):
+        page = f.citing_documents(targets, mode="intersection", jurisdiction="IE", kind="cases",
+                                  offset=offset, limit=1)
+        assert page["total"] == len(ireland)
+        assert [row["stable_id"] for row in page["results"]] == [expected]
+        assert page["has_more"] is (offset == 0)
+
+
 def test_find_is_citation_first_then_title_and_is_honest_about_semantic():
     f = _gdpr_corpus()
     # a citation query resolves straight to the authority
