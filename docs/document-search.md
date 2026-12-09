@@ -90,3 +90,22 @@ so cross-part-only matches outside that corpus need the separate regression test
 Two searches after index construction measure warm behaviour; they are not cold
 cache measurements or a whole-corpus production latency guarantee. Results report
 physical index storage, source-text bytes and build time as well as query time.
+
+## Benchmark result, 9 December 2026
+
+Job `14828add` for `"intelligence services processing"` built the generic indexes
+for 43,133 eligible documents selected from the legacy three-word conjunction
+(58,451 matching parts before eligibility and deduplication). The pair filter
+returned 68 candidates and source verification returned exactly the independent
+oracle's 65 document IDs. The two warm searches took 0.563 and 0.209 seconds,
+including verification and first-page snippets. Ranking those 65 documents
+took a separate 0.916 seconds. The legacy whole-corpus positional count hit its
+15-second timeout without ranking.
+
+The new index relation, including its indexes and out-of-line data, occupied
+11.89 GB for 7.74 GB of source text. The four-worker benchmark took about
+103 minutes end to end. These documents were selected for a specific query and
+average about 179 KB of text. Their average per-document footprint and build
+rate should not be used as full-corpus capacity estimates. A rollout needs a
+representative estimate across sources for disk, WAL and build time, then a
+complete backfill before enabling the new dispatcher for global searches.
