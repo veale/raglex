@@ -839,7 +839,8 @@ def create_app(config: Config | None = None) -> FastAPI:
 
     @app.post('/jobs/build-document-search')
     def job_build_document_search_ep(payload: dict = Body(default={})) -> dict:
-        params = {k: v for k, v in (payload or {}).items() if k in ('sources', 'limit')}
+        params = {k: v for k, v in (payload or {}).items()
+                  if k in ('sources', 'limit', 'jurisdictions', 'min_free_gib')}
         return _start_job('build-document-search', 'Build document-level term and phrase index',
                           params, queue=bool((payload or {}).get('queue')))
 

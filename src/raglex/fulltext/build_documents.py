@@ -2,18 +2,51 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import shutil
 
 from .document import VERSION
 from .storage import put
 from ..storage.textstore import segment_digest
 
 
-def build(facade, *, sources=None, after_source='', after_stable_id='',
+def ordered_sources(facade, sources, jurisdictions):
+    if not jurisdictions:
+        return sorted(set(sources))
+    labels = [facade._norm_jurisdiction(name) for name in jurisdictions]
+    priorities = {label: i for i, label in enumerate(labels)}
+
+    def key(source):
+        label = facade._jurisdiction_of(source)
+        return priorities.get(label, len(priorities)), label, source
+
+    return sorted(set(sources), key=key)
+
+
+def _inventory(cat):
+    # Jump between source keys on the source index instead of scanning the corpus.
+    return [row['source'] for row in cat.conn.execute("""
+        WITH RECURSIVE inventory AS (
+            (SELECT source FROM documents WHERE source IS NOT NULL ORDER BY source LIMIT 1)
+            UNION ALL
+            SELECT (SELECT source FROM documents WHERE source > inventory.source
+                    ORDER BY source LIMIT 1)
+            FROM inventory WHERE source IS NOT NULL
+        )
+        SELECT source FROM inventory WHERE source IS NOT NULL
+    """).fetchall()]
+
+
+def build(facade, *, sources=None, jurisdictions=None, min_free_gib=None, after_source='', after_stable_id='',
           limit=None, on_progress=None, cancel_check=None, _resume_run_id=None):
     # JobManager supplies a lineage ID to every checkpointed runner. This runner's
     # source/ID checkpoint, rather than a document annotation, is its durable cursor.
     if limit is not None and (not isinstance(limit, int) or limit < 1):
         raise ValueError('limit must be positive or None')
+    if jurisdictions is not None and (not isinstance(jurisdictions, list) or not jurisdictions
+                                      or any(not isinstance(item, str) or not item.strip() for item in jurisdictions)):
+        raise ValueError('jurisdictions must be a non-empty list or None')
+    if min_free_gib is not None and (not isinstance(min_free_gib, int) or min_free_gib < 1):
+        raise ValueError('min_free_gib must be positive or None')
     if sources is not None:
         if not isinstance(sources, list) or not sources or any(not isinstance(s, str) or not s.strip() for s in sources):
             raise ValueError('sources must be a non-empty list or None')
@@ -35,16 +68,21 @@ def build(facade, *, sources=None, after_source='', after_stable_id='',
         if cat.backend != 'postgres':
             return dict(state, error='Document search requires PostgreSQL')
         progress('selecting document search sources', 'source inventory')
-        targets = sorted(set(sources or [r['source'] for r in cat.conn.execute(
-            'SELECT DISTINCT source FROM documents').fetchall()]))
-        for source in targets:
-            if source < after_source:
-                continue
+        targets = ordered_sources(facade, sources or _inventory(cat), jurisdictions)
+        if after_source and after_source not in targets:
+            return dict(state, error='Resume source is absent from the source inventory; start a new walk')
+        start = targets.index(after_source) if after_source else 0
+        for source in targets[start:]:
             cursor = after_stable_id if source == after_source else ''
+            progress('building document search index', source)
             while True:
                 if cancel_check and cancel_check():
                     return dict(state, cancelled=True)
-                progress('selecting document search batch', f'{source} after {cursor or "start"}')
+                if min_free_gib is not None:
+                    free = shutil.disk_usage(facade.config.data_dir).free
+                    if free < min_free_gib * 1024**3:
+                        return dict(state, error=f'Disk reserve reached ({free / 1024**3:.1f} GiB free, '
+                                                 f'{min_free_gib} GiB reserved). Backfill can be resumed.')
                 rows = cat.conn.execute(
                     'SELECT d.stable_id,d.payload_hash,d.title,'
                     '(EXISTS(SELECT 1 FROM doc_fts f WHERE f.doc_id=d.stable_id) '
@@ -63,7 +101,6 @@ def build(facade, *, sources=None, after_source='', after_stable_id='',
                         return dict(state, limit_reached=True,
                                     error='Requested document limit reached; source coverage remains incomplete')
                     sid = row['stable_id']
-                    progress('building document search index', sid)
                     if not row['indexed'] or row['search_version'] == VERSION:
                         state['skipped'] += 1
                     else:
@@ -117,12 +154,12 @@ def build(facade, *, sources=None, after_source='', after_stable_id='',
         if not sources:
             ready = {row['source'] for row in cat.conn.execute(
                 'SELECT source FROM doc_search_sources WHERE version=?', [VERSION]).fetchall()}
-            missing_sources = set(targets)-ready
+            missing_sources = set(_inventory(cat))-ready
             pending = cat.conn.execute(
                 'SELECT d.source,x.doc_id FROM doc_search_index x JOIN documents d ON d.stable_id=x.doc_id '
                 f'WHERE x.version<>{VERSION} AND d.search_excluded=0 AND d.has_text=1 LIMIT 1').fetchone()
             if missing_sources or pending:
-                retry_source = sorted(missing_sources)[0] if missing_sources else pending['source']
+                retry_source = ordered_sources(facade, missing_sources, jurisdictions)[0] if missing_sources else pending['source']
                 progress('validating global document search coverage', retry_source,
                          {'source': retry_source, 'after_stable_id': ''})
                 return dict(state, error='Global coverage is incomplete; retry from the preserved source checkpoint')

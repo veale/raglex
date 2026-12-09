@@ -231,13 +231,24 @@ def headings_changed(cat, doc_id, headings, *, certify=False):
         'WHERE doc_id=?', [labels, literal_keys(labels), json.dumps(headings), VERSION if certify else 0, doc_id])
 
 
+def scope_ready(cat, filters):
+    ready = {row['source'] for row in cat.conn.execute(
+        'SELECT source FROM doc_search_sources WHERE version=?', [VERSION]).fetchall()}
+    if '*' in ready:
+        return True
+    filters = filters or {}
+    sources = set(filters.get('source') or [])
+    alternatives = filters.get('source_or_court') or {}
+    if alternatives and not alternatives.get('courts'):
+        narrowed = set(alternatives.get('sources') or [])
+        sources = sources & narrowed if sources else narrowed
+    return bool(sources) and sources <= ready
+
+
 def readiness(cat, filters):
     from ..storage.catalogue import _apply_filters, FtsQueryError
 
-    ready = {r['source'] for r in cat.conn.execute(
-        'SELECT source FROM doc_search_sources WHERE version=?', [VERSION]).fetchall()}
-    sources = (filters or {}).get('source') or []
-    if '*' not in ready and (not sources or not set(sources) <= ready):
+    if not scope_ready(cat, filters):
         raise FtsQueryError('Document search index is not ready for this scope; '
                             'run the durable build-document-search job. No complete result is available.')
     sql, params = _apply_filters(

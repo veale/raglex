@@ -52,15 +52,19 @@ and is deferred above 5,000 matches. Neither changes counts or facets.
 
 ## Backfill and activation
 
-Deploy writer invalidation/publication hooks before certifying a corpus that
-older writers could otherwise change unnoticed. The PostgreSQL search dispatcher
-requires ready scopes; deploying it before global readiness makes unready searches
-return an explicit error. Plan the cutover accordingly rather than treating
-additive schema installation or a successful small-source build as global readiness.
+Deploy writer invalidation and publication hooks before certifying a corpus that
+older writers could otherwise change unnoticed. The dispatcher uses the new
+evaluator when every source in the query scope is certified. During backfill,
+other queries stay on the legacy route and carry a rollout note. A global query
+switches after global certification.
 
 Run the durable `build-document-search` job with `sources` as a nonempty list for
 a scoped build, or omit it for a global build. The admin endpoint is
-`POST /jobs/build-document-search`. A supplied positive `limit` is useful for
+`POST /jobs/build-document-search`. Set `jurisdictions` to an ordered array of
+jurisdictions to build those groups first and then the rest. Set `min_free_gib`
+when the app data directory and PostgreSQL share a volume. The job checks that
+volume between batches and preserves its checkpoint if the reserve is reached.
+A supplied positive `limit` is useful for
 bounded validation but cannot certify a partial source. Cancelled or failed jobs
 resume by source and stable ID, advancing only after durable work; final coverage
 reconciliation can reset a source cursor when writes happened behind it. Global

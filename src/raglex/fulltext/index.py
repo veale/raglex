@@ -233,12 +233,21 @@ def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = Tr
     "duties of care" for ``"duty of care"``."""
     if getattr(cat, 'backend', None) == 'postgres':
         from .search_documents import search as document_search
-        return document_search(cat, ts, query, filters=filters, exact=exact,
-                               limit=limit, offset=offset)
+        from .storage import scope_ready
+        if scope_ready(cat, filters):
+            return document_search(cat, ts, query, filters=filters, exact=exact,
+                                   limit=limit, offset=offset)
     t0 = time.perf_counter()
     parsed = parse(query, exact=exact)
     tsq = to_tsquery(parsed, exact=exact)
     out = SearchResult(notes=list(parsed.notes), tsquery=tsq)
+    if getattr(cat, 'backend', None) == 'postgres':
+        out.notes.append('This scope is still using the legacy parts index during the document search rollout.')
+    from .query import legacy_satisfied_by
+
+    def legacy_offset(text):
+        matched, at = legacy_satisfied_by(parsed, lambda phrase: find_literal(text, phrase))
+        return (at if at is not None else 0) if matched else None
     if tsq is None:
         if not out.notes and query.strip():
             out.notes.append("Nothing in that query can be looked up.")
@@ -286,7 +295,7 @@ def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = Tr
                             heading))
             continue
         if heading:
-            if verify(heading, parsed) is None:
+            if legacy_offset(heading) is None:
                 continue
             seen.add(doc_id)
             matched.append((doc_id, float(r.get("rank") or 0),
@@ -302,7 +311,7 @@ def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = Tr
             text = ts.get(ph)
         except OSError:
             continue
-        at = verify(text, parsed)
+        at = legacy_offset(text)
         if at is None:
             continue
         seen.add(doc_id)
@@ -409,8 +418,13 @@ def build(cat, ts, *, sources: list[str] | None = None, limit: int | None = 1_00
     search_index = '1'
     if cat.backend == 'postgres':
         from .document import VERSION
-        search_index = ("EXISTS(SELECT 1 FROM doc_search_index x WHERE x.doc_id=d.stable_id "
-                        f"AND x.payload_hash=d.payload_hash AND x.version={VERSION} AND x.body_hash<>'')")
+        search_index = (
+            "NOT EXISTS(SELECT 1 FROM doc_search_index x WHERE x.doc_id=d.stable_id "
+            f"AND x.body_hash<>'' AND x.version<>{VERSION}) AND "
+            "(NOT EXISTS(SELECT 1 FROM doc_search_sources s "
+            f"WHERE s.version={VERSION} AND s.source IN ('*',d.source)) OR "
+            "EXISTS(SELECT 1 FROM doc_search_index x WHERE x.doc_id=d.stable_id "
+            f"AND x.payload_hash=d.payload_hash AND x.version={VERSION} AND x.body_hash<>''))")
     for source in sorted(set(sources)) if sources else [None]:
         after = ""
         while True:
@@ -430,7 +444,7 @@ def build(cat, ts, *, sources: list[str] | None = None, limit: int | None = 1_00
             rows = cat.conn.execute(
                 f"SELECT d.stable_id,d.payload_hash,d.title,{body} AS body_indexed,"
                 f"{headings} AS headings_indexed,{search_index} AS search_indexed FROM ("
-                f"SELECT stable_id,payload_hash,title FROM documents d WHERE {where} "
+                f"SELECT stable_id,payload_hash,title,source FROM documents d WHERE {where} "
                 f"ORDER BY d.stable_id LIMIT ?) d ORDER BY d.stable_id",
                 params+[size]).fetchall()
             if not rows:
@@ -468,7 +482,7 @@ def build(cat, ts, *, sources: list[str] | None = None, limit: int | None = 1_00
                     with cat._atomic():
                         if row["body_indexed"] and not reindex:
                             cat.put_doc_headings(sid, labels, commit=False)
-                            if cat.backend == 'postgres':
+                            if cat.backend == 'postgres' and cat.document_search_write_enabled(sid):
                                 from .storage import put as put_document_index
                                 if not put_document_index(cat, sid, text, labels,
                                                           expected_hash=row['payload_hash'],

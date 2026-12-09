@@ -467,3 +467,33 @@ def test_invalid_or_bounded_backfill_cannot_advertise_full_coverage(indexed):
     limited = build(facade, sources=['test'], limit=1)
     assert limited['error'] and not limited['complete']
     assert not cat.conn.execute('SELECT * FROM doc_search_sources').fetchall()
+
+
+def test_staged_rollout_resumes_in_jurisdiction_order(indexed):
+    from raglex.fulltext.build_documents import build
+    from raglex.fulltext.index import search as dispatch
+    from raglex.fulltext.storage import scope_ready
+
+    cat, ts, add = indexed
+    add('a', 'duty of care', source='a-eu')
+    add('b', 'duty of care', source='z-uk')
+    cat.conn.execute('DELETE FROM doc_search_sources')
+    cat.conn.execute('DELETE FROM doc_search_index')
+
+    @contextmanager
+    def opened():
+        yield cat, None, ts
+
+    facade = SimpleNamespace(_open=opened, _norm_jurisdiction=str.upper,
+                             _jurisdiction_of=lambda source: source[-2:].upper())
+    priority = ['UK', 'EU']
+    first = build(facade, jurisdictions=priority, limit=1)
+    assert first['sources_complete'] == ['z-uk']
+    assert scope_ready(cat, {'source': ['z-uk']})
+    assert not scope_ready(cat, {'source': ['z-uk', 'a-eu']})
+    assert dispatch(cat, ts, '"duty of care"', filters={'source': ['z-uk']}).matched == ['b']
+    legacy = dispatch(cat, ts, '"duty of care"', filters={'source': ['a-eu']})
+    assert legacy.matched == ['a'] and any('legacy parts index' in note for note in legacy.notes)
+    resumed = build(facade, jurisdictions=priority, after_source='z-uk', after_stable_id='b')
+    assert resumed['complete'] and resumed['sources_complete'] == ['z-uk', 'a-eu']
+    assert scope_ready(cat, None)

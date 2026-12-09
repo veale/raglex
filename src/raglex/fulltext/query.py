@@ -406,6 +406,61 @@ def parse(text: str, *, exact: bool = True) -> ParsedQuery:
                        excluded=negatives if exact else [], notes=notes, exact=exact)
 
 
+def legacy_satisfied_by(parsed: ParsedQuery, find) -> tuple[bool, int | None]:
+    """Preserve the previous verifier while a scope awaits cutover."""
+    def walk(node: Node | None) -> tuple[bool, int | None]:
+        if node is None:
+            return True, None
+        if isinstance(node, Phrase):
+            if not parsed.exact:
+                # relaxed mode: a quotation asks for the STEMMED phrase, which the
+                # tsquery already matched — "duties of care" is a correct hit for
+                # "duty of care" and must not be re-rejected as a raw substring
+                return True, None
+            at = find(node)
+            return at is not None, at
+        if isinstance(node, Term):
+            return True, None  # Legacy SQL supplies no independent branch evidence.
+        if isinstance(node, Not):
+            # Mirrors _compile: only a NEGATED QUOTED phrase is deferred to here; a
+            # negated term is already `!term` in the tsquery, and negating it a second
+            # time would reject every document the index correctly returned.
+            phrases = _quoted_phrases(node.child) if parsed.exact else []
+            if not phrases:
+                return True, None
+            return all(find(p) is None for p in phrases), None
+        if isinstance(node, Near):
+            # Proximity is the tsquery's job — it is a fact about the INDEX, not about
+            # the characters. Both sides must still hold as literals.
+            ok_l, at_l = walk(node.left)
+            ok_r, at_r = walk(node.right)
+            offsets = [a for a in (at_l, at_r) if a is not None]
+            return ok_l and ok_r, min(offsets) if offsets else None
+        if isinstance(node, And):
+            offsets: list[int] = []
+            for child in node.children:
+                ok, at = walk(child)
+                if not ok:
+                    return False, None
+                if at is not None:
+                    offsets.append(at)
+            return True, min(offsets) if offsets else None
+        if isinstance(node, Or):
+            best: int | None = None
+            satisfied = False
+            for child in node.children:
+                ok, at = walk(child)
+                if not ok:
+                    continue
+                satisfied = True
+                if at is not None and (best is None or at < best):
+                    best = at
+            return satisfied, best
+        return True, None
+
+    return walk(parsed.node)
+
+
 def to_tsquery(parsed: ParsedQuery, *, exact: bool = True) -> str | None:
     """The tsquery text for a parsed query, or None if nothing is left to look up
     (an all-stopword phrase, or a query that was only an exclusion)."""

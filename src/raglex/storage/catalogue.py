@@ -1705,13 +1705,7 @@ class Catalogue:
         )
             if (getattr(self, '_document_search_schema', False) and record.text
                     and record.payload_hash and text_path):
-                from ..fulltext.document import VERSION
-                enabled = self.conn.execute(
-                    'SELECT EXISTS(SELECT 1 FROM doc_search_index WHERE doc_id=?) '
-                    'OR EXISTS(SELECT 1 FROM doc_search_sources WHERE version=? '
-                    'AND source IN (?,?)) AS enabled',
-                    [record.stable_id, VERSION, '*', record.source]).fetchone()['enabled']
-                if enabled:
+                if self.document_search_write_enabled(record.stable_id):
                     from ..fulltext.storage import put as put_document_index
                     from .textstore import segment_digest
                     headings = [(record.title or record.stable_id, 0)]
@@ -5619,6 +5613,18 @@ class Catalogue:
         return out
 
     # -- free-text index (§6c) -------------------------------------------------
+    def document_search_write_enabled(self, doc_id: str) -> bool:
+        from ..fulltext.document import VERSION
+
+        # A legacy writer may have created a pending placeholder. Only a
+        # previously built row or a certified scope should get automatic pairs
+        # while the ordered backfill is running.
+        return self.conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM doc_search_index WHERE doc_id=? AND body_hash<>'') "
+            "OR EXISTS(SELECT 1 FROM documents d JOIN doc_search_sources s "
+            "ON s.source IN ('*',d.source) WHERE d.stable_id=? AND s.version=?) AS enabled",
+            [doc_id, doc_id, VERSION]).fetchone()['enabled']
+
     def invalidate_document_search(self, payload_hash: str, body_hash: str | None = None,
                                     segment_hash: str | None = None) -> None:
         if getattr(self, '_document_search_schema', False):
@@ -5691,7 +5697,7 @@ class Catalogue:
                     " tsv, indexed_at) VALUES (?,?,?,?,?,?,?)",
                     (doc_id, i, start, end, len(body.split()), "", now))
         self.put_doc_headings(doc_id, headings or [], commit=False)
-        if getattr(self, '_document_search_schema', False):
+        if getattr(self, '_document_search_schema', False) and self.document_search_write_enabled(doc_id):
             from ..fulltext.storage import put
             if not put(self, doc_id, source_text, headings or [], expected_segment_hash=expected_segment_hash):
                 raise FtsQueryError('Source text or segment projection changed while indexing; retry the document')

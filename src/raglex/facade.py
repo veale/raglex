@@ -9021,8 +9021,7 @@ class Facade:
                     meta["currency"] = block
                     cat.set_document_meta(stable_id, meta)
                     updated = sorted(changed)
-            if getattr(cat, 'backend', None) == 'postgres' and cat.conn.execute(
-                    'SELECT 1 FROM doc_search_index WHERE doc_id=?', [stable_id]).fetchone():
+            if getattr(cat, 'backend', None) == 'postgres' and cat.document_search_write_enabled(stable_id):
                 from .fulltext.storage import put as put_document_index
                 from .storage.textstore import segment_digest
                 headings = [(doc['title'] or stable_id, 0)]
