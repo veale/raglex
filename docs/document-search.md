@@ -1,0 +1,92 @@
+# Document-level free-text search
+
+The unit of Boolean truth is a document: terms can occur in different stored parts
+or in its searchable headings. NOT excludes a document, not a part. Each OR branch
+is established independently. Counts and facets describe verified documents.
+
+Exact quotations are case-insensitive, unstemmed and retain stopwords. Between
+quoted words accept one to four whitespace/punctuation characters, including line
+breaks. Joined words such as `dutyofcare` do not satisfy `"duty of care"`. This
+deliberately removes the previous zero-gap regex behaviour. Body and each heading
+are separate streams: a phrase cannot be manufactured by joining them.
+
+NEAR/N is ordered: the next operand starts one to N word positions after the
+previous operand ends; NEAR/1 means adjacent. Quotation ~N permits that maximum
+distance between its words. Positions use the query parser's Unicode word tokens,
+retain stopword positions, and span storage-part boundaries. Compound proximity
+operands use their complete start/end spans. Boolean AND/NOT inside a positional
+operand is rejected rather than assigned an undocumented positional meaning.
+
+Unquoted terms and prefixes retain PostgreSQL English lexical normalization.
+Relaxed quotations use normalized words and preserve stopword slots. Literal
+verification never assumes that an unquoted branch was matched by another branch.
+Relaxed stopword-only phrases contribute no lexical condition; use exact matching
+to search them. Normalized multi-lexeme terms require all their lexemes across the
+document, while positional operands must occur within one source token/span.
+
+A pair index is a candidate filter. Only confirmed phrase sets may be subtracted
+for NOT. Each index entry records the payload hash and format version; a source
+is advertised ready only after a successful durable backfill. Changed payloads
+invalidate their search entries. Missing readiness, stale entries, unavailable
+text, and exhausted budgets are explicit failures, not empty findings. Limits
+never silently truncate an intermediate Boolean set.
+An individual document exceeding PostgreSQL's stripped-vector size limit fails
+the build explicitly and prevents readiness; the backfill does not skip it.
+
+Text and structural headings can change without changing immutable raw bytes.
+Publication therefore also records fingerprints of the served text and segment
+sidecar. Delayed writers cannot certify an older projection. Normal harvest
+publication updates the document index in its document transaction; single-document
+reparsing refreshes it after publishing the new projection. Other text repair
+paths invalidate entries until the normal full-text reconciliation or explicit
+document-search backfill refreshes them. Requests check a small readiness table
+and a partial stale-entry index, without scanning corpus health.
+
+The candidate budget is 100,000 documents. A broader expression fails explicitly
+and asks for a narrower scope. This is a resource bound, not a partial-results
+mode. Membership is complete before pagination, ranking or citation summaries.
+Legacy cover-density ranking reads only confirmed IDs with a 1.5-second statement
+budget; cancellation preserves complete results in stable document-ID order with
+a note. The optional citation summary has a separate two-second statement budget
+and is deferred above 5,000 matches. Neither changes counts or facets.
+
+## Backfill and activation
+
+Deploy writer invalidation/publication hooks before certifying a corpus that
+older writers could otherwise change unnoticed. The PostgreSQL search dispatcher
+requires ready scopes; deploying it before global readiness makes unready searches
+return an explicit error. Plan the cutover accordingly rather than treating
+additive schema installation or a successful small-source build as global readiness.
+
+Run the durable `build-document-search` job with `sources` as a nonempty list for
+a scoped build, or omit it for a global build. The admin endpoint is
+`POST /jobs/build-document-search`. A supplied positive `limit` is useful for
+bounded validation but cannot certify a partial source. Cancelled or failed jobs
+resume by source and stable ID, advancing only after durable work; final coverage
+reconciliation can reset a source cursor when writes happened behind it. Global
+readiness is earned only after every source is reconciled. The universe is
+search-eligible documents with a legacy body index or an existing document index;
+this build does not certify ingestion or extraction completeness.
+
+Version changes invalidate readiness. Text/heading publication, payload updates,
+renames and deletions maintain or invalidate derived entries. A dirty source
+fails closed until refreshed. Keep the legacy positional indexes for ranking and
+rollback while evaluating storage and latency; no raw documents are replaced.
+
+Backfills and benchmarks run through durable jobs. Benchmark result membership
+against an independent source-text evaluator, including cross-part Boolean,
+mixed OR, negation, extraction punctuation, stopwords and proximity cases. Record
+complete-result latency and storage alongside ranking separately; a top-k timing
+is not an exhaustive-result benchmark.
+
+The `benchmark-document-search` durable job accepts `phrase`,
+`maximum_documents` (default 60,000), and `workers` (default four, maximum eight).
+Its admin endpoint is `POST /jobs/benchmark-document-search`.
+It builds all generic term/pair indexes in a disposable schema and verifies its
+GIN indexes are valid before measuring. It compares the complete matched-ID set
+with an independent literal regex oracle, then times ranking and the old positional
+count separately. The selected corpus comes from the old body word conjunction,
+so cross-part-only matches outside that corpus need the separate regression tests.
+Two searches after index construction measure warm behaviour; they are not cold
+cache measurements or a whole-corpus production latency guarantee. Results report
+physical index storage, source-text bytes and build time as well as query time.

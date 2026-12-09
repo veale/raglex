@@ -23,7 +23,7 @@ import re
 import time
 from dataclasses import dataclass, field
 
-from .query import ParsedQuery, Phrase, parse, satisfied_by, to_tsquery
+from .query import ParsedQuery, Phrase, parse, to_tsquery
 
 log = logging.getLogger(__name__)
 
@@ -76,58 +76,44 @@ def _literal_re(phrase: Phrase) -> "re.Pattern[str]":
     and the gaps between them accept any run of whitespace or punctuation — which is
     what makes the pattern survive line wrapping, and the double spaces and stray
     hyphens that PDF extraction leaves behind."""
-    gap = r"[\s\W]{0,4}" if phrase.distance <= 1 else r"(?:\W+\w+){0,%d}\W+" % (
+    gap = r"[\s\W]{1,4}" if phrase.distance <= 1 else r"(?:\W+\w+){0,%d}\W+" % (
         phrase.distance - 1)
     body = gap.join(re.escape(w) for w in phrase.words)
     return re.compile(rf"\b{body}\b", re.IGNORECASE)
-
-
-def _boundaried(text: str, at: int, length: int) -> bool:
-    before = text[at - 1] if at else " "
-    after = text[at + length] if at + length < len(text) else " "
-    return not (before.isalnum() or after.isalnum())
 
 
 def find_literal(text: str, phrase: Phrase) -> int | None:
     """Offset of the phrase in ``text``, or None. Case-insensitive: a reader quoting
     a sentence should not have to reproduce its capitalisation.
 
-    A plain substring search runs first. Verification scans the full text of every
-    candidate — 74 MB across a 2,500-document result set — and the overwhelming
-    majority of real matches are the phrase written normally, with single spaces,
-    which ``find`` locates far faster than a backtracking pattern. The regex is still
-    what decides a miss, so line-wrapped and punctuation-damaged matches are found
-    exactly as before; it just is not paid for every document."""
+    Use the same character boundaries and positional joins as verification. A
+    casefolded substring has different offsets and equality for Unicode expansions
+    such as ß, and permissive slop regexes can backtrack exponentially."""
     if not text:
         return None
-    if phrase.distance <= 1:
-        needle = " ".join(phrase.words).casefold()
-        at = text.casefold().find(needle)
-        if at != -1 and _boundaried(text, at, len(needle)):
-            return at
+    if phrase.distance > 1:
+        from .document import evaluate
+        return evaluate(ParsedQuery(node=phrase), [text], {}).at
     m = _literal_re(phrase).search(text)
     return m.start() if m else None
 
 
-def verify(text: str, parsed: ParsedQuery) -> int | None:
-    """Does this document really contain what was quoted? Returns the offset of the
-    matching phrase (for the snippet), or None if the document fails.
+def verify(text: str, parsed: ParsedQuery, *, membership: dict | None = None,
+           lexemes: dict | None = None) -> int | None:
+    """Check literal truth, with explicit membership for any unquoted terms.
 
-    READ AS WRITTEN — the check follows the query's own AND/OR/NOT structure. It used
-    to require every quoted phrase in the query at once, whatever branch each sat in,
-    so ``"duty of care" OR "duties of care"`` demanded BOTH: 530 documents where one
-    branch alone has 3,920, a disjunction answering with less than half of itself. The
-    tsquery had it right all along; the verification pass silently re-read it as a
-    conjunction.
-
-    Exclusion is applied HERE rather than in the tsquery because a stemmed NOT
-    over-excludes: ``-"duty of care"`` would drop a document containing only "duties
-    of care", which does not contain the string it was asked to exclude, and a
-    document that was never retrieved cannot be recovered."""
-    ok, at = satisfied_by(parsed, lambda ph: find_literal(text, ph))
-    if not ok:
+    This helper cannot infer English stemming without index evidence. Mixed queries
+    therefore require ``membership``; missing evidence raises instead of allowing an
+    unrelated OR branch to inherit a stemmed match. Complete PostgreSQL searches use
+    the document evaluator directly. Relaxed mode requests no literal verification.
+    """
+    if not parsed.exact:
+        return 0
+    from .document import evaluate
+    evidence = evaluate(parsed, [text], membership or {}, lexemes=lexemes)
+    if not evidence.matched:
         return None
-    return at if at is not None else 0
+    return evidence.at if evidence.at is not None else 0
 
 
 def highlight_spans(fragment: str, parsed: ParsedQuery) -> list[tuple[int, int]]:
@@ -139,9 +125,6 @@ def highlight_spans(fragment: str, parsed: ParsedQuery) -> list[tuple[int, int]]
     from .query import And, Near, Not, Or, Term
 
     spans: list[tuple[int, int]] = []
-    for ph in parsed.literals:
-        for m in _literal_re(ph).finditer(fragment):
-            spans.append((m.start(), m.end()))
 
     def walk(node) -> None:
         if isinstance(node, Not):
@@ -151,8 +134,12 @@ def highlight_spans(fragment: str, parsed: ParsedQuery) -> list[tuple[int, int]]
             for m in re.finditer(pat, fragment, re.IGNORECASE):
                 spans.append((m.start(), m.end()))
         elif isinstance(node, Phrase):
-            for m in _literal_re(node).finditer(fragment):
-                spans.append((m.start(), m.end()))
+            # Slop uses positional joins. A permissive regex here could backtrack
+            # exponentially even in a snippet from an independently matched OR arm.
+            phrases = [Phrase([word]) for word in node.words] if node.distance > 1 else [node]
+            for phrase in phrases:
+                for m in _literal_re(phrase).finditer(fragment):
+                    spans.append((m.start(), m.end()))
         elif isinstance(node, Near):
             walk(node.left)
             walk(node.right)
@@ -188,7 +175,11 @@ def match_offsets(text: str, parsed: ParsedQuery, *, cap: int = 12) -> list[int]
         # plainly matched the other half of the query.
         offsets: list[int] = []
         for ph in parsed.literals:
-            offsets.extend(m.start() for m in _literal_re(ph).finditer(text))
+            if ph.distance > 1:
+                from .document import evaluate
+                offsets.extend(evaluate(ParsedQuery(node=ph), [text], {}).offsets)
+            else:
+                offsets.extend(m.start() for m in _literal_re(ph).finditer(text))
         if offsets:
             return sorted(dict.fromkeys(offsets))[:cap]
     from .query import And, Near, Not, Or, Term
@@ -240,6 +231,10 @@ def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = Tr
     ``exact`` decides what a quoted string means: the literal characters (verified
     against the text), or Postgres's stemmed phrase match, which also finds
     "duties of care" for ``"duty of care"``."""
+    if getattr(cat, 'backend', None) == 'postgres':
+        from .search_documents import search as document_search
+        return document_search(cat, ts, query, filters=filters, exact=exact,
+                               limit=limit, offset=offset)
     t0 = time.perf_counter()
     parsed = parse(query, exact=exact)
     tsq = to_tsquery(parsed, exact=exact)
@@ -404,12 +399,18 @@ def build(cat, ts, *, sources: list[str] | None = None, limit: int | None = 1_00
     mostly-indexed source before it could return an empty page, timing out the
     Netherlands reconciliation. Completed rows do not consume the build limit.
     """
+    from ..storage.textstore import segment_digest
     st = {"scanned": 0, "indexed": 0, "headings_only": 0, "parts": 0,
           "skipped": 0, "examined": 0, "unreadable": 0, "chars": 0, "errors": 0}
     if limit is not None and limit < 1:
         raise ValueError("limit must be positive or None")
     body = "EXISTS (SELECT 1 FROM doc_fts f WHERE f.doc_id=d.stable_id)"
     headings = "EXISTS (SELECT 1 FROM doc_headings h WHERE h.doc_id=d.stable_id)"
+    search_index = '1'
+    if cat.backend == 'postgres':
+        from .document import VERSION
+        search_index = ("EXISTS(SELECT 1 FROM doc_search_index x WHERE x.doc_id=d.stable_id "
+                        f"AND x.payload_hash=d.payload_hash AND x.version={VERSION} AND x.body_hash<>'')")
     for source in sorted(set(sources)) if sources else [None]:
         after = ""
         while True:
@@ -428,7 +429,7 @@ def build(cat, ts, *, sources: list[str] | None = None, limit: int | None = 1_00
             size = min(500, limit-st["scanned"]) if limit is not None else 500
             rows = cat.conn.execute(
                 f"SELECT d.stable_id,d.payload_hash,d.title,{body} AS body_indexed,"
-                f"{headings} AS headings_indexed FROM ("
+                f"{headings} AS headings_indexed,{search_index} AS search_indexed FROM ("
                 f"SELECT stable_id,payload_hash,title FROM documents d WHERE {where} "
                 f"ORDER BY d.stable_id LIMIT ?) d ORDER BY d.stable_id",
                 params+[size]).fetchall()
@@ -442,7 +443,7 @@ def build(cat, ts, *, sources: list[str] | None = None, limit: int | None = 1_00
                 st["examined"] += 1
                 if on_progress and (st["examined"] == 1 or st["examined"] % 100 == 0):
                     on_progress(stage="building free-text index", done=st["examined"], item=sid)
-                if not reindex and row["body_indexed"] and row["headings_indexed"]:
+                if not reindex and row["body_indexed"] and row["headings_indexed"] and row['search_indexed']:
                     st["skipped"] += 1
                     continue
                 st["scanned"] += 1
@@ -467,9 +468,17 @@ def build(cat, ts, *, sources: list[str] | None = None, limit: int | None = 1_00
                     with cat._atomic():
                         if row["body_indexed"] and not reindex:
                             cat.put_doc_headings(sid, labels, commit=False)
+                            if cat.backend == 'postgres':
+                                from .storage import put as put_document_index
+                                if not put_document_index(cat, sid, text, labels,
+                                                          expected_hash=row['payload_hash'],
+                                                          expected_segment_hash=segment_digest(segments)):
+                                    raise RuntimeError('Source projection changed during document indexing')
                             parts = 0
                         else:
-                            parts = cat.put_doc_fts(sid, text, headings=labels, commit=False)
+                            parts = cat.put_doc_fts(sid, text, headings=labels, commit=False,
+                                                    expected_payload_hash=row['payload_hash'],
+                                                    expected_segment_hash=segment_digest(segments))
                 except Exception:
                     st["errors"] += 1
                     log.warning("[fts] %s failed to index", sid, exc_info=True)

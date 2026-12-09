@@ -208,6 +208,30 @@ def test_checkpoint_is_distinct_from_display_progress():
     assert row["resume"]["checkpoint"] == {"completed": 1, "last_id": "doc/1"}
 
 
+def test_document_search_restart_restores_both_source_and_document_cursor(monkeypatch):
+    f = _facade()
+    with f._open() as (cat, _, __):
+        cat.create_job('search-old', 'build-document-search', 'build', {},
+                       checkpoint={'source': 'uk-caselaw', 'after_stable_id': 'uksc/2024/7'})
+        cat.finish_job('search-old', 'interrupted', {})
+    started = {}
+    manager = JobManager(f)
+    def fake_start(kind, label, params, **kwargs):
+        started.update(params)
+        return {'job_id': 'search-new'}
+    monkeypatch.setattr(manager, 'start', fake_start)
+    manager.restart('search-old')
+    assert started['after_source'] == 'uk-caselaw'
+    assert started['after_stable_id'] == 'uksc/2024/7'
+
+
+def test_document_search_runner_accepts_manager_lineage():
+    from raglex.jobs import RUNNERS
+    result = RUNNERS['build-document-search'](_facade(), {'_resume_run_id': 'root'},
+                                             lambda **event: None, lambda: False)
+    assert 'requires PostgreSQL' in result['error']
+
+
 def test_scan_run_marker_excludes_only_committed_documents(catalogue):
     from raglex.core.models import DocType, Record
 

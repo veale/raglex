@@ -1623,7 +1623,8 @@ class Facade:
     def _open(self) -> Iterator[tuple[Catalogue, RawStore, TextStore]]:
         cat = Catalogue(self.config.catalogue_path)
         try:
-            yield cat, RawStore(self.config.raw_dir), TextStore(self.config.text_dir)
+            yield cat, RawStore(self.config.raw_dir), TextStore(
+                self.config.text_dir, on_write=cat.invalidate_document_search)
         finally:
             cat.close()
 
@@ -9020,6 +9021,19 @@ class Facade:
                     meta["currency"] = block
                     cat.set_document_meta(stable_id, meta)
                     updated = sorted(changed)
+            if getattr(cat, 'backend', None) == 'postgres' and cat.conn.execute(
+                    'SELECT 1 FROM doc_search_index WHERE doc_id=?', [stable_id]).fetchone():
+                from .fulltext.storage import put as put_document_index
+                from .storage.textstore import segment_digest
+                headings = [(doc['title'] or stable_id, 0)]
+                headings.extend((seg.label, seg.char_start) for seg in segments
+                                if seg.label and seg.label != doc['title'])
+                with cat._atomic():
+                    if not put_document_index(cat, stable_id, text, headings,
+                                              expected_hash=doc['payload_hash'],
+                                              expected_segment_hash=segment_digest(segments)):
+                        return {'stable_id': stable_id, 'reparsed': True,
+                                'error': 'Projection changed during indexing; retry the document'}
             return {"stable_id": stable_id, "reparsed": True, "format": fmt,
                     "segments": len(segments), "currency_updated": updated}
 
@@ -16421,6 +16435,8 @@ class Facade:
                         with_network: bool = True) -> dict:
         """Free-text search over the gated scope, with literal quotation support."""
         import difflib
+        import time
+        started = time.monotonic()
 
         from .fulltext import index as fts
 
@@ -16528,8 +16544,17 @@ class Facade:
             # 12-second search — 60 queries over `relations` with 900-element IN
             # lists — to pre-compute an answer for a facet click that usually never
             # comes. The lists are fetched on demand instead (freetext_cites_filter).
-            network = ({"cites": cat.cited_by_documents(res.matched, limit=20)}
-                       if with_network and res.matched else {})
+            network = {}
+            if with_network and res.matched:
+                try:
+                    if len(res.matched) > 5000:
+                        raise TimeoutError('broad citation summary')
+                    with cat._maintenance_timeout(2000):
+                        network = {'cites': cat.cited_by_documents(res.matched, limit=20)}
+                except Exception:
+                    network = {'available': False}
+                    notes.append('Commonly cited authorities are unavailable for this search; '
+                                 'documents, counts and facets remain complete.')
             items = []
             for h in res.hits:
                 doc = cat.get_document(h.doc_id)
@@ -16560,7 +16585,7 @@ class Facade:
             **({"error": res.error} if res.error else {}),
             **({"timed_out": True} if res.timed_out else {}),
             "candidates": res.candidates, "truncated": res.truncated,
-            "notes": [*notes, *res.notes], "took_ms": res.took_ms, "exact": exact,
+            "notes": [*notes, *res.notes], "exact": exact,
             "tsquery": res.tsquery, "scope": allowed,
             "facets": facets, "network": network,
             # Compact metadata for EVERY match, not just the page. The client narrows
@@ -16576,6 +16601,7 @@ class Facade:
                  # can be re-sorted in the browser rather than re-queried
                  "n": m.get("cited_by") or 0, "p": m.get("pagerank") or 0}
                 for m in meta],
+            'took_ms': int(1000*(time.monotonic()-started)),
         }
 
     def _freetext_facets(self, meta: list[dict]) -> dict:
@@ -16724,8 +16750,11 @@ class Facade:
 
         Called when a reader clicks the "cites" facet, rather than pre-computed for
         every possible target on every search — see the comment in freetext_search."""
+        from .fulltext.document import MAX_DOCUMENTS
+        if len(ids) > MAX_DOCUMENTS:
+            return {'error': 'Citation filtering exceeded its document budget; narrow the result set.'}
         with self._open() as (cat, _rs, _ts):
-            return {"ids": sorted(cat.documents_citing(ids[:20000], target)),
+            return {"ids": sorted(cat.documents_citing(ids, target)),
                     "target": target}
 
     def freetext_hydrate(self, *, ids: list[str], query: str,
@@ -16757,8 +16786,11 @@ class Facade:
                     text = ts.get(doc["payload_hash"])
                 except OSError:
                     continue
-                at = fts.verify(text, parsed) if (parsed.literals or parsed.excluded) \
-                    else fts._first_term_at(text, parsed)
+                # Hydration locates passages in IDs already selected by the complete
+                # evaluator; it must not pretend to re-prove mixed Boolean truth.
+                literal_offsets = [at for phrase in parsed.literals
+                                   if (at := fts.find_literal(text, phrase)) is not None]
+                at = min(literal_offsets) if literal_offsets else fts._first_term_at(text, parsed)
                 frag = fts.snippet(text, at)
                 # every passage that matches, so a document using the phrase eight
                 # times reads differently from one using it once. Segments are read
@@ -16919,6 +16951,7 @@ class Facade:
         after every weekly tick is unnecessary. Refreshed ids are intentionally included:
         ``put_doc_fts`` replaces their old parts with vectors for the current text.
         """
+        from .storage.textstore import segment_digest
         ids = list(dict.fromkeys(document_ids))
         out = {"indexed": 0, "parts": 0, "unreadable": 0}
         for n, sid in enumerate(ids, 1):
@@ -16943,6 +16976,8 @@ class Facade:
                           if segment.label and segment.label != doc["title"])
             out["parts"] += cat.put_doc_fts(
                 sid, text, headings=labels, commit=False,
+                expected_payload_hash=doc['payload_hash'],
+                expected_segment_hash=segment_digest(segments),
             )
             out["indexed"] += 1
             if out["indexed"] % 200 == 0:
@@ -16953,10 +16988,11 @@ class Facade:
     def repair_freetext_positions(self, *, limit: int = 1_000_000,
                                   on_progress=None, cancel_check=None) -> dict:
         """Repartition only legacy FTS rows that exceed PostgreSQL's position budget."""
+        from .storage.textstore import segment_digest
         st = {"risky": 0, "reindexed": 0, "parts": 0, "unreadable": 0}
         with self._open() as (cat, _rs, ts):
             rows = cat.conn.execute(
-                "SELECT d.stable_id, d.payload_hash FROM documents d "
+                "SELECT d.stable_id, d.payload_hash, d.title FROM documents d "
                 "WHERE EXISTS (SELECT 1 FROM doc_fts f WHERE f.doc_id = d.stable_id "
                 "AND f.words > ?) ORDER BY d.stable_id LIMIT ?",
                 (cat.FTS_PART_WORDS, limit),
@@ -16970,10 +17006,16 @@ class Facade:
                               done=n, total=len(rows), item=row["stable_id"])
                 try:
                     text = ts.get(row["payload_hash"])
+                    segments = ts.get_segments(row['payload_hash'])
                 except (OSError, TypeError):
                     st["unreadable"] += 1
                     continue
-                st["parts"] += cat.put_doc_fts(row["stable_id"], text, commit=False)
+                headings = [(str(row['title'] or row['stable_id']), 0)]
+                headings.extend((seg.label, seg.char_start) for seg in segments
+                                if seg.label and seg.label != row['title'])
+                st["parts"] += cat.put_doc_fts(row["stable_id"], text, headings=headings, commit=False,
+                                             expected_payload_hash=row['payload_hash'],
+                                             expected_segment_hash=segment_digest(segments))
                 st["reindexed"] += 1
                 if st["reindexed"] % 200 == 0:
                     cat.conn.commit()

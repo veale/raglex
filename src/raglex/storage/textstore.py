@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import hashlib
 from dataclasses import asdict
 from pathlib import Path
 
@@ -35,9 +36,14 @@ from ..core.text import fix_cp1252_c1, scrub_surrogates
 log = logging.getLogger(__name__)
 
 
+def segment_digest(segments):
+    return hashlib.sha256(json.dumps([asdict(s) for s in segments]).encode('utf-8')).hexdigest()
+
+
 class TextStore:
     def __init__(self, root: str | Path, fallback: str | Path | None = None,
-                 local_sources: set[str] | None = None) -> None:
+                 local_sources: set[str] | None = None, on_write=None) -> None:
+        self.on_write = on_write
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         # A second, usually remote root, read when the primary doesn't have the
@@ -109,13 +115,18 @@ class TextStore:
         through a job. ``path_for`` resolves to the existing copy, so only a payload
         that exists in neither root is new; ``source`` then decides which root a new
         one belongs in."""
+        text = fix_cp1252_c1(scrub_surrogates(text, join_pairs=False))
+        digest = hashlib.sha256(text.encode('utf-8')).hexdigest() if self.on_write else None
+        if self.on_write:
+            self.on_write(payload_hash, digest)
         if self.locate(payload_hash) is None:
             dest = self._new_payload_root(source) / self._rel(payload_hash)
             dest.parent.mkdir(parents=True, exist_ok=True)
             tmp = dest.with_suffix(".txt.tmp")
-            tmp.write_text(fix_cp1252_c1(scrub_surrogates(text, join_pairs=False)),
-                           encoding="utf-8")
+            tmp.write_text(text, encoding="utf-8")
             tmp.replace(dest)
+            if self.on_write:
+                self.on_write(payload_hash, digest)
             return dest
         dest = self.path_for(payload_hash)
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -126,21 +137,29 @@ class TextStore:
         # here from several parsers, and this is the one place all of them pass through.
         # Both replacements are 1:1, so the record's segment/citation offsets, computed
         # before this call, still point exactly where they did.
-        tmp.write_text(fix_cp1252_c1(scrub_surrogates(text, join_pairs=False)),
-                       encoding="utf-8")
+        tmp.write_text(text, encoding="utf-8")
         tmp.replace(dest)  # atomic publish; re-extraction overwrites cleanly
+        if self.on_write:
+            # A builder may have committed between invalidation and publication.
+            # Recheck after publish so it cannot leave that older projection ready.
+            self.on_write(payload_hash, digest)
         return dest
 
     def put_local(self, payload_hash: str, text: str) -> Path:
         """Write to the PRIMARY root regardless of where a copy already lives — the
         deliberate migration ``put`` refuses to do on its own. Used when bringing a
         jurisdiction into local storage."""
+        text = fix_cp1252_c1(scrub_surrogates(text, join_pairs=False))
+        digest = hashlib.sha256(text.encode('utf-8')).hexdigest() if self.on_write else None
+        if self.on_write:
+            self.on_write(payload_hash, digest)
         dest = self.root / self._rel(payload_hash)
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_suffix(".txt.tmp")
-        tmp.write_text(fix_cp1252_c1(scrub_surrogates(text, join_pairs=False)),
-                       encoding="utf-8")
+        tmp.write_text(text, encoding="utf-8")
         tmp.replace(dest)
+        if self.on_write:
+            self.on_write(payload_hash, digest)
         return dest
 
     def get(self, payload_hash: str) -> str:
@@ -157,8 +176,17 @@ class TextStore:
         if not segments:
             return
         dest = self._seg_path(payload_hash)
+        value = json.dumps([asdict(s) for s in segments])
+        if dest.exists() and dest.read_text(encoding='utf-8') == value:
+            return
+        if self.on_write:
+            self.on_write(payload_hash, None, segment_digest(segments))
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(json.dumps([asdict(s) for s in segments]), encoding="utf-8")
+        tmp = dest.with_suffix('.json.tmp')
+        tmp.write_text(value, encoding='utf-8')
+        tmp.replace(dest)
+        if self.on_write:
+            self.on_write(payload_hash, None, segment_digest(segments))
 
     def get_segments(self, payload_hash: str) -> list[Segment]:
         path = self._seg_path(payload_hash)

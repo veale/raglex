@@ -895,7 +895,10 @@ class Catalogue:
             if self.db_path not in _PG_SCHEMA_READY:
                 self.conn.executescript(_postgres.PG_DDL)
                 self._migrate()
+                from ..fulltext.storage import install as install_document_search
+                install_document_search(self)
                 _PG_SCHEMA_READY.add(self.db_path)
+            self._document_search_schema = True
             # Iterative index scans (pgvector ≥ 0.8) so a partition pre-filter +
             # HNSW search doesn't under-return under heavy WHERE filtering (§7).
             try:
@@ -1700,6 +1703,24 @@ class Catalogue:
                 json.dumps(record.extra) if record.extra else None,
             ),
         )
+            if (getattr(self, '_document_search_schema', False) and record.text
+                    and record.payload_hash and text_path):
+                from ..fulltext.document import VERSION
+                enabled = self.conn.execute(
+                    'SELECT EXISTS(SELECT 1 FROM doc_search_index WHERE doc_id=?) '
+                    'OR EXISTS(SELECT 1 FROM doc_search_sources WHERE version=? '
+                    'AND source IN (?,?)) AS enabled',
+                    [record.stable_id, VERSION, '*', record.source]).fetchone()['enabled']
+                if enabled:
+                    from ..fulltext.storage import put as put_document_index
+                    from .textstore import segment_digest
+                    headings = [(record.title or record.stable_id, 0)]
+                    headings.extend((seg.label, seg.char_start) for seg in record.segments
+                                    if seg.label and seg.label != record.title)
+                    if not put_document_index(self, record.stable_id, record.text, headings,
+                                              expected_hash=record.payload_hash,
+                                              expected_segment_hash=segment_digest(record.segments)):
+                        raise FtsQueryError('Projection changed during publication; retry the document')
             # Edges are re-derived from the record each upsert (a re-derivable
             # projection, §1.2): clear this src's prior edges, then re-add —
             # batched, for the same reason as the extraction stage (an adapter
@@ -5598,28 +5619,50 @@ class Catalogue:
         return out
 
     # -- free-text index (§6c) -------------------------------------------------
+    def invalidate_document_search(self, payload_hash: str, body_hash: str | None = None,
+                                    segment_hash: str | None = None) -> None:
+        if getattr(self, '_document_search_schema', False):
+            with self.conn.transaction():
+                self.conn.execute('UPDATE doc_search_index SET version=0 WHERE payload_hash=? '
+                                  'AND version<>0 AND (?::text IS NULL OR body_hash<>?)',
+                                  [payload_hash, body_hash, body_hash])
+                self.conn.execute('INSERT INTO doc_search_projections(payload_hash,body_hash,segment_hash) '
+                                  'VALUES (?,?,?) ON CONFLICT(payload_hash) DO UPDATE '
+                                  'SET body_hash=COALESCE(excluded.body_hash,doc_search_projections.body_hash),'
+                                  'segment_hash=COALESCE(excluded.segment_hash,doc_search_projections.segment_hash)',
+                                  [payload_hash, body_hash, segment_hash])
+
     # A tsvector is capped at 1 MB. This corpus reaches it: uk-cma averages 1.13M
     # characters a document and uk-lawcom-reports 468k, so a single-row-per-document
     # design would silently fail on exactly the documents most worth searching.
     FTS_PART_CHARS = 120_000
     FTS_PART_WORDS = 10_000
 
-    def put_doc_fts(self, doc_id: str, text: str, *, headings=None, commit: bool = True) -> int:
+    def put_doc_fts(self, doc_id: str, text: str, *, headings=None, commit: bool = True,
+                    expected_payload_hash: str | None = None,
+                    expected_segment_hash: str | None = None) -> int:
         if self.backend != "postgres":
             return self._put_doc_fts(doc_id, text, headings=headings, commit=commit)
         # A watch and an index build can select the same document before either
         # inserts its first part. DELETE alone locks no row in that case. Lock
         # their shared document identity and replace body+headings atomically.
         with self.conn.transaction():
-            self.conn.execute("SELECT stable_id FROM documents WHERE stable_id=? FOR UPDATE", (doc_id,))
-            count = self._put_doc_fts(doc_id, text, headings=headings, commit=False)
+            if expected_payload_hash is not None:
+                row = self.conn.execute('SELECT payload_hash FROM documents WHERE stable_id=? FOR UPDATE',
+                                        [doc_id]).fetchone()
+                if not row or row['payload_hash'] != expected_payload_hash:
+                    raise FtsQueryError('Payload changed while indexing; retry the current document')
+            else:
+                self.conn.execute("SELECT stable_id FROM documents WHERE stable_id=? FOR UPDATE", (doc_id,))
+            count = self._put_doc_fts(doc_id, text, headings=headings, commit=False,
+                                       expected_segment_hash=expected_segment_hash)
         if commit:
             self.conn.commit()
         return count
 
     def _put_doc_fts(
         self, doc_id: str, text: str, *, headings: list[tuple[str, int]] | None = None,
-        commit: bool = True,
+        commit: bool = True, expected_segment_hash: str | None = None,
     ) -> int:
         """(Re)index one document. Returns the number of parts written.
 
@@ -5630,6 +5673,7 @@ class Catalogue:
         # it occasionally (the Irish Court of Appeal record captured in feedback is a
         # real example). Replace one code point with one code point so stored offsets
         # remain aligned with the source text while the rest of the document indexes.
+        source_text = text
         text = text.replace("\x00", "\ufffd")
         parts = _fts_parts(text, self.FTS_PART_CHARS, word_cap=self.FTS_PART_WORDS)
         now = _now()
@@ -5647,6 +5691,10 @@ class Catalogue:
                     " tsv, indexed_at) VALUES (?,?,?,?,?,?,?)",
                     (doc_id, i, start, end, len(body.split()), "", now))
         self.put_doc_headings(doc_id, headings or [], commit=False)
+        if getattr(self, '_document_search_schema', False):
+            from ..fulltext.storage import put
+            if not put(self, doc_id, source_text, headings or [], expected_segment_hash=expected_segment_hash):
+                raise FtsQueryError('Source text or segment projection changed while indexing; retry the document')
         if commit:
             self.conn.commit()
         return len(parts)
@@ -5665,6 +5713,14 @@ class Catalogue:
         self, doc_id: str, headings: list[tuple[str, int]], *, commit: bool = True,
     ) -> int:
         """Replace only a document's structural-label index, preserving body FTS."""
+        certify = False
+        if getattr(self, '_document_search_schema', False):
+            from ..fulltext.document import VERSION
+            # Keep body certification locked until headings are published. A
+            # concurrent reparse must not be overwritten from pending to ready.
+            state = self.conn.execute('SELECT version FROM doc_search_index WHERE doc_id=? FOR UPDATE',
+                                      [doc_id]).fetchone()
+            certify = bool(state and state['version'] == VERSION)
         self.conn.execute("DELETE FROM doc_headings WHERE doc_id = ?", (doc_id,))
         rows: list[tuple[object, ...]] = []
         for heading_no, (label, char_start) in enumerate(headings):
@@ -5689,6 +5745,9 @@ class Catalogue:
                     "VALUES (?,?,?,?,?)",
                     [(doc, number, label, char_start, "")
                      for doc, number, label, char_start, _tsv_text in batch])
+        if getattr(self, '_document_search_schema', False):
+            from ..fulltext.storage import headings_changed
+            headings_changed(self, doc_id, headings, certify=certify)
         if commit:
             self.conn.commit()
         return len(rows)
@@ -5696,6 +5755,8 @@ class Catalogue:
     def drop_doc_fts(self, doc_id: str, *, commit: bool = True) -> None:
         self.conn.execute("DELETE FROM doc_fts WHERE doc_id = ?", (doc_id,))
         self.conn.execute("DELETE FROM doc_headings WHERE doc_id = ?", (doc_id,))
+        if getattr(self, '_document_search_schema', False):
+            self.conn.execute('DELETE FROM doc_search_index WHERE doc_id=?', (doc_id,))
         if commit:
             self.conn.commit()
 
@@ -5946,12 +6007,12 @@ class Catalogue:
         except Exception as exc:
             raise FtsQueryError(str(exc)) from exc
 
-    def _fts_query(self, sql: str, params: list) -> list:
+    def _fts_query(self, sql: str, params: list, *, timeout_ms: int = 15_000) -> list:
         # A pool's maintenance timeout (180s) exceeds clients' total request budget
         # when counting and ranking both run. SET LOCAL also restores the pool
         # connection's original limit after success or cancellation.
         with self.conn.transaction():
-            self.conn.execute("SET LOCAL statement_timeout = '15s'")
+            self.conn.execute(f"SET LOCAL statement_timeout = '{max(1, min(int(timeout_ms), 15000))}ms'")
             return self.conn.execute(sql, params).fetchall()
 
     @staticmethod

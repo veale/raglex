@@ -37,7 +37,6 @@ Grammar (loose, forgiving — this is a search box, not a compiler)::
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
 from dataclasses import dataclass, field
 
 # One token of the query language. Order matters: the multi-character operators have
@@ -118,8 +117,8 @@ class ParsedQuery:
     #: query regardless of the branch it sits in, which is what highlighting and the
     #: snippet anchor want. Requiring all of them turned `"duty of care" OR "duties of
     #: care"` into an AND — 530 documents against 3,920 for one branch alone, a
-    #: disjunction returning less than one of its own halves. ``satisfied_by`` walks
-    #: the tree instead.
+    #: disjunction returning less than one of its own halves. the document evaluator walks
+    #: the tree with independent evidence for every branch.
     literals: list[Phrase] = field(default_factory=list)
     #: phrases quoted behind a NOT — excluded at verification time, never in the
     #: tsquery, because a stemmed negation over-excludes irrecoverably
@@ -405,72 +404,6 @@ def parse(text: str, *, exact: bool = True) -> ParsedQuery:
                 f"(the, of, in …), so it cannot be looked up directly.")
     return ParsedQuery(node=node, literals=positives if exact else [],
                        excluded=negatives if exact else [], notes=notes, exact=exact)
-
-
-def satisfied_by(parsed: ParsedQuery, find: "Callable[[Phrase], int | None]",
-                 ) -> tuple[bool, int | None]:
-    """Does a document satisfy the QUOTED parts of this query, read as written?
-
-    ``find`` locates one phrase's literal text and returns its offset, or None. The
-    answer is (satisfied, offset of the earliest phrase that carried the match) — the
-    offset anchors the snippet on the branch that actually matched, so an OR shows the
-    reader the half of their query the document answers.
-
-    Only quoted phrases are checked. An unquoted term was already required by the
-    tsquery, and re-checking it here as a raw substring would reject the stemming the
-    index exists to provide ("negligent" for ``negligence``); such a node simply
-    passes, which is why this narrows a candidate set and never widens it."""
-    def walk(node: Node | None) -> tuple[bool, int | None]:
-        if node is None:
-            return True, None
-        if isinstance(node, Phrase):
-            if not parsed.exact:
-                # relaxed mode: a quotation asks for the STEMMED phrase, which the
-                # tsquery already matched — "duties of care" is a correct hit for
-                # "duty of care" and must not be re-rejected as a raw substring
-                return True, None
-            at = find(node)
-            return at is not None, at
-        if isinstance(node, Term):
-            return True, None                   # the tsquery already required it
-        if isinstance(node, Not):
-            # Mirrors _compile: only a NEGATED QUOTED phrase is deferred to here; a
-            # negated term is already `!term` in the tsquery, and negating it a second
-            # time would reject every document the index correctly returned.
-            phrases = _quoted_phrases(node.child) if parsed.exact else []
-            if not phrases:
-                return True, None
-            return all(find(p) is None for p in phrases), None
-        if isinstance(node, Near):
-            # Proximity is the tsquery's job — it is a fact about the INDEX, not about
-            # the characters. Both sides must still hold as literals.
-            ok_l, at_l = walk(node.left)
-            ok_r, at_r = walk(node.right)
-            offsets = [a for a in (at_l, at_r) if a is not None]
-            return ok_l and ok_r, min(offsets) if offsets else None
-        if isinstance(node, And):
-            offsets: list[int] = []
-            for child in node.children:
-                ok, at = walk(child)
-                if not ok:
-                    return False, None
-                if at is not None:
-                    offsets.append(at)
-            return True, min(offsets) if offsets else None
-        if isinstance(node, Or):
-            best: int | None = None
-            satisfied = False
-            for child in node.children:
-                ok, at = walk(child)
-                if not ok:
-                    continue
-                satisfied = True
-                if at is not None and (best is None or at < best):
-                    best = at
-            return satisfied, best
-        return True, None
-
-    return walk(parsed.node)
 
 
 def to_tsquery(parsed: ParsedQuery, *, exact: bool = True) -> str | None:

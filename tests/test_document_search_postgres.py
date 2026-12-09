@@ -1,0 +1,469 @@
+"""Real GIN and trigger tests; only a unique disposable schema is changed."""
+import hashlib
+import os
+import uuid
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+import pytest
+
+from raglex.fulltext.search_documents import search
+from raglex.fulltext.storage import install
+from raglex.storage import Catalogue, TextStore
+from raglex.storage._postgres import PgConnShim
+
+pytestmark = pytest.mark.skipif(not os.environ.get('RAGLEX_TEST_POSTGRES_DSN'),
+                                reason='requires isolated PostgreSQL test DSN')
+
+
+@pytest.fixture
+def indexed(tmp_path, request):
+    import psycopg
+    from psycopg import sql
+    from psycopg.rows import dict_row
+    schema = 'document_search_test_'+uuid.uuid4().hex
+    raw = psycopg.connect(os.environ['RAGLEX_TEST_POSTGRES_DSN'], autocommit=True,
+                          row_factory=dict_row)
+    raw.execute(sql.SQL('CREATE SCHEMA {}').format(sql.Identifier(schema)))
+    raw.execute(sql.SQL('SET search_path TO {},public').format(sql.Identifier(schema)))
+    cat = Catalogue.__new__(Catalogue)
+    cat.backend = 'postgres'
+    cat.conn = PgConnShim(raw)
+    cat._document_search_schema = True
+    if getattr(request, 'param', None) == 'full':
+        from raglex.storage._postgres import PG_DDL
+        cat.conn.executescript(PG_DDL)
+        for column in ('effective_date', 'date_provenance'):
+            cat.conn.execute(f'ALTER TABLE documents ADD COLUMN {column} text')
+    else:
+        cat.conn.execute('CREATE TABLE documents(stable_id text primary key,payload_hash text,title text,'
+                     'source text,court text,doc_type text,decision_date text,has_text integer default 1,'
+                     'search_excluded integer default 0)')
+        cat.conn.execute('CREATE TABLE doc_fts(doc_id text,part integer,char_start integer,char_end integer,'
+                     'words integer,tsv tsvector,indexed_at text,primary key(doc_id,part))')
+        cat.conn.execute('CREATE TABLE doc_headings(doc_id text,heading_no integer,label text,'
+                     'char_start integer,tsv tsvector,primary key(doc_id,heading_no))')
+    install(cat)
+    cat.conn.execute("INSERT INTO doc_search_sources VALUES ('*',1,'test')")
+    ts = TextStore(tmp_path/'text', on_write=cat.invalidate_document_search)
+
+    def add(sid, text, headings=None, source='test'):
+        ph = hashlib.sha256(text.encode()).hexdigest()
+        ts.put(ph, text)
+        cat.conn.execute('INSERT INTO documents(stable_id,payload_hash,title,source) VALUES (?,?,?,?) '
+                         'ON CONFLICT(stable_id) DO UPDATE SET payload_hash=excluded.payload_hash',
+                         [sid, ph, sid, source])
+        cat.put_doc_fts(sid, text, headings=headings or [])
+        return ph
+    try:
+        yield cat, ts, add
+    finally:
+        raw.execute(sql.SQL('DROP SCHEMA {} CASCADE').format(sql.Identifier(schema)))
+        raw.close()
+
+
+def ids(cat, ts, query, **kwargs):
+    result = search(cat, ts, query, **kwargs)
+    assert not result.error, result.error
+    assert not result.truncated
+    return set(result.matched)
+
+
+@pytest.mark.parametrize('indexed', ['full'], indirect=True)
+def test_harvest_upsert_indexes_atomically_and_reparse_refreshes(indexed, tmp_path, monkeypatch):
+    from raglex.core.models import Record, DocType
+    from raglex.facade import Facade
+    from raglex.config import Config
+    from raglex.formats.base import ParsedDoc
+
+    cat, ts, _ = indexed
+    raw_path = tmp_path/'raw.xml'
+    raw_path.write_bytes(b'<raw/>')
+
+    def publish(text):
+        record = Record(source='test', stable_id='case', doc_type=DocType.JUDGMENT,
+                        title='Case title', text=text, raw_bytes=text.encode(), extra={'format': 'akn'})
+        record.ensure_payload_hash()
+        path = ts.put(record.payload_hash, text)
+        ts.put_segments(record.payload_hash, [])
+        cat.upsert_document(record, raw_path=str(raw_path), text_path=str(path))
+        return record
+
+    first = publish('duty of care')
+    assert ids(cat, ts, '"duty of care"') == {'case'}
+    second = publish('new negligence')
+    assert ids(cat, ts, '"duty of care"') == set()
+    assert ids(cat, ts, 'negligence') == {'case'}
+    assert cat.list_versions('case')[0]['payload_hash'] == first.payload_hash
+
+    facade = Facade(Config(data_dir=tmp_path, catalogue_path=':memory:', raw_dir=tmp_path/'raw',
+                           text_dir=tmp_path/'text', settings_path=tmp_path/'settings.json',
+                           embed_provider='hashing', embed_model=None))
+    @contextmanager
+    def opened():
+        yield cat, None, ts
+    monkeypatch.setattr(facade, '_open', opened)
+    monkeypatch.setattr('raglex.formats.parse', lambda *args: ParsedDoc(text='reparsed damages', segments=[]))
+    outcome = facade.reparse_document(stable_id='case')
+    assert outcome['reparsed'] and not outcome.get('error')
+    assert cat.get_document('case')['payload_hash'] == second.payload_hash
+    assert ids(cat, ts, 'negligence') == set()
+    assert ids(cat, ts, 'damages') == {'case'}
+
+
+def test_document_boolean_truth_and_mixed_or(indexed):
+    cat, ts, add = indexed
+    cat.FTS_PART_WORDS = 2
+    add('a', 'negligence caused substantial losses and damages')
+    add('b', 'There were duties of care.')
+    add('c', 'A duty of care.')
+    assert ids(cat, ts, 'negligence AND damages') == {'a'}
+    assert ids(cat, ts, 'negligence AND NOT damages') == set()
+    assert ids(cat, ts, '"duty of care" OR negligence') == {'a', 'c'}
+    assert ids(cat, ts, '"duty of care" OR "duties of care"') == {'b', 'c'}
+
+
+def test_candidate_indexes_belong_to_this_schema(indexed):
+    cat, ts, add = indexed
+    rows = cat.conn.execute("SELECT indexname FROM pg_indexes WHERE schemaname=current_schema() "
+                             "AND tablename='doc_search_index'").fetchall()
+    assert {row['indexname'] for row in rows} >= {
+        'doc_search_body_terms_idx', 'doc_search_heading_terms_idx',
+        'doc_search_body_keys_idx', 'doc_search_heading_keys_idx'}
+
+
+def test_phrase_boundaries_false_pairs_stopwords_and_unicode(indexed):
+    cat, ts, add = indexed
+    cat.FTS_PART_WORDS = 1
+    add('phrase', 'A duty\nof care.')
+    add('pairs', 'duty of something. provision of care.')
+    add('joined', 'dutyofcare')
+    add('unicode', 'A DUTY OF CARE and Kindness.')
+    assert ids(cat, ts, '"duty of care"') == {'phrase', 'unicode'}
+    assert ids(cat, ts, '"of care"') == {'phrase', 'pairs', 'unicode'}
+    assert ids(cat, ts, '"kindness"') == {'unicode'}
+    assert ids(cat, ts, 'duty AND NOT "duty of care"') == {'pairs'}
+
+
+def test_stored_extractor_nuls_remain_searchable_and_keep_offsets(indexed):
+    cat, ts, add = indexed
+    add('nul', 'before\x00duty of care')
+    result = search(cat, ts, '"duty of care"')
+    assert not result.error and result.total == 1 and result.hits[0].char_start == 7
+
+
+def test_proximity_stemming_prefixes_and_relaxed_phrases(indexed):
+    cat, ts, add = indexed
+    cat.FTS_PART_WORDS = 1
+    add('near', 'Negligently caused damages and duties of care.')
+    add('far', 'Negligence caused very substantial damages.')
+    assert ids(cat, ts, 'neglig* NEAR/2 damages') == {'near'}
+    assert ids(cat, ts, '"duty of care"', exact=False) == {'near'}
+    assert ids(cat, ts, 'negligence AND the damages') == {'near', 'far'}
+    assert search(cat, ts, '"of the"', exact=False).error
+    assert ids(cat, ts, '"of the" OR negligence', exact=False) == {'near', 'far'}
+
+
+def test_normalized_multi_lexeme_names_and_prefixes_are_not_reparsed(indexed):
+    cat, ts, add = indexed
+    add('name', "O'Brien caused damages")
+    add('fragment', 'O somewhere else. Brien caused damages')
+    assert ids(cat, ts, "O'Brien") == {'name', 'fragment'}
+    assert ids(cat, ts, '"O\'Brien"') == {'name'}
+    assert ids(cat, ts, "O'Brien NEAR/2 damages") == {'name'}
+    assert ids(cat, ts, "O'Bri* NEAR/2 damages") == {'name'}
+
+
+def test_heading_and_body_membership_without_invented_phrase(indexed):
+    cat, ts, add = indexed
+    add('case', 'negligence and duty of', headings=[('care damages', 4)])
+    assert ids(cat, ts, 'negligence AND damages') == {'case'}
+    assert ids(cat, ts, '"duty of care"') == set()
+    assert ids(cat, ts, '"care damages"') == {'case'}
+    cat.put_doc_headings('case', [('replacement', 0)])
+    assert ids(cat, ts, 'damages') == set()
+
+
+def test_legacy_heading_writer_invalidates_instead_of_silently_serving_old_labels(indexed):
+    cat, ts, add = indexed
+    add('case', 'body', headings=[('old heading', 0)])
+    cat.conn.execute("DELETE FROM doc_headings WHERE doc_id='case'")
+    assert 'awaiting refresh' in search(cat, ts, 'heading').error
+
+
+def test_in_place_heading_edit_invalidates_membership(indexed):
+    cat, ts, add = indexed
+    add('case', 'body', headings=[('old heading', 0)])
+    cat.conn.execute("UPDATE doc_headings SET label='new label' WHERE doc_id='case'")
+    assert 'awaiting refresh' in search(cat, ts, '"new label"').error
+
+
+def test_payload_change_is_an_error_until_current_text_is_indexed(indexed):
+    cat, ts, add = indexed
+    add('case', 'duty of care')
+    ph = hashlib.sha256(b'new body').hexdigest()
+    cat.conn.execute('UPDATE documents SET payload_hash=? WHERE stable_id=?', [ph, 'case'])
+    result = search(cat, ts, '"duty of care"')
+    assert result.error and 'awaiting refresh' in result.error
+    assert not result.matched
+    add('case', 'new body')
+    assert ids(cat, ts, '"duty of care"') == set()
+    assert ids(cat, ts, 'new') == {'case'}
+
+
+def test_stale_writer_cannot_certify_old_text_under_the_new_payload(indexed):
+    from raglex.storage.catalogue import FtsQueryError
+    cat, ts, add = indexed
+    old_hash = add('case', 'old body')
+    add('case', 'new body')
+    with pytest.raises(FtsQueryError, match='Payload changed'):
+        cat.put_doc_fts('case', 'old body', expected_payload_hash=old_hash)
+    assert ids(cat, ts, 'new') == {'case'}
+
+
+def test_identity_change_preserves_document_membership(indexed):
+    cat, ts, add = indexed
+    add('old-id', 'duty of care')
+    cat.conn.execute("UPDATE documents SET stable_id='new-id' WHERE stable_id='old-id'")
+    assert ids(cat, ts, '"duty of care"') == {'new-id'}
+    cat.conn.execute("DELETE FROM documents WHERE stable_id='new-id'")
+    assert ids(cat, ts, '"duty of care"') == set()
+
+
+def test_reparse_under_same_raw_hash_invalidates_the_index(indexed):
+    cat, ts, add = indexed
+    ph = add('case', 'old projection')
+    ts.put(ph, 'new projection')
+    assert 'awaiting refresh' in search(cat, ts, 'new').error
+    cat.put_doc_fts('case', ts.get(ph), expected_payload_hash=ph)
+    assert ids(cat, ts, 'new') == {'case'}
+    assert ids(cat, ts, 'old') == set()
+
+
+def test_heading_refresh_cannot_resurrect_a_concurrent_pending_body(indexed, monkeypatch):
+    import threading
+    import time
+    import psycopg
+    from psycopg import sql
+    from psycopg.rows import dict_row
+
+    cat, ts, add = indexed
+    ph = add('case', 'old projection')
+    schema = cat.conn.execute('SELECT current_schema() AS name').fetchone()['name']
+    raw = psycopg.connect(os.environ['RAGLEX_TEST_POSTGRES_DSN'], autocommit=True, row_factory=dict_row)
+    raw.execute(sql.SQL('SET search_path TO {},public').format(sql.Identifier(schema)))
+    raw.execute('SET statement_timeout=5000')
+    peer = Catalogue.__new__(Catalogue)
+    peer.conn = PgConnShim(raw)
+    peer._document_search_schema = True
+    finished = threading.Event()
+    failures = []
+
+    def invalidate():
+        try:
+            peer.invalidate_document_search(ph, hashlib.sha256(b'new projection').hexdigest())
+        except Exception as exc:
+            failures.append(exc)
+        finally:
+            finished.set()
+
+    writer = threading.Thread(target=invalidate)
+    execute = cat.conn.execute
+
+    def interleaved(statement, params=()):
+        result = execute(statement, params)
+        if statement.startswith('SELECT version FROM doc_search_index'):
+            writer.start()
+            deadline = time.monotonic()+3
+            while not finished.is_set():
+                execute('SELECT pg_stat_clear_snapshot()')
+                waiting = execute('SELECT wait_event_type FROM pg_stat_activity WHERE pid=?',
+                                  [raw.info.backend_pid]).fetchone()
+                if waiting and waiting['wait_event_type'] == 'Lock':
+                    break
+                assert time.monotonic() < deadline, 'publisher did not reach the race window'
+                time.sleep(.005)
+        return result
+
+    try:
+        monkeypatch.setattr(cat.conn, 'execute', interleaved)
+        cat.put_doc_headings('case', [('new heading', 0)])
+        writer.join(5)
+        assert finished.is_set() and not failures
+        assert 'awaiting refresh' in search(cat, ts, 'new').error
+    finally:
+        if writer.is_alive():
+            raw.cancel()
+            writer.join(5)
+        raw.close()
+
+
+def test_changed_segment_projection_invalidates_but_identical_rewrite_does_not(indexed):
+    from raglex.core.models import Segment
+    cat, ts, add = indexed
+    ph = add('case', 'body')
+    segments = [Segment(kind='paragraph', label='new heading', char_start=0, char_end=4)]
+    ts.put_segments(ph, segments)
+    assert 'awaiting refresh' in search(cat, ts, 'body').error
+    from raglex.storage.textstore import segment_digest
+    cat.put_doc_fts('case', 'body', headings=[('new heading', 0)],
+                     expected_segment_hash=segment_digest(segments))
+    ts.put_segments(ph, segments)
+    assert ids(cat, ts, '"new heading"') == {'case'}
+
+
+def test_delayed_writer_cannot_certify_the_previous_projection_under_same_raw_hash(indexed):
+    from raglex.storage.catalogue import FtsQueryError
+    cat, ts, add = indexed
+    ph = add('case', 'old projection')
+    ts.put(ph, 'new projection')
+    with pytest.raises(FtsQueryError, match='projection changed'):
+        cat.put_doc_fts('case', 'old projection', expected_payload_hash=ph)
+    assert 'awaiting refresh' in search(cat, ts, 'new').error
+    cat.put_doc_fts('case', 'new projection', expected_payload_hash=ph)
+    assert ids(cat, ts, 'new') == {'case'}
+
+
+def test_daily_fulltext_reconciliation_repairs_changed_projection(indexed):
+    from raglex.fulltext.index import build
+    cat, ts, add = indexed
+    ph = add('case', 'old projection')
+    ts.put(ph, 'new projection')
+    result = build(cat, ts, sources=['test'], limit=None)
+    assert result['complete'] and result['indexed'] == 1
+    assert ids(cat, ts, 'new') == {'case'}
+    again = build(cat, ts, sources=['test'], limit=None)
+    assert again['skipped'] == 1 and again['indexed'] == 0
+
+
+def test_out_of_band_projection_change_is_never_used_as_literal_proof(indexed):
+    cat, ts, add = indexed
+    ph = add('case', 'duty of care')
+    ts.path_for(ph).write_text('duties of care')
+    result = search(cat, ts, '"duty of care"')
+    assert result.error and 'projection changed' in result.error
+    assert not result.matched
+
+
+def test_index_backfill_and_verification_budgets_are_loud(indexed):
+    cat, ts, add = indexed
+    for sid in ['a', 'b', 'c']:
+        add(sid, 'duty of something. provision of care.')
+    result = search(cat, ts, '"duty of care"', maximum=2)
+    assert result.error and 'budget' in result.error
+    assert not result.matched and not result.hits
+    cat.conn.execute('DELETE FROM doc_search_sources')
+    assert 'not ready' in search(cat, ts, '"duty of care"').error
+
+
+def test_unknown_index_generation_cannot_silently_disappear(indexed):
+    cat, ts, add = indexed
+    add('a', 'duty of care')
+    cat.conn.execute("UPDATE doc_search_index SET version=2 WHERE doc_id='a'")
+    result = search(cat, ts, '"duty of care"')
+    assert result.error and 'awaiting refresh' in result.error
+    assert not result.matched
+
+
+def test_scopes_precede_enumeration_and_counts_are_documents(indexed):
+    cat, ts, add = indexed
+    cat.FTS_PART_WORDS = 1
+    add('a', 'care care care care', source='first')
+    add('b', 'care', source='second')
+    result = search(cat, ts, 'care', filters={'source': ['first']}, limit=1, maximum=1)
+    assert not result.error and result.total == 1 and result.matched == ['a']
+
+
+def test_ranking_failure_preserves_complete_membership(indexed, monkeypatch):
+    cat, ts, add = indexed
+    add('a', 'duty of care')
+    add('b', 'duty of care duty of care')
+    original = cat._fts_query
+    def interrupted(sql, params, **kwargs):
+        if 'max(ts_rank_cd' in sql:
+            raise RuntimeError('simulated ranking cancellation')
+        return original(sql, params, **kwargs)
+    monkeypatch.setattr(cat, '_fts_query', interrupted)
+    result = search(cat, ts, '"duty of care"', limit=1)
+    assert not result.error and result.total == 2 and result.verified == 2
+    assert set(result.matched) == {'a', 'b'} and len(result.hits) == 1
+    assert any('ranking' in note and 'complete' in note for note in result.notes)
+
+
+def test_cancelled_backfill_resumes_without_certifying_a_partial_source(indexed):
+    from raglex.fulltext.build_documents import build
+    cat, ts, add = indexed
+    for sid in ['a', 'b', 'c']:
+        add(sid, 'duty of care')
+    cat.conn.execute('DELETE FROM doc_search_index')
+    cat.conn.execute('DELETE FROM doc_search_sources')
+    @contextmanager
+    def opened():
+        yield cat, None, ts
+    facade = SimpleNamespace(_open=opened)
+    events = []
+    stop = build(facade, sources=['test'], on_progress=lambda **event: events.append(event),
+                 cancel_check=lambda: any('_checkpoint' in event for event in events))
+    assert stop['cancelled'] and stop['indexed'] == 1
+    assert not cat.conn.execute('SELECT * FROM doc_search_sources').fetchall()
+    checkpoint = next(event['_checkpoint'] for event in events if '_checkpoint' in event)
+    resumed = build(facade, sources=['test'], after_source=checkpoint['source'],
+                    after_stable_id=checkpoint['after_stable_id'])
+    assert resumed['complete'] and resumed['indexed'] == 2
+    assert ids(cat, ts, '"duty of care"', filters={'source': ['test']}) == {'a', 'b', 'c'}
+
+
+def test_unreadable_backfill_does_not_checkpoint_past_failure(indexed):
+    from raglex.fulltext.build_documents import build
+    cat, ts, add = indexed
+    ph = add('a', 'duty of care')
+    cat.conn.execute('DELETE FROM doc_search_index')
+    cat.conn.execute('DELETE FROM doc_search_sources')
+    ts.path_for(ph).unlink()
+    @contextmanager
+    def opened():
+        yield cat, None, ts
+    events = []
+    result = build(SimpleNamespace(_open=opened), sources=['test'],
+                   on_progress=lambda **event: events.append(event))
+    assert result['error'] and not result['complete']
+    assert not any('_checkpoint' in event for event in events)
+    assert not cat.conn.execute('SELECT * FROM doc_search_sources').fetchall()
+
+
+def test_universal_scope_is_walked_and_a_resume_cursor_cannot_certify_unexamined_sources(indexed):
+    from raglex.fulltext.build_documents import build
+    cat, ts, add = indexed
+    add('a', 'duty of care')
+    cat.conn.execute('DELETE FROM doc_search_sources')
+    cat.conn.execute('DELETE FROM doc_search_index')
+    @contextmanager
+    def opened():
+        yield cat, None, ts
+    facade = SimpleNamespace(_open=opened)
+    skipped = build(facade, sources=['*'], after_source='zzz')
+    assert skipped['error'] and not skipped['complete']
+    assert not cat.conn.execute("SELECT 1 FROM doc_search_sources WHERE source='*'").fetchone()
+    full = build(facade, sources=['*'])
+    assert full['complete'] and full['indexed'] == 1
+    assert ids(cat, ts, '"duty of care"') == {'a'}
+
+
+def test_invalid_or_bounded_backfill_cannot_advertise_full_coverage(indexed):
+    from raglex.fulltext.build_documents import build
+    cat, ts, add = indexed
+    for sid in ['a', 'b']:
+        add(sid, 'duty of care')
+    cat.conn.execute('DELETE FROM doc_search_sources')
+    cat.conn.execute('DELETE FROM doc_search_index')
+    @contextmanager
+    def opened():
+        yield cat, None, ts
+    facade = SimpleNamespace(_open=opened)
+    with pytest.raises(ValueError):
+        build(facade, sources=[])
+    with pytest.raises(ValueError):
+        build(facade, limit=0)
+    limited = build(facade, sources=['test'], limit=1)
+    assert limited['error'] and not limited['complete']
+    assert not cat.conn.execute('SELECT * FROM doc_search_sources').fetchall()

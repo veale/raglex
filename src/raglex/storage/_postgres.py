@@ -182,7 +182,8 @@ class PgConnShim:
 
     def _index_exists(self, name: str) -> bool:
         cur = self.raw.execute(
-            "SELECT 1 FROM pg_class WHERE relname = %s AND relkind = 'i'", (name,))
+            "SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
+            "WHERE c.relname = %s AND c.relkind IN ('i','I') AND n.nspname=current_schema()", (name,))
         return cur.fetchone() is not None
 
     def executemany(self, sql: str, rows) -> None:

@@ -1,0 +1,347 @@
+"""Versioned document term/pair indexes; no positional vectors in candidate reads."""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+
+from .document import VERSION, literal_keys, phrase_keys, term_key, terms
+from .query import And, Near, Not, Or, Phrase, Term
+
+DDL = """
+CREATE TABLE IF NOT EXISTS doc_search_index (
+    doc_id TEXT PRIMARY KEY,
+    payload_hash TEXT NOT NULL,
+    body_hash TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL,
+    body_terms TSVECTOR NOT NULL,
+    heading_terms TSVECTOR NOT NULL,
+    body_keys BIGINT[] NOT NULL,
+    heading_keys BIGINT[] NOT NULL,
+    headings_json TEXT NOT NULL,
+    indexed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS doc_search_body_terms_idx ON doc_search_index USING GIN(body_terms);
+CREATE INDEX IF NOT EXISTS doc_search_heading_terms_idx ON doc_search_index USING GIN(heading_terms);
+CREATE INDEX IF NOT EXISTS doc_search_body_keys_idx ON doc_search_index USING GIN(body_keys);
+CREATE INDEX IF NOT EXISTS doc_search_heading_keys_idx ON doc_search_index USING GIN(heading_keys);
+CREATE INDEX IF NOT EXISTS doc_search_pending_idx ON doc_search_index(doc_id) WHERE version=0;
+CREATE INDEX IF NOT EXISTS doc_search_stale_v1_idx ON doc_search_index(doc_id) WHERE version<>1;
+CREATE INDEX IF NOT EXISTS doc_search_payload_idx ON doc_search_index(payload_hash);
+CREATE TABLE IF NOT EXISTS doc_search_sources (
+    source TEXT PRIMARY KEY,
+    version INTEGER NOT NULL,
+    measured_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS doc_search_projections (
+    payload_hash TEXT PRIMARY KEY,
+    body_hash TEXT,
+    segment_hash TEXT
+);
+"""
+
+
+def install(cat):
+    # API warmers and the scheduler can initialize concurrently. CREATE TRIGGER
+    # has no IF NOT EXISTS; serialize the check/create sequence across processes.
+    lock = "hashtextextended(current_schema() || ':raglex-document-search-v1',0)"
+    previous = cat.conn.execute('SHOW lock_timeout').fetchone()['lock_timeout']
+    acquired = False
+    try:
+        cat.conn.execute("SET lock_timeout='5s'")
+        cat.conn.execute(f'SELECT pg_advisory_lock({lock})')
+        acquired = True
+        _install(cat)
+    finally:
+        if acquired:
+            cat.conn.execute(f'SELECT pg_advisory_unlock({lock})')
+        cat.conn.execute("SELECT set_config('lock_timeout',?,false)", [previous])
+
+
+def _install(cat):
+    # Installed once per process/schema by Catalogue, not per search. A payload
+    # rewrite must become visibly pending in the same transaction as the rewrite.
+    cat.conn.executescript(DDL)
+    if not cat.conn.execute("SELECT 1 FROM pg_attribute WHERE attrelid='doc_search_index'::regclass "
+                            "AND attname='body_hash' AND NOT attisdropped").fetchone():
+        cat.conn.execute("SET lock_timeout='5s'")
+        try:
+            cat.conn.execute("ALTER TABLE doc_search_index ADD COLUMN body_hash TEXT NOT NULL DEFAULT ''")
+            # Old entries have no projection fingerprint. Clear tiny readiness
+            # metadata rather than rewriting the whole index during startup.
+            cat.conn.execute('DELETE FROM doc_search_sources')
+        finally:
+            cat.conn.execute('RESET lock_timeout')
+    for operation in ['UPDATE OF stable_id', 'DELETE']:
+        suffix = 'rename' if operation.startswith('UPDATE') else 'delete'
+        name = 'document_search_identity_'+suffix+'_v1'
+        if cat.conn.execute("SELECT 1 FROM pg_trigger WHERE tgrelid='documents'::regclass "
+                            'AND tgname=? AND NOT tgisinternal', [name]).fetchone():
+            continue
+        cat.conn.execute("SET lock_timeout='5s'")
+        try:
+            body = ("DELETE FROM doc_search_index WHERE doc_id=OLD.stable_id; RETURN OLD;"
+                    if suffix == 'delete' else """
+                    IF OLD.stable_id IS DISTINCT FROM NEW.stable_id THEN
+                      IF EXISTS(SELECT 1 FROM doc_search_index WHERE doc_id=NEW.stable_id) THEN
+                        UPDATE doc_search_index SET version=0 WHERE doc_id=NEW.stable_id;
+                        DELETE FROM doc_search_index WHERE doc_id=OLD.stable_id;
+                      ELSE
+                        UPDATE doc_search_index SET doc_id=NEW.stable_id WHERE doc_id=OLD.stable_id;
+                      END IF;
+                    END IF; RETURN NEW;
+                    """)
+            cat.conn.execute(f'CREATE OR REPLACE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql '
+                             f'AS $$ BEGIN {body} END $$')
+            cat.conn.execute(f'CREATE TRIGGER {name} AFTER {operation} ON documents '
+                             f'FOR EACH ROW EXECUTE FUNCTION {name}()')
+        finally:
+            cat.conn.execute('RESET lock_timeout')
+    exists = cat.conn.execute(
+        "SELECT 1 FROM pg_trigger WHERE tgrelid='documents'::regclass "
+        "AND tgname='document_search_invalidate_v1' AND NOT tgisinternal").fetchone()
+    if not exists:
+        cat.conn.execute("SET lock_timeout='5s'")
+        try:
+            cat.conn.execute("""
+                CREATE OR REPLACE FUNCTION document_search_invalidate_v1()
+                RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                  IF OLD.payload_hash IS DISTINCT FROM NEW.payload_hash
+                     OR OLD.title IS DISTINCT FROM NEW.title THEN
+                    UPDATE doc_search_index SET version=0 WHERE doc_id=NEW.stable_id;
+                  END IF;
+                  RETURN NEW;
+                END $$
+            """)
+            cat.conn.execute("CREATE TRIGGER document_search_invalidate_v1 "
+                             "AFTER UPDATE OF payload_hash,title ON documents "
+                             "FOR EACH ROW EXECUTE FUNCTION document_search_invalidate_v1()")
+        finally:
+            cat.conn.execute("RESET lock_timeout")
+
+    # Statement transition tables cover arbitrary heading changes, including old
+    # writers which do not yet know about the document index. One invalidation per
+    # affected document avoids a write for every one of millions of heading rows.
+    for operation, relation in [('INSERT', 'new_headings'), ('DELETE', 'old_headings'),
+                                ('UPDATE', 'new_headings')]:
+        name = 'document_search_headings_'+operation.lower()+'_v1'
+        if cat.conn.execute('SELECT 1 FROM pg_trigger WHERE tgrelid=\'doc_headings\'::regclass '
+                            'AND tgname=? AND NOT tgisinternal', [name]).fetchone():
+            continue
+        cat.conn.execute("SET lock_timeout='5s'")
+        try:
+            changed = f'SELECT DISTINCT doc_id FROM {relation}'
+            if operation == 'UPDATE':
+                changed += ' UNION SELECT doc_id FROM old_headings'
+            cat.conn.execute(f"""
+                CREATE OR REPLACE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                  UPDATE doc_search_index x SET version=0 FROM
+                    ({changed}) changed WHERE x.doc_id=changed.doc_id;
+                  RETURN NULL;
+                END $$
+            """)
+            transition = ('NEW' if operation == 'INSERT' else 'OLD')+' TABLE AS '+relation
+            if operation == 'UPDATE':
+                transition = 'OLD TABLE AS old_headings NEW TABLE AS new_headings'
+            cat.conn.execute(f'CREATE TRIGGER {name} AFTER {operation} ON doc_headings '
+                             f'REFERENCING {transition} FOR EACH STATEMENT EXECUTE FUNCTION {name}()')
+        finally:
+            cat.conn.execute('RESET lock_timeout')
+    exists = cat.conn.execute(
+        "SELECT 1 FROM pg_trigger WHERE tgrelid='doc_fts'::regclass "
+        "AND tgname='document_search_body_pending_v1' AND NOT tgisinternal").fetchone()
+    if not exists:
+        cat.conn.execute("SET lock_timeout='5s'")
+        try:
+            cat.conn.execute("""
+                CREATE OR REPLACE FUNCTION document_search_body_pending_v1()
+                RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                  INSERT INTO doc_search_index
+                    (doc_id,payload_hash,version,body_terms,heading_terms,body_keys,heading_keys,headings_json,indexed_at)
+                  SELECT NEW.doc_id,COALESCE(payload_hash,''),0,''::tsvector,''::tsvector,
+                         ARRAY[]::bigint[],ARRAY[]::bigint[],'[]',''
+                  FROM documents WHERE stable_id=NEW.doc_id
+                  ON CONFLICT(doc_id) DO UPDATE SET version=0;
+                  RETURN NEW;
+                END $$
+            """)
+            cat.conn.execute("CREATE TRIGGER document_search_body_pending_v1 "
+                             "AFTER INSERT ON doc_fts FOR EACH ROW WHEN (NEW.part=0) "
+                             "EXECUTE FUNCTION document_search_body_pending_v1()")
+        finally:
+            cat.conn.execute("RESET lock_timeout")
+
+
+_VECTOR = ("array_to_tsvector(ARRAY(SELECT DISTINCT lexeme FROM unnest(?::text[]) AS body "
+           "CROSS JOIN LATERAL unnest(tsvector_to_array(to_tsvector('english',body))) AS lexeme))")
+
+
+def put(cat, doc_id, text, headings, *, expected_hash=None, expected_segment_hash=None):
+    from ..storage.catalogue import _fts_parts
+    from ..core.text import fix_cp1252_c1, scrub_surrogates
+    import hashlib
+
+    text = fix_cp1252_c1(scrub_surrogates(text, join_pairs=False))
+    body_hash = hashlib.sha256(text.encode('utf-8')).hexdigest()
+    # Office/PDF extractors can leave NULs. PostgreSQL rejects them; replace one
+    # character with one character so literal gaps and source offsets stay aligned.
+    text = text.replace('\x00', '\ufffd')
+
+    row = cat.conn.execute('SELECT payload_hash FROM documents WHERE stable_id=? FOR UPDATE',
+                           (doc_id,)).fetchone()
+    if not row:
+        return False
+    if expected_hash is not None and row['payload_hash'] != expected_hash:
+        return False
+    # Lock index then projection, matching TextStore invalidation's lock order.
+    # A parser can publish new text under the same RAW hash, so payload CAS alone
+    # cannot prevent a delayed writer from certifying an older text projection.
+    cat.conn.execute(
+        'INSERT INTO doc_search_index '
+        '(doc_id,payload_hash,version,body_terms,heading_terms,body_keys,heading_keys,headings_json,indexed_at) '
+        "VALUES (?,?,0,''::tsvector,''::tsvector,ARRAY[]::bigint[],ARRAY[]::bigint[],'[]','') "
+        'ON CONFLICT(doc_id) DO NOTHING', [doc_id, row['payload_hash'] or ''])
+    cat.conn.execute('SELECT doc_id FROM doc_search_index WHERE doc_id=? FOR UPDATE', [doc_id])
+    cat.conn.execute('INSERT INTO doc_search_projections(payload_hash) VALUES (?) '
+                     'ON CONFLICT(payload_hash) DO NOTHING', [row['payload_hash'] or ''])
+    projection = cat.conn.execute('SELECT body_hash,segment_hash FROM doc_search_projections '
+                                  'WHERE payload_hash=? FOR SHARE', [row['payload_hash'] or '']).fetchone()
+    if projection['body_hash'] and projection['body_hash'] != body_hash:
+        return False
+    if projection['segment_hash'] and projection['segment_hash'] != expected_segment_hash:
+        return False
+    labels = [str(label).replace('\x00', '\ufffd') for label, _ in headings]
+    fragments = [text[a:b] for a, b in _fts_parts(text, 120_000)]
+    cat.conn.execute(
+        'INSERT INTO doc_search_index '
+        '(doc_id,payload_hash,body_hash,version,body_terms,heading_terms,body_keys,heading_keys,headings_json,indexed_at) '
+        f'VALUES (?,?,?,?,{_VECTOR},{_VECTOR},?::bigint[],?::bigint[],?,?) '
+        'ON CONFLICT(doc_id) DO UPDATE SET payload_hash=excluded.payload_hash,body_hash=excluded.body_hash,version=excluded.version,'
+        'body_terms=excluded.body_terms,heading_terms=excluded.heading_terms,body_keys=excluded.body_keys,'
+        'heading_keys=excluded.heading_keys,headings_json=excluded.headings_json,indexed_at=excluded.indexed_at',
+        [doc_id, row['payload_hash'] or '', body_hash, VERSION, fragments, labels, literal_keys([text]),
+         literal_keys(labels), json.dumps(headings), datetime.now(timezone.utc).isoformat()])
+    return True
+
+
+def headings_changed(cat, doc_id, headings, *, certify=False):
+    labels = [str(label).replace('\x00', '\ufffd') for label, _ in headings]
+    # A headings-only refresh cannot certify a pending body as current.
+    cat.conn.execute(
+        f'UPDATE doc_search_index SET heading_terms={_VECTOR},heading_keys=?::bigint[],headings_json=?,version=? '
+        'WHERE doc_id=?', [labels, literal_keys(labels), json.dumps(headings), VERSION if certify else 0, doc_id])
+
+
+def readiness(cat, filters):
+    from ..storage.catalogue import _apply_filters, FtsQueryError
+
+    ready = {r['source'] for r in cat.conn.execute(
+        'SELECT source FROM doc_search_sources WHERE version=?', [VERSION]).fetchall()}
+    sources = (filters or {}).get('source') or []
+    if '*' not in ready and (not sources or not set(sources) <= ready):
+        raise FtsQueryError('Document search index is not ready for this scope; '
+                            'run the durable build-document-search job. No complete result is available.')
+    sql, params = _apply_filters(
+        'SELECT x.doc_id FROM doc_search_index x JOIN documents d ON d.stable_id=x.doc_id '
+        f'WHERE x.version<>{VERSION} AND d.has_text=1', [], filters)
+    if cat._fts_query(sql+' LIMIT 1', params):
+        raise FtsQueryError('Document search index has changed payloads awaiting refresh in this scope. '
+                            'No complete result is available; run build-document-search.')
+
+
+def candidates(cat, parsed, filters, maximum, lexical=None):
+    """Compile a safe candidate superset, with independent term evidence columns.
+
+    NOT of an uncertain phrase contributes TRUE, never its false-positive set's
+    complement. The document evaluator establishes exact truth before subtraction.
+    """
+    from ..storage.catalogue import _apply_filters, FtsQueryError
+    readiness(cat, filters)
+    projection_params = []
+    params = []
+    leaves = list({term_key(t): t for t in terms(parsed.node)}.values())
+    projections = []
+    def normalized_query(term):
+        # These are already-normalized PostgreSQL lexemes, not raw query syntax.
+        # Casting preserves lexemes without parsing/stemming them a second time.
+        words = (lexical or {}).get(term.word, [])
+        return ["'"+word.replace('\\', '\\\\').replace("'", "''")+"'"+
+                (':*' if term.prefix else '') for word in words]
+    def term_condition(term, bindings):
+        clauses = []
+        for q in normalized_query(term):
+            clauses.append('(x.body_terms @@ ?::tsquery OR x.heading_terms @@ ?::tsquery)')
+            bindings.extend([q, q])
+        return '('+' AND '.join(clauses)+')' if clauses else 'FALSE'
+    for i, leaf in enumerate(leaves):
+        projections.append(term_condition(leaf, projection_params)+f' AS term_{i}')
+
+    def condition(node):
+        if isinstance(node, Term):
+            return term_condition(node, params)
+        if isinstance(node, Phrase):
+            if parsed.exact:
+                keys = phrase_keys(node)
+                params.extend([keys, keys])
+                return '(x.body_keys @> ?::bigint[] OR x.heading_keys @> ?::bigint[])'
+            # Do not require phrase words in the same stored part. The source
+            # evaluator supplies the positional evidence after narrowing.
+            branches = [condition(Term(w)) for w in node.words if (lexical or {}).get(w)]
+            return '('+' AND '.join(branches)+')' if branches else 'TRUE'
+        if isinstance(node, Not):
+            # Only membership-only subtrees can safely be complemented here.
+            if uncertain(node.child):
+                return 'TRUE'
+            return '(NOT '+condition(node.child)+')'
+        if isinstance(node, Near):
+            validate_positions(node.left)
+            validate_positions(node.right)
+            return '('+condition(node.left)+' AND '+condition(node.right)+')'
+        if isinstance(node, (And, Or)):
+            op = ' AND ' if isinstance(node, And) else ' OR '
+            return '('+op.join(condition(c) for c in node.children)+')'
+        return 'FALSE'
+
+    def uncertain(node):
+        if isinstance(node, (Phrase, Near)):
+            return True
+        if isinstance(node, Not):
+            return uncertain(node.child)
+        if isinstance(node, (And, Or)):
+            return any(uncertain(c) for c in node.children)
+        return False
+
+    def validate_positions(node):
+        if isinstance(node, (And, Not)):
+            raise FtsQueryError('AND/NOT inside a NEAR operand has no defined positional meaning')
+        if isinstance(node, Near):
+            validate_positions(node.left)
+            validate_positions(node.right)
+        if isinstance(node, Or):
+            for child in node.children:
+                validate_positions(child)
+
+    predicate = condition(parsed.node)
+    projection = ','+','.join(projections) if projections else ''
+    sql = ('SELECT x.doc_id,x.payload_hash,x.body_hash,x.headings_json'+projection+
+           ' FROM doc_search_index x JOIN documents d ON d.stable_id=x.doc_id '
+           'WHERE x.version=? AND d.has_text=1 AND x.payload_hash=d.payload_hash AND ('+predicate+')')
+    # Projection bind markers precede version and WHERE predicate bind markers.
+    params = projection_params+[VERSION]+params
+    sql, params = _apply_filters(sql, params, filters)
+    rows = cat._fts_query(sql+' LIMIT ?', params+[maximum+1])
+    if len(rows) > maximum:
+        raise FtsQueryError(f'Document verification budget ({maximum:,}) exceeded. '
+                            'Narrow the scope; no complete result is available.')
+    return [dict(row) for row in rows], leaves
+
+
+def token_lexemes(cat, words):
+    words = sorted(set(words))
+    out = {}
+    for start in range(0, len(words), 2000):
+        batch = words[start:start+2000]
+        rows = cat._fts_query(
+            "SELECT word,tsvector_to_array(to_tsvector('english',word)) AS lexemes "
+            'FROM unnest(?::text[]) AS word', [batch])
+        out.update((r['word'], r['lexemes']) for r in rows)
+    return out

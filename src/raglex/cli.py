@@ -25,10 +25,11 @@ from .tagging import RuleEngine
 
 
 def _open(config: Config) -> tuple[Catalogue, RawStore, TextStore]:
+    cat = Catalogue(config.catalogue_path)
     return (
-        Catalogue(config.catalogue_path),
+        cat,
         RawStore(config.raw_dir),
-        TextStore(config.text_dir),
+        TextStore(config.text_dir, on_write=cat.invalidate_document_search),
     )
 
 

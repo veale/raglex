@@ -837,6 +837,19 @@ def create_app(config: Config | None = None) -> FastAPI:
                   if k in ("sources", "reindex", "limit")}
         return _start_job("build-fts", "build free-text index", params)
 
+    @app.post('/jobs/build-document-search')
+    def job_build_document_search_ep(payload: dict = Body(default={})) -> dict:
+        params = {k: v for k, v in (payload or {}).items() if k in ('sources', 'limit')}
+        return _start_job('build-document-search', 'Build document-level term and phrase index',
+                          params, queue=bool((payload or {}).get('queue')))
+
+    @app.post('/jobs/benchmark-document-search')
+    def job_benchmark_document_search_ep(payload: dict = Body(default={})) -> dict:
+        params = {k: v for k, v in (payload or {}).items()
+                  if k in ('phrase', 'maximum_documents', 'workers')}
+        return _start_job('benchmark-document-search', 'Benchmark complete document phrase search',
+                          params, queue=bool((payload or {}).get('queue')))
+
     @app.post("/jobs/repair-fts-positions")
     def job_repair_fts_positions_ep(payload: dict = Body(default={})) -> dict:
         """Repartition only legacy FTS parts that exceed PostgreSQL's position limit."""

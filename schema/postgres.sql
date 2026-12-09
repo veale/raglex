@@ -374,3 +374,35 @@ CREATE TABLE IF NOT EXISTS refinement_flags (
     status         TEXT NOT NULL DEFAULT 'open',
     created_at     TEXT NOT NULL
 );
+
+-- Versioned document-level lexical and quotation candidate indexes.
+
+CREATE TABLE IF NOT EXISTS doc_search_index (
+    doc_id TEXT PRIMARY KEY,
+    payload_hash TEXT NOT NULL,
+    body_hash TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL,
+    body_terms TSVECTOR NOT NULL,
+    heading_terms TSVECTOR NOT NULL,
+    body_keys BIGINT[] NOT NULL,
+    heading_keys BIGINT[] NOT NULL,
+    headings_json TEXT NOT NULL,
+    indexed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS doc_search_body_terms_idx ON doc_search_index USING GIN(body_terms);
+CREATE INDEX IF NOT EXISTS doc_search_heading_terms_idx ON doc_search_index USING GIN(heading_terms);
+CREATE INDEX IF NOT EXISTS doc_search_body_keys_idx ON doc_search_index USING GIN(body_keys);
+CREATE INDEX IF NOT EXISTS doc_search_heading_keys_idx ON doc_search_index USING GIN(heading_keys);
+CREATE INDEX IF NOT EXISTS doc_search_pending_idx ON doc_search_index(doc_id) WHERE version=0;
+CREATE INDEX IF NOT EXISTS doc_search_stale_v1_idx ON doc_search_index(doc_id) WHERE version<>1;
+CREATE INDEX IF NOT EXISTS doc_search_payload_idx ON doc_search_index(payload_hash);
+CREATE TABLE IF NOT EXISTS doc_search_sources (
+    source TEXT PRIMARY KEY,
+    version INTEGER NOT NULL,
+    measured_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS doc_search_projections (
+    payload_hash TEXT PRIMARY KEY,
+    body_hash TEXT,
+    segment_hash TEXT
+);

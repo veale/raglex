@@ -39,6 +39,8 @@ log = logging.getLogger("raglex.jobs")
 # so these stay one-at-a-time. Everything else (harvest a category, expand-citing) is
 # keyed to a specific input and may run simultaneously.
 SINGLETON_KINDS = frozenset({
+    "build-document-search",
+    "benchmark-document-search",
     "queue-fulltext", "measure-fts-coverage",
     "rescan-citations", "backfill-metadata", "backfill-edge-keys", "repair-au-cth",
     "repair-de-citations", "repair-de-renditions", "repair-eu-repeals",
@@ -100,6 +102,7 @@ QUEUE_EXEMPT_KINDS = frozenset({
 # run id. ``deduplicate`` jobs restart discovery but cheaply skip durable outputs.
 # ``restart`` jobs are safe to run again but have no useful mid-phase cursor.
 RESUME_POLICIES = {
+    "build-document-search": "checkpoint",
     "rescan-citations": "checkpoint", "rescan": "checkpoint",
     "harvest-source": "deduplicate", "harvest-all": "deduplicate",
     "sync-eu-consolidations": "deduplicate",
@@ -458,6 +461,12 @@ def _queue_fulltext_builds(facade, params, progress, cancel):
 
 
 RUNNERS: dict[str, Callable] = {
+    "benchmark-document-search": lambda f, p, cb, cancel: __import__(
+        'raglex.fulltext.benchmark', fromlist=['run']).run(
+            f, **p, on_progress=cb, cancel_check=cancel),
+    "build-document-search": lambda f, p, cb, cancel: __import__(
+        'raglex.fulltext.build_documents', fromlist=['build']).build(
+            f, **p, on_progress=cb, cancel_check=cancel),
     "queue-fulltext": _queue_fulltext_builds,
     "measure-fts-coverage": _measure_fts_coverage,
     "purge-invalid-shorthands": lambda f,p,cb,cancel: f.purge_shorthands(
@@ -1269,6 +1278,11 @@ class JobManager:
             for key in ("after_dst_id", "after_anchor"):
                 if checkpoint.get(key) is not None:
                     params[key] = checkpoint[key]
+        if row.get('kind') == 'build-document-search':
+            if 'source' in checkpoint:
+                params['after_source'] = checkpoint['source']
+            if 'after_stable_id' in checkpoint:
+                params['after_stable_id'] = checkpoint['after_stable_id']
         # A whole-source reparse / re-anchor continues from the last stable_id it committed.
         if (row.get("kind") in ("reparse-source", "reanchor-citations", "repair-eu-annexes", "repair-eu-case-copies")
                 and checkpoint.get("after_stable_id")
