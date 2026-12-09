@@ -284,6 +284,12 @@ def auth_settings():
         required_scopes=[],
         client_registration_options=ClientRegistrationOptions(enabled=True),
         revocation_options=RevocationOptions(enabled=True),
+        # RagLex is its own authorization server and issues tokens for nothing but
+        # itself, so the RFC 8707 audience check adds no protection — and some
+        # clients omit `resource` from the token request, which with the check on
+        # would issue them a token the endpoint then refuses. Explicit because the
+        # SDK defaults this to True in 3.0, and an unset value warns until then.
+        validate_token_resource=False,
     )
 
 

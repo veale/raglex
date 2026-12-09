@@ -278,7 +278,10 @@ def test_mcp_core_tools_first_class_mutations_gated(config):
                  "get_document", "graph_neighbours", "citator", "related_documents"}:
         assert core in names, f"missing core tool {core}"
     assert "maintenance" in names
-    assert len(names) <= 20, f"core surface unexpectedly large: {sorted(names)}"
+    # 21 = the 20 research tools + open_reader, the one display tool bound to the MCP App
+    # reader. It is separate (not the UI of lookup) because hosts render an app on EVERY
+    # call of its tool, and research calls lookup a dozen times.
+    assert len(names) <= 21, f"core surface unexpectedly large: {sorted(names)}"
     # the mutation ops are gated, not top-level…
     for gated in {"import_pdf_url", "import_pdf_base64", "add_note", "harvest_worklist",
                   "import_zotero", "embed_pending", "resolve_citations", "corpus_stats"}:

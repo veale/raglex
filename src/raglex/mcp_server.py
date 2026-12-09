@@ -18,16 +18,26 @@ Backed by the same ``Facade`` as the web API, so the two never drift. Run with
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Annotated, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from mcp.server.mcpserver import MCPServer
-from mcp.types import ToolAnnotations
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.types import CallToolResult, InputRequiredResult, ToolAnnotations
 
 from .config import Config
 from .core.models import RelationshipType as _RelationshipType
 from .facade import Facade
+from .mcp_ext import contract, elicit, resources, web
+# Return annotations are evaluated against THIS module's globals (the tools are nested in
+# build_server, and the SDK resolves their string annotations with eval_str), so every
+# reply model a tool names must be importable here by that name.
+from .mcp_ext.contract import (
+    BodyReply, CitatorReply, CitingReply, DocumentReply, FeedbackReply, GraphReply,
+    HoldingsReply, ListReply, LookupManyReply, LookupReply, MaintenanceReply,
+    PreparatoryReply, ProvisionReply, RelatedReply, SearchReply, SearchTextReply,
+    StatusReply, WithinDocumentReply,
+)
 
 
 PinpointArg = str | int | list[str | int] | None
@@ -153,6 +163,30 @@ def _require_admin() -> None:
             "admin password at the consent screen; reconnect and authorise as admin.")
 
 
+def _one_pinpoint(*candidates):
+    """The single provision a reply is about, for linking — or None.
+
+    The SDK pre-parses a string argument that looks like JSON, so ``pincite="[2]"``
+    arrives as the list ``[2]`` and is read as a one-item selection. For a LINK that is
+    still one provision; a selection of several is not one place to open."""
+    for value in candidates:
+        if isinstance(value, list) and len(value) == 1:
+            value = value[0]
+        if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
+            return str(value)
+    return None
+
+
+def _extensions(facade: Facade, secret: str | None = None) -> list:
+    """The protocol extensions this server offers (advertised in its capabilities).
+
+    Each degrades by construction: a client that does not declare an extension gets the
+    plain tool result it always got. ``secret`` signs task ids so they survive a
+    restart; without one (stdio) they last as long as the process."""
+    from .mcp_ext import apps, tasks
+    return [apps.extension(web.base_url()), tasks.extension(facade, secret=secret)]
+
+
 def build_server(config: Config | None = None) -> MCPServer:
     facade = Facade(config or Config.from_env())
     # OAuth 2.1 for the HTTP transport (opt-in via RAGLEX_MCP_PASSWORD + RAGLEX_PUBLIC_URL).
@@ -161,14 +195,62 @@ def build_server(config: Config | None = None) -> MCPServer:
     from .web.mcp_oauth import auth_settings, build_provider
 
     _auth = auth_settings()
+    base = web.base_url()
+    # Only an OAuth deployment has a persistent secret to sign with (see below).
+    secret = None
+    if _auth is not None:
+        from .web.auth import session_secret
+        secret = session_secret(facade)
+    common = dict(
+        instructions=_INSTRUCTIONS + web.instructions_line(base),
+        website_url=base,
+        extensions=_extensions(facade, secret),
+    )
     if _auth is not None:
         _provider = build_provider(facade)
-        mcp = MCPServer("raglex", instructions=_INSTRUCTIONS,
-                      auth_server_provider=_provider, auth=_auth)
+        mcp = MCPServer("raglex", auth_server_provider=_provider, auth=_auth,
+                        request_state_security=elicit.request_state_security(secret),
+                        **common)
         mcp._raglex_oauth_provider = _provider  # retrieved by serve_app for the consent page
     else:
-        mcp = MCPServer("raglex", instructions=_INSTRUCTIONS)
+        # No deployment secret to derive from without CREATING one, which a local stdio
+        # server has no business doing as a side effect of starting: the SDK's
+        # in-process key is right here, since the process is the whole deployment.
+        mcp = MCPServer("raglex", **common)
         mcp._raglex_oauth_provider = None
+
+    resources.register(mcp, facade)
+    from .mcp_ext import prompts
+    prompts.register(mcp)
+
+    #: Tools whose reply is about ONE document, and so carries a `web` reader link.
+    single_document = {"lookup", "get_provision", "get_document_body", "get_document",
+                       "citing_documents", "citator", "legislative_status",
+                       "search_within_document"}
+    #: Tools that quote text, and so carry the hash of the exact version quoted.
+    quoting = {"lookup", "get_provision", "get_document_body"}
+
+    def respond(tool: str, result, args: dict | None = None, *,
+                pinpoint=None) -> CallToolResult:
+        """Every tool reply leaves through here: completeness stamped, reader link and
+        version hash added where they mean something, resource links attached."""
+        args = {**(args or {}), "pinpoint": pinpoint}
+        if isinstance(result, dict) and not result.get("error"):
+            result = dict(result)
+            sid = (result.get("stable_id") or result.get("target")
+                   or (result.get("read_target") or {}).get("stable_id")
+                   or (result.get("document") or {}).get("stable_id"))
+            if tool in single_document and sid and isinstance(sid, str):
+                link = web.reader_url(sid, pinpoint, base=base)
+                if link:
+                    result["web"] = link
+            if tool in quoting and sid and "payload_hash" not in result:
+                ph = resources.payload_hashes(facade, [sid]).get(sid)
+                if ph:
+                    result["payload_hash"] = ph
+        body = result if isinstance(result, dict) else {}
+        return contract.finish(tool, result, args,
+                               resources.links_for(tool, body, args, facade))
 
     # Maintenance/mutation operations are NOT registered as individual tools (their schemas
     # would swamp an agent's context for tools it rarely uses). Each is collected into
@@ -185,7 +267,7 @@ def build_server(config: Config | None = None) -> MCPServer:
     def search(query: str, k: int = 10, jurisdiction: Optional[str] = None,
                kind: Optional[str] = None, source: Optional[str] = None,
                doc_type: Optional[str] = None, tag: Optional[str] = None,
-               year_from: Optional[str] = None) -> dict:
+               year_from: Optional[str] = None) -> Annotated[CallToolResult, SearchReply]:
         """Find documents by CITATION or by TITLE / party / act name — the reliable way in.
         It reads the query as a citation first (and hands you to lookup() if it resolves),
         then matches your words against document TITLES and ids.
@@ -198,14 +280,16 @@ def build_server(config: Config | None = None) -> MCPServer:
         pincite=…) → citing_documents(). Scope with ``jurisdiction`` (ISO code like "fr"
         or a name), ``kind`` ("cases" | "administrative" | "legislation" | "guidance"),
         or source/doc_type/tag/year_from."""
-        return facade.find(query, k=k, jurisdiction=jurisdiction, kind=kind, source=source,
-                           doc_type=doc_type, tag=tag, year_from=year_from)
+        return respond("search", facade.find(
+            query, k=k, jurisdiction=jurisdiction, kind=kind, source=source,
+            doc_type=doc_type, tag=tag, year_from=year_from), {"k": k})
 
     @mcp.tool(annotations=_READ_ONLY)
     def search_text(query: str, limit: int = 10, exact: bool = True,
                     jurisdiction: Optional[str] = None, source: Optional[str] = None,
                     doc_type: Optional[str] = None, court: Optional[str] = None,
-                    year_from: Optional[int] = None, passages: int = 3) -> dict:
+                    year_from: Optional[int] = None,
+                    passages: int = 3) -> Annotated[CallToolResult, SearchTextReply]:
         """Search the FULL TEXT of the corpus — where something is said, rather than
         which document it is.
 
@@ -230,15 +314,15 @@ def build_server(config: Config | None = None) -> MCPServer:
         jurisdiction that is not indexed returns nothing, which is not the same as the
         corpus not holding it."""
         split = lambda v: [x for x in (v or "").split(",") if x]  # noqa: E731
-        return facade.freetext_for_agent(
+        return respond("search_text", facade.freetext_for_agent(
             query, limit=min(limit, 50), exact=exact,
             jurisdictions=split(jurisdiction) or None, sources=split(source) or None,
             doc_type=split(doc_type) or None, court=split(court) or None,
-            year_from=year_from, passages=max(0, min(passages, 10)))
+            year_from=year_from, passages=max(0, min(passages, 10))))
 
     @mcp.tool(annotations=_READ_ONLY)
     def search_within_document(stable_id: str, query: str, limit: int = 20,
-                               offset: int = 0) -> dict:
+                               offset: int = 0) -> Annotated[CallToolResult, WithinDocumentReply]:
         """Search one known document's COMPLETE served body directly, bypassing FTS.
 
         Pass one literal phrase or term, optionally quoted. Returns every matching
@@ -246,32 +330,32 @@ def build_server(config: Config | None = None) -> MCPServer:
         plus explicit index coverage. Use this when a corpus-wide zero result is not
         conclusive or when you already know the authority to inspect.
         """
-        return facade.search_within_document(
-            stable_id, query, limit=min(max(limit, 1), 100), offset=max(offset, 0))
+        return respond("search_within_document", facade.search_within_document(
+            stable_id, query, limit=min(max(limit, 1), 100), offset=max(offset, 0)))
 
     @mcp.tool(annotations=_READ_ONLY)
-    def search_coverage() -> dict:
+    def search_coverage() -> Annotated[CallToolResult, HoldingsReply]:
         """Which jurisdictions search_text() actually covers, and how many documents.
 
         Worth checking before concluding the corpus lacks something: a jurisdiction
         that is held but not indexed is searchable by citation and title, and invisible
         to full-text search."""
-        return facade.freetext_index_summary()
+        return respond("search_coverage", facade.freetext_index_summary())
 
     @mcp.tool(annotations=_READ_ONLY)
-    def overview() -> dict:
+    def overview() -> Annotated[CallToolResult, HoldingsReply]:
         """The dense, parsimonious balance of holdings — per jurisdiction, how much
         case-law / legislation / guidance is HELD, whether search_text() can see it
         (``full_text_indexed``: yes | partial | no), and what can be FETCHED on demand.
         Read this first to know what the corpus can be relied on for: a jurisdiction
         held in the millions but indexed 'no' answers a full-text search with nothing,
         and is reachable by citation and title instead."""
-        return facade.holdings_overview()
+        return respond("overview", facade.holdings_overview())
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, openWorldHint=False,
                                           idempotentHint=False))
     def report_feedback(message: str, kind: str = "improvement",
-                        about: Optional[str] = None) -> dict:
+                        about: Optional[str] = None) -> Annotated[CallToolResult, FeedbackReply]:
         """File a bug, a limitation, or an engineering suggestion into the SAME review
         queue the maintainers read — the one human bug reports and system errors land in.
         Please use it.
@@ -303,23 +387,24 @@ def build_server(config: Config | None = None) -> MCPServer:
         "bug" (it is wrong or broken), "feature" (something absent). ``about`` is an
         optional stable_id or tool name the report concerns.
         """
-        return facade.submit_feedback(
+        return respond("report_feedback", facade.submit_feedback(
             kind=kind, message=message, page=f"mcp:{about}" if about else "mcp",
             metadata={"source": "mcp-agent", "about": about} if about else
-            {"source": "mcp-agent"})
+            {"source": "mcp-agent"}))
 
     @mcp.tool(annotations=_READ_ONLY)
-    def jurisdictions() -> list[dict]:
+    def jurisdictions() -> Annotated[CallToolResult, ListReply]:
         """The selectable jurisdictions (natural-language names) with their held-document
         counts — the vocabulary the ``jurisdiction`` filter on search() accepts."""
-        return facade.jurisdictions()
+        return respond("jurisdictions", facade.jurisdictions())
 
     @mcp.tool(annotations=_FETCHING)
     def lookup(citation: str, pincite: PinpointArg = None, context: Optional[int] = None,
                full: bool = False, cited_by: Optional[bool] = None, similar: Optional[bool] = None,
                autofetch: bool = True, original: bool = False,
                outline_kind: Optional[str] = None, as_at: Optional[str] = None,
-               max_chars: int = 60000) -> dict:
+               max_chars: int = 60000, ctx: Context | None = None,
+               ) -> Annotated[CallToolResult, LookupReply] | InputRequiredResult:
         """Resolve a CITATION, a statute-by-name, or a stable_id and return one
         self-contained answer. This is the front door — start here.
 
@@ -372,14 +457,26 @@ def build_server(config: Config | None = None) -> MCPServer:
         SILENT FETCH: an authority merely NEW to the corpus but routable (US case via
         CourtListener, a UK case/act, an EU/ECHR item) is fetched and returned. Only when it
         can't be fetched do you get an external LII/BAILII URL to read yourself. You rarely
-        need to harvest by hand."""
-        return facade.lookup(citation=citation, pincite=pincite, context=context, full=full,
-                             cited_by=cited_by, similar=similar, autofetch=autofetch,
-                             original=original, outline_kind=outline_kind, as_at=as_at, max_chars=max_chars)
+        need to harvest by hand.
+
+        A citation that matches several different cases is put to the PERSON as a choice
+        when the client supports elicitation; otherwise ``candidates`` come back as before."""
+        result = facade.lookup(citation=citation, pincite=pincite, context=context, full=full,
+                               cited_by=cited_by, similar=similar, autofetch=autofetch,
+                               original=original, outline_kind=outline_kind, as_at=as_at,
+                               max_chars=max_chars)
+        if result.get("ambiguous") and result.get("candidates"):
+            if elicit.answer(ctx, elicit.CHOOSE_AUTHORITY) is not None:
+                result = elicit.apply_choice(result, ctx)
+            elif elicit.can_elicit(ctx):
+                return elicit.choose_authority(citation, result["candidates"])
+        return respond("lookup", result, {"pincite": pincite},
+                       pinpoint=_one_pinpoint(result.get("pincite"), pincite))
 
     @mcp.tool(annotations=_FETCHING)
     def lookup_many(requests: list[LookupRequest], context: int = 0,
-                    autofetch: bool = False, max_chars: int = 60000) -> dict:
+                    autofetch: bool = False,
+                    max_chars: int = 60000) -> Annotated[CallToolResult, LookupManyReply]:
         """Retrieve provisions from SEVERAL known authorities in one round trip.
 
         Example: requests=[
@@ -402,14 +499,16 @@ def build_server(config: Config | None = None) -> MCPServer:
         the budget or use get_document_body with an offset/limit for very large units.
         complete=false includes any missing, parent-only or omitted provision.
         """
-        return facade.lookup_many([r.model_dump(exclude_none=True) for r in requests],
-                                  context=context, autofetch=autofetch, max_chars=max_chars)
+        return respond("lookup_many", facade.lookup_many(
+            [r.model_dump(exclude_none=True) for r in requests],
+            context=context, autofetch=autofetch, max_chars=max_chars))
 
     @mcp.tool(annotations=_READ_ONLY)
     def citing_documents(target: str | list[str], anchor: PinpointArg = None,
                          mode: str = "union", sort: str = "pagerank",
                          jurisdiction: Optional[str] = None, kind: Optional[str] = None,
-                         offset: int = 0, limit: int = 20, compact: bool = False) -> dict:
+                         offset: int = 0, limit: int = 20,
+                         compact: bool = False) -> Annotated[CallToolResult, CitingReply]:
         """The browsable list of documents that CITE ``target`` — the results list you page,
         filter and sort, and return to. ``target`` is a citation or a stable_id.
 
@@ -438,22 +537,26 @@ def build_server(config: Config | None = None) -> MCPServer:
         jurisdiction, kind and date; ``facets`` shows the whole citer set so you know what you
         can narrow to. Stateless — call again with the same args to come back to these
         results, or open any row with lookup(its stable_id)."""
-        return facade.citing_documents(target, anchor=_pinpoint_arg(anchor), mode=mode, sort=sort,
-                                       jurisdiction=jurisdiction, kind=kind,
-                                       offset=offset, limit=limit, compact=compact)
+        pin = _pinpoint_arg(anchor)
+        result = facade.citing_documents(target, anchor=pin, mode=mode, sort=sort,
+                                         jurisdiction=jurisdiction, kind=kind,
+                                         offset=offset, limit=limit, compact=compact)
+        return respond("citing_documents", result, {"limit": limit}, pinpoint=pin)
 
     @mcp.tool(annotations=_READ_ONLY)
     def list_documents(source: Optional[str] = None, doc_type: Optional[str] = None,
                        tag: Optional[str] = None, query: Optional[str] = None,
-                       limit: int = 100) -> list[dict]:
+                       limit: int = 100) -> Annotated[CallToolResult, ListReply]:
         """Browse/filter documents — e.g. iterate the sections of a law to augment."""
-        return facade.list_documents(source=source, doc_type=doc_type, tag=tag,
-                                     query=query, limit=limit)
+        return respond("list_documents", facade.list_documents(
+            source=source, doc_type=doc_type, tag=tag, query=query, limit=limit),
+            {"limit": limit})
 
     @mcp.tool(annotations=_READ_ONLY)
     def get_document(stable_id: str, original: bool = False,
                      relations_limit: int = 50, incoming_limit: int = 50,
-                     offset: int = 0, brief: bool = True) -> dict:
+                     offset: int = 0,
+                     brief: bool = True) -> Annotated[CallToolResult, DocumentReply]:
         """Full document: metadata, tags, relations, attachments, and a
         ``preparatory_documents`` availability/count flag when legislative history exists.
         Base legislation opens at today's applicable consolidation; pass
@@ -483,26 +586,27 @@ def build_server(config: Config | None = None) -> MCPServer:
             result[key] = page
             result[f"{key}_offset"] = offset
         result["read_target"] = target
-        return result
+        return respond("get_document", result)
 
     @mcp.tool(annotations=_READ_ONLY)
-    def preparatory_documents(stable_id: str, limit: int = 50) -> dict:
+    def preparatory_documents(stable_id: str,
+                              limit: int = 50) -> Annotated[CallToolResult, PreparatoryReply]:
         """Preparatory/legislative-history documents linked to an item: impact
         assessments, Commission proposals and communications, explanatory material,
         and (as those sources are added) Hansard. Returns exact citing passages and
         structured procedure links; empty when none exist."""
         result = facade.document_mentions(stable_id, snippet_docs=limit, max_groups=limit)
-        return {
+        return respond("preparatory_documents", {
             "target": stable_id,
             "count": result.get("preparatory_count", 0),
             "message": result.get("preparatory_note"),
             "documents": result.get("preparatory_groups", []),
-        }
+        })
 
     @mcp.tool(annotations=_READ_ONLY)
     def get_document_body(stable_id: str, original: bool = False,
                           segments_only: bool = False, offset: int = 0,
-                          limit: Optional[int] = None) -> dict:
+                          limit: Optional[int] = None) -> Annotated[CallToolResult, BodyReply]:
         """The document's full text + structural segments (legislation articles /
         sections, judgment paragraphs) with their citable labels and levels. Base
         legislation defaults to today's applicable consolidation; pass
@@ -537,12 +641,14 @@ def build_server(config: Config | None = None) -> MCPServer:
             # and nowhere else — the web reader has no ceiling and wants the whole act
             max_chars=facade._BODY_DEFAULT_WINDOW)
         result["read_target"] = target
-        return result
+        result.setdefault("stable_id", target["stable_id"])
+        return respond("get_document_body", result)
 
     @mcp.tool(annotations=_READ_ONLY)
     def get_provision(stable_id: str, label: PinpointArg = None,
                       char_start: Optional[int] = None, context: Optional[int] = None,
-                      original: bool = False, max_chars: int = 60000) -> dict:
+                      original: bool = False,
+                      max_chars: int = 60000) -> Annotated[CallToolResult, ProvisionReply]:
         """ONE provision/paragraph of a document by its citable label ("Article 17",
         "Recital 47", "s. 45", "[42]") — or by char offset — with N context segments
         either side and the heading breadcrumb. A recital requested from a consolidation
@@ -575,10 +681,12 @@ def build_server(config: Config | None = None) -> MCPServer:
             result = facade.get_provision(
                 target["stable_id"], label=label, char_start=char_start, context=context)
         result["read_target"] = target
-        return result
+        return respond("get_provision", result, {"label": label},
+                       pinpoint=_one_pinpoint(label))
 
     @mcp.tool(annotations=_READ_ONLY)
-    def graph_neighbours(stable_id: str, relationship_types: Optional[list[str]] = None) -> dict:
+    def graph_neighbours(stable_id: str, relationship_types: Optional[list[str]] = None,
+                         ) -> Annotated[CallToolResult, GraphReply]:
         """1-hop typed citation/commentary neighbourhood of a document, most
         authoritative neighbours first (PageRank-ranked, design §3c).
 
@@ -587,18 +695,19 @@ def build_server(config: Config | None = None) -> MCPServer:
         per-provision edges to the same act read as one row of four, not as one edge.
         ``relationship_types`` filters in the query, so a rare edge type is found from
         either end however heavily cited the document is."""
-        return facade.graph(stable_id, rel=relationship_types)
+        return respond("graph_neighbours", facade.graph(stable_id, rel=relationship_types))
 
     @mcp.tool(annotations=_READ_ONLY)
-    def related_documents(stable_id: str, limit: int = 12) -> dict:
+    def related_documents(stable_id: str,
+                          limit: int = 12) -> Annotated[CallToolResult, RelatedReply]:
         """Related documents via the citation network (not vector similarity):
         ``co_cited`` = most often cited together with this one in the same citing
         document; ``coupled`` = relies on the same authorities (bibliographic
         coupling). The practical "cases like this one" for legal research."""
-        return facade.related_documents(stable_id, limit=limit)
+        return respond("related_documents", facade.related_documents(stable_id, limit=limit))
 
     @mcp.tool(annotations=_READ_ONLY)
-    def legislative_status(stable_id: str) -> dict:
+    def legislative_status(stable_id: str) -> Annotated[CallToolResult, StatusReply]:
         """Is this legislation still good law? Unified currency across every jurisdiction RagLex
         holds — UK, EU, France, Germany, Netherlands, Australia, New Zealand, Ireland — mapped
         onto one vocabulary: ``status`` (in_force / amended / corrected / repealed / recast /
@@ -619,10 +728,10 @@ def build_server(config: Config | None = None) -> MCPServer:
         that nothing happened, and ``unapplied_count`` is null (unknown) rather than 0.
         ``inserted_provisions_in_text`` names the provisions that prove it. The UK GDPR
         and the DPA 2018 as held both read this way."""
-        return facade.legislative_status(stable_id)
+        return respond("legislative_status", facade.legislative_status(stable_id))
 
     @mcp.tool(annotations=_READ_ONLY)
-    def citator(stable_id: str) -> dict:
+    def citator(stable_id: str) -> Annotated[CallToolResult, CitatorReply]:
         """How this authority currently stands: citation volume, how many citing
         documents are recent, its network-authority percentile (PageRank), and the
         most significant documents citing it. NOTE: treatment CLASSIFICATIONS
@@ -639,7 +748,34 @@ def build_server(config: Config | None = None) -> MCPServer:
         passages that say so in words ("on appeal from", "reversed", "permission to
         appeal refused"). It finds an appeal only where the appellate judgment is held
         and cites this one — ABSENCE IS NOT EVIDENCE that a decision stands."""
-        return facade.citator(stable_id)
+        return respond("citator", facade.citator(stable_id))
+
+    from .mcp_ext.apps import TOOL_META as _READER_UI
+
+    @mcp.tool(annotations=_READ_ONLY, meta=_READER_UI)
+    def open_reader(target: str, view: str = "document", pincite: PinpointArg = None,
+                    query: Optional[str] = None, jurisdiction: Optional[str] = None,
+                    ) -> Annotated[CallToolResult, contract.Reply]:
+        """SHOW the person a document, its citers, or full-text results in an interactive
+        reader inside the chat — for when THEY want to read, not for your own research
+        (use lookup / citing_documents / search_text for that; they render nothing).
+
+        ``view``: "document" opens ``target`` (a citation or stable_id) at ``pincite``,
+        with each paragraph's citers one click away and a "Cite in chat" action that
+        hands you the exact quotation and version link the person selected; "citers"
+        browses who cites ``target`` (pinned to ``pincite`` when given), filterable by
+        jurisdiction; "search" pages full-text results for ``query``.
+
+        Returns the same data as the underlying tool, so it is still a complete answer
+        where the client cannot display the reader."""
+        if view == "search":
+            return search_text(query or target, jurisdiction=jurisdiction)
+        if view == "citers":
+            return citing_documents(target, anchor=pincite, jurisdiction=jurisdiction)
+        if view != "document":
+            return respond("open_reader", {"error": f"unknown view {view!r}",
+                                           "accepts": ["document", "citers", "search"]})
+        return lookup(target, pincite=pincite, autofetch=False, cited_by=False, similar=False)
 
     @admin
     def run_probes(only: Optional[str] = None) -> list[dict]:
@@ -1686,7 +1822,9 @@ def build_server(config: Config | None = None) -> MCPServer:
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
                                           idempotentHint=False, openWorldHint=True))
-    def maintenance(op: str = "help", args: Optional[dict] = None) -> dict:
+    def maintenance(op: str = "help", args: Optional[dict] = None,
+                    ctx: Context | None = None,
+                    ) -> Annotated[CallToolResult, MaintenanceReply] | InputRequiredResult:
         """The gated admin surface: harvesting, imports, watches, aliases, resolution,
         settings, probes, backfills — every operation that CHANGES the corpus, behind one
         tool so its ~60 schemas don't crowd out the retrieval tools you use most.
@@ -1698,7 +1836,27 @@ def build_server(config: Config | None = None) -> MCPServer:
 
         Needs an ADMIN token: the consent screen takes either the admin or the reader
         password, and only the admin one yields a token that may change anything.
-        help/list is readable by anyone, so a reader can still see what exists."""
+        help/list is readable by anyone, so a reader can still see what exists.
+
+        An op that changes existing corpus state (anything run with ``apply=true``,
+        repairs, settings) is put to the PERSON for confirmation first when the client
+        supports elicitation. Clients that cannot ask run it as before."""
+        question = _confirming(op, args, ctx)
+        return question or respond("maintenance", _maintenance(op, args, ctx))
+
+    def _confirming(op: str, args: Optional[dict], ctx) -> InputRequiredResult | None:
+        """The confirmation question to return INSTEAD of running, or None to go on."""
+        fn = _MAINT.get(op)
+        if fn is None or not elicit.needs_confirmation(op, args or {}):
+            return None
+        if elicit.answer(ctx, elicit.CONFIRM_MAINTENANCE) is not None:
+            return None                   # the retry round: _maintenance checks the answer
+        if not elicit.can_elicit(ctx):
+            return None
+        _require_admin()                  # never ask a reader to confirm what they cannot run
+        return elicit.confirm_maintenance(op, args or {}, _op_summary(fn)["summary"])
+
+    def _maintenance(op: str, args: Optional[dict], ctx) -> dict:
         if op in ("help", "", "list", "ops"):
             return {"count": len(_MAINT),
                     "note": "call maintenance('<op>', {..args..}); most research needs none of these",
@@ -1723,8 +1881,14 @@ def build_server(config: Config | None = None) -> MCPServer:
             near = get_close_matches(op, list(_MAINT), n=5)
             return {"error": f"unknown op {op!r}",
                     "did_you_mean": near, "hint": "maintenance('help') lists every op"}
+        if elicit.answer(ctx, elicit.CONFIRM_MAINTENANCE) is not None:
+            refused = elicit.maintenance_verdict(ctx, op, args or {})
+            if refused:
+                return {"error": f"{op} was not run: {refused}", "op": op}
         try:
-            return fn(**(args or {}))
+            result = fn(**(args or {}))
+            # several ops return a list; the reply contract is an object
+            return result if isinstance(result, dict) else {"result": result}
         except TypeError as exc:
             return {"error": f"bad arguments for {op!r}: {exc}",
                     "args": _op_summary(fn)["args"],
