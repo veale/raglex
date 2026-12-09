@@ -431,6 +431,86 @@ def test_a_case_with_no_reporter_citation_gets_a_flagged_surrogate_id():
     assert record.extra["surrogate_id"] is True
 
 
+def test_cluster_docket_supplies_court_and_citation_fields():
+    cluster = {**_CLUSTER, "court_id": None,
+               "docket": "https://www.courtlistener.com/api/rest/v4/dockets/19/"}
+    adapter = _adapter({
+        "clusters/2812209/": cluster,
+        "dockets/19/": {"court": "https://www.courtlistener.com/api/rest/v4/courts/scotus/",
+                        "docket_number": "14-556"},
+        **_OPINIONS,
+    }, cluster_ids="2812209")
+    (stub,) = list(adapter.discover(None))
+    record = adapter.fetch(stub)
+    assert record.stable_id == "us-case/cl-2812209"
+    assert record.court == "scotus"
+    assert record.extra["docket_number"] == "14-556"
+    assert record.extra["reporter_citations"][0] == {
+        "volume": "576", "reporter": "U.S.", "first_page": "644",
+    }
+    assert "aliases" not in record.extra
+
+
+def test_ambiguous_cluster_can_be_collapsed_only_with_identical_opinion_urls():
+    first = {**_CLUSTER, "docket": "https://www.courtlistener.com/api/rest/v4/dockets/19/"}
+    duplicate = {**first, "id": first["id"] + 1}
+    adapter = _adapter({})
+    (stub,) = list(adapter._stubs_from_lookup({"status": 300, "clusters": [duplicate, first]}))
+    assert stub.hints["cluster_id"] == str(first["id"])
+    distinct = {**duplicate, "sub_opinions": first["sub_opinions"][:1]}
+    assert list(adapter._stubs_from_lookup({"status": 300, "clusters": [distinct, first]})) == []
+    assert {row["lookup_id"] for row in adapter.ambiguous_candidates} == {
+        f'us-case/cl-{first["id"]}', f'us-case/cl-{duplicate["id"]}',
+    }
+
+
+def test_cluster_lookup_and_metadata_repair_keep_exact_citation_facts(tmp_path, monkeypatch):
+    from raglex.adapters import courtlistener_metadata, registry
+    from raglex.config import Config
+    from raglex.facade import Facade
+
+    cluster = {**_CLUSTER, "court_id": None,
+               "docket": "https://www.courtlistener.com/api/rest/v4/dockets/19/"}
+    routes = {
+        "clusters/2812209/": cluster,
+        "dockets/19/": {"court": "https://www.courtlistener.com/api/rest/v4/courts/scotus/",
+                        "docket_number": "14-556"},
+        **_OPINIONS,
+    }
+    adapter = _adapter(routes, cluster_ids="2812209")
+    monkeypatch.setattr(registry, "get_adapter", lambda source, **kw: adapter)
+    monkeypatch.setenv("RAGLEX_EXTRACT_INPROC", "1")
+    facade = Facade(Config(data_dir=tmp_path, catalogue_path=tmp_path/"test.sqlite",
+                           raw_dir=tmp_path/"raw", text_dir=tmp_path/"text",
+                           settings_path=tmp_path/"settings.json", embed_provider="local-hashing",
+                           embed_model=None))
+    out = facade.lookup(citation="https://www.courtlistener.com/opinion/2812209/obergefell-v-hodges/",
+                        cited_by=False, similar=False)
+    assert out["fetched_now"] and out["stable_id"] == "us-case/cl-2812209"
+    facts = out["citation_metadata"]
+    assert facts["full_case_name"] == _CLUSTER["case_name_full"]
+    assert facts["decision_date"] == "2015-06-26"
+    assert facts["court_code"] == "scotus" and facts["docket_number"] == "14-556"
+    assert facts["reporter_citations"][0]["first_page"] == "644"
+    sid = out["stable_id"]
+    with facade._open() as (cat, _, __):
+        row = dict(cat.get_document(sid))
+        cat.conn.execute("UPDATE documents SET court=NULL WHERE stable_id=?", [sid])
+        cat.set_document_meta(sid, {"cluster_id": 2812209, "citations": ["576 U.S. 644"]})
+    facade._invalidate_caches()
+    held = facade.lookup(citation=sid, autofetch=False, cited_by=False, similar=False)
+    assert held["citation_metadata"]["reporter_citations"][0]["first_page"] == "644"
+    assert held["citation_metadata"]["court_code"] is None
+
+    monkeypatch.setattr(courtlistener_metadata, "CourtListenerAdapter", lambda: _adapter(routes))
+    assert courtlistener_metadata.repair(facade)["updated"] == 1
+    assert courtlistener_metadata.repair(facade)["skipped"] == 1
+    with facade._open() as (cat, _, __):
+        repaired = cat.get_document(sid)
+        assert repaired["court"] == "scotus"
+        assert repaired["payload_hash"] == row["payload_hash"] and repaired["version"] == row["version"]
+
+
 def test_incremental_discovery_is_watermarked_and_deterministic():
     page = {"results": [_CLUSTER], "next": None}
     adapter = _adapter({"clusters/": page}, courts="scotus")

@@ -41,6 +41,7 @@ log = logging.getLogger("raglex.jobs")
 SINGLETON_KINDS = frozenset({
     "build-document-search",
     "benchmark-document-search",
+    "repair-courtlistener-metadata",
     "queue-fulltext", "measure-fts-coverage",
     "rescan-citations", "backfill-metadata", "backfill-edge-keys", "repair-au-cth",
     "repair-de-citations", "repair-de-renditions", "repair-eu-repeals",
@@ -103,6 +104,7 @@ QUEUE_EXEMPT_KINDS = frozenset({
 # ``restart`` jobs are safe to run again but have no useful mid-phase cursor.
 RESUME_POLICIES = {
     "build-document-search": "checkpoint",
+    "repair-courtlistener-metadata": "deduplicate",
     "rescan-citations": "checkpoint", "rescan": "checkpoint",
     "harvest-source": "deduplicate", "harvest-all": "deduplicate",
     "sync-eu-consolidations": "deduplicate",
@@ -461,6 +463,10 @@ def _queue_fulltext_builds(facade, params, progress, cancel):
 
 
 RUNNERS: dict[str, Callable] = {
+    "repair-courtlistener-metadata": lambda f, p, cb, cancel: __import__(
+        "raglex.adapters.courtlistener_metadata", fromlist=["repair"]).repair(
+            f, **p, on_progress=cb, cancel_check=cancel),
+
     "benchmark-document-search": lambda f, p, cb, cancel: __import__(
         'raglex.fulltext.benchmark', fromlist=['run']).run(
             f, **p, on_progress=cb, cancel_check=cancel),

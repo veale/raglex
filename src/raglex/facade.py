@@ -969,7 +969,10 @@ def _targeted_us_caselaw(candidate: str):
     """
     from .adapters.registry import get_adapter
 
-    adapter = get_adapter("us-caselaw", ids=candidate)
+    if cluster := re.fullmatch(r"us-case/cl-(\d+)", candidate, re.IGNORECASE):
+        adapter = get_adapter("us-caselaw", cluster_ids=cluster[1])
+    else:
+        adapter = get_adapter("us-caselaw", ids=candidate)
     return adapter if getattr(adapter, "configured", False) else None
 
 
@@ -4870,6 +4873,12 @@ class Facade:
         raw, want_bucket = self._jurisdiction_qualifier(raw)
         # 1. resolve to a candidate id — the citation as written, an ECLI/CELEX, or a slug
         cand: str | None = None
+        cluster = re.fullmatch(
+            r"https?://(?:www\.)?courtlistener\.com/opinion/(\d+)(?:/[^?#]*)?(?:[?#].*)?"
+            r"|us-case/cl-(\d+)", raw, re.IGNORECASE,
+        )
+        if cluster:
+            cand = f"us-case/cl-{cluster[1] or cluster[2]}"
         hits = extract_citations(raw)
         # the grammar often recovers a PINPOINT from the citation itself
         # ("Article 15 GDPR", "s. 45 of the DPA 2018"). Adopt it as the pincite when the
@@ -4879,7 +4888,7 @@ class Facade:
         pincite_inferred = False
         if not pincite and not full and inferred_pin:
             pincite, pincite_inferred = inferred_pin, True
-        if hits and hits[0].candidate_id:
+        if not cand and hits and hits[0].candidate_id:
             cand = hits[0].candidate_id
         if not cand:
             fc = first_candidate(raw)
@@ -5001,8 +5010,8 @@ class Facade:
                if hr.get("candidates") else {}),
             **({"fetch_error": hr["error"]} if hr.get("error") else {}),
             "external_links": links["links"],
-            "note": ("This citation identifies several cases. Choose a CourtListener "
-                     "cluster_id from candidates for targeted acquisition."
+            "note": ("CourtListener returned several records. Choose a candidate and pass "
+                     "its lookup_id or opinion URL to lookup()."
                      if hr.get("candidates") else
                      "Not held, and could not be fetched automatically — read it at one of "
                      "the external links (a free legal-information institute) and, if useful, "
@@ -5110,6 +5119,7 @@ class Facade:
                 base = cat.consolidation_base_for(held_id) if row and row["doc_type"] == "legislation" else None
                 base_row = cat.get_document(base) if base else None
                 doc = {"document": dict(row) if row else {}, "oscola": _oscola_cite(row, meta) if row else None,
+                       "meta": meta,
                        "jurisdiction": self._doc_bucket(row["source"], row["court"]) if row else None,
                        "court_label": self.court_label(row["court"], row["source"]) if row and row["court"] else None,
                        "source_label": self.source_label(row["source"]) if row else None,
@@ -5131,6 +5141,10 @@ class Facade:
             "original_act": doc.get("original_act"),
             "inherited_recitals": doc.get("inherited_recitals"),
         }
+        if d.get("source") in {"us-caselaw", "us-caselaw-bulk"}:
+            from .adapters.courtlistener import citation_fields
+
+            out["citation_metadata"] = citation_fields(d, doc.get("meta") or {}, out["court"])
         if not out["text_available"]:
             out["text_note"] = "Metadata held; the document body is unavailable in this corpus."
         if d.get("source") == "eu-legislation" and re.fullmatch(r"3\d{4}[A-Z]\d{4}", held_id):

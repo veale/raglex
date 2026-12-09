@@ -195,6 +195,8 @@ def _classify(candidate: str, kind: str) -> tuple[str, str | None, str | None]:
     # worklist and the auto-drain like any other citation — but the free-tier quota is
     # 125 requests/day, so the adapter's budget ledger (not this classifier) is what
     # meters them: the drain simply stops for the day when the budget says stop.
+    if re.fullmatch(r"us-case/cl-\d+", candidate, re.IGNORECASE):
+        return "US case (CourtListener cluster)", "US", "us-caselaw"
     if head == "us":
         # Guard the year-as-volume misparse (English "[1958] P 561" → us/p/1958/561): no US
         # reporter reaches volume 1500, so such a candidate can never resolve at CourtListener

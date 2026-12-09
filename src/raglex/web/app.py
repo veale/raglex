@@ -2231,6 +2231,12 @@ def create_app(config: Config | None = None) -> FastAPI:
     def resolve_ep() -> dict:
         return facade.resolve()
 
+    @app.post("/jobs/repair-courtlistener-metadata")
+    def repair_courtlistener_metadata_ep(payload: dict = Body(default={})) -> dict:
+        params = {k: v for k, v in (payload or {}).items() if k == "limit"}
+        return _start_job("repair-courtlistener-metadata", "Repair CourtListener citation metadata",
+                          params, queue=bool((payload or {}).get("queue")))
+
     @app.get("/sources/us-caselaw/budget")
     def us_caselaw_budget() -> dict:
         """CourtListener's remaining quota + the US backlog waiting on it.

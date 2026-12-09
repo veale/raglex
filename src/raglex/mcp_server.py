@@ -359,6 +359,11 @@ def build_server(config: Config | None = None) -> MCPServer:
         the whole (capped) text — prefer a pincite, it is exact and cheap. Also returned: the
         ways it is cited (``also_cited_as``) and cocitation neighbours (``similar``).
 
+        For CourtListener cases, ``citation_metadata`` gives the source's case name,
+        parallel reporter volumes and first pages, court, date and docket number when
+        available. Use those fields to draft a Bluebook citation. A reporter's first
+        page is not a pinpoint for a quotation. Verify the quoted page independently.
+
         The outline is sampled ACROSS segment kinds, with the true totals in
         ``outline_counts``, so a long EU act does not spend the whole outline on recitals
         and never reach an article. ``outline_kind='article'`` (or 'recital', 'section',

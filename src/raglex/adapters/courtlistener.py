@@ -58,6 +58,7 @@ from ..core.models import DocType, ExtractedVia, Record, Segment, Stub
 
 BASE_URL = "https://www.courtlistener.com/api/rest/v4"
 TOKEN_ENV = "RAGLEX_COURTLISTENER_TOKEN"
+CITATION_METADATA_VERSION = 1
 
 # The free tier's three concurrent rolling windows, as documented. Every one is
 # overridable in settings: a Free Law Project membership (academic, commercial
@@ -322,12 +323,20 @@ class CourtListenerAdapter(BaseAdapter):
         """
         status = item.get("status")
         if status == 300:
-            for cluster in item.get("clusters") or []:
+            clusters = item.get("clusters") or []
+            if equivalent_cluster_rows(clusters):
+                stub = _stub_for_cluster(min(clusters, key=lambda cluster: int(cluster["id"])),
+                                         cited_as=item.get("citation"))
+                if stub:
+                    yield stub
+                return
+            for cluster in clusters:
                 stub = _stub_for_cluster(cluster, cited_as=item.get("citation"))
                 if stub:
                     self.ambiguous_candidates.append({
                         "cluster_id": stub.hints["cluster_id"], "title": stub.title,
                         "url": stub.landing_url,
+                        "lookup_id": f'us-case/cl-{stub.hints["cluster_id"]}',
                     })
         if status != 200:
             return
@@ -373,7 +382,9 @@ class CourtListenerAdapter(BaseAdapter):
                 if not isinstance(feed_total, int):
                     feed_total = None
                 for cluster in page.get("results") or []:
-                    stub = _stub_for_cluster(cluster)
+                    # The filter already establishes the court even if the cluster
+                    # only carries a link to its docket.
+                    stub = _stub_for_cluster({**cluster, "court_id": court})
                     if stub:
                         if feed_total:
                             stub.hints["feed_total"] = feed_total
@@ -410,27 +421,29 @@ class CourtListenerAdapter(BaseAdapter):
         # "117 S. Ct. 905" and "519 U.S. 452" land on the same node. Without this a
         # case held under its U.S. cite leaves every S. Ct. citation of it pending
         # forever, which is exactly the failure the US matcher was built to surface.
-        aliases = [slug for slug in citations if slug != stable_id]
+        # An explicit cluster choice can be one of several claimants to a reporter
+        # citation. Store it separately and leave disputed aliases available for review.
+        aliases = [slug for slug in citations if slug != stable_id] if not self.cluster_ids else []
 
         decided = _as_date(cluster.get("date_filed"))
         case_name = (cluster.get("case_name") or cluster.get("case_name_full")
                      or stub.title or stable_id)
-        court = _court_id(cluster) or stub.court
+        metadata = self.case_citation_metadata(cluster, known_court=stub.court)
+        court = metadata.get("court_code")
 
         extra = {
             "jurisdiction": "us",
-            "court_code": court,
+            **metadata,
             "cluster_id": cluster.get("id"),
             "courtlistener_url": stub.landing_url,
             "citations": [_pretty_citation(c) for c in (cluster.get("citations") or [])] or None,
             "aliases": aliases or None,
-            "precedential_status": cluster.get("precedential_status"),
             "judges": cluster.get("judges") or None,
             # CourtListener's own count of citing opinions — an authority signal that
             # is cheap here and expensive to derive from a partial local corpus.
             "citation_count": cluster.get("citation_count"),
             "opinion_count": len(opinions) or None,
-            "case_name_full": cluster.get("case_name_full") or None,
+            "courtlistener_metadata_version": CITATION_METADATA_VERSION if court else None,
             "date_modified": cluster.get("date_modified"),
             # CourtListener aggregates court-supplied text; authoritative for most
             # purposes but not the court's own publication of record.
@@ -456,6 +469,36 @@ class CourtListenerAdapter(BaseAdapter):
             extracted_via=ExtractedVia.STRUCTURED,
             extra={k: v for k, v in extra.items() if v not in (None, "", [])},
         )
+
+    def case_citation_metadata(self, cluster: dict, *, known_court: str | None = None,
+                               strict: bool = False) -> dict:
+        docket = cluster.get("docket")
+        details = docket if isinstance(docket, dict) else {}
+        court = _court_id(cluster) or known_court
+        number = cluster.get("docket_number") or details.get("docket_number")
+        # A v4 cluster usually links to the docket without including its court.
+        # Only send the token to an API path on the configured origin.
+        if (not court or not number) and isinstance(docket, str) and re.fullmatch(
+            re.escape(self.base_url) + r"/dockets/\d+/?", docket,
+        ):
+            try:
+                details = self._get(docket, {"fields": "court,docket_number"})
+            except (FetchError, RateLimitException):
+                if strict:
+                    raise
+                details = {}
+            court = court or _court_id(details)
+            number = number or details.get("docket_number")
+        reporters = [
+            {"volume": str(cite["volume"]), "reporter": cite["reporter"],
+             "first_page": str(cite["page"]), **({"source_type": cite["type"]} if cite.get("type") is not None else {})}
+            for cite in cluster.get("citations") or [] if _pretty_citation(cite)
+        ]
+        return {key: value for key, value in {
+            "court_code": court, "docket_number": number, "reporter_citations": reporters,
+            "case_name_full": cluster.get("case_name_full"),
+            "precedential_status": cluster.get("precedential_status"),
+        }.items() if value not in (None, "", [])}
 
     def _opinions(self, cluster: dict) -> list[dict]:
         """The cluster's opinions, in precedential order.
@@ -562,6 +605,26 @@ def _stub_for_cluster(cluster: dict, *, cited_as: str | None = None) -> Stub | N
         hints={"cluster": cluster, "cluster_id": str(cluster_id),
                "watermark": cluster.get("date_modified"),
                **({"cited_as": cited_as} if cited_as else {})},
+    )
+
+
+def equivalent_cluster_rows(clusters: list[dict]) -> bool:
+    """Collapse duplicate rows only when they point to the very same opinions."""
+    if len(clusters) < 2:
+        return False
+    first = clusters[0]
+    docket, opinions = first.get("docket"), first.get("sub_opinions")
+    if not isinstance(docket, str) or not opinions or not first.get("date_filed"):
+        return False
+    return all(
+        str(row.get("id", "")).isdigit()
+        and row.get("docket") == docket
+        and row.get("case_name") == first.get("case_name")
+        and row.get("date_filed") == first["date_filed"]
+        and row.get("precedential_status") == first.get("precedential_status")
+        and set(row.get("sub_opinions") or []) == set(opinions)
+        and _citation_slugs(row.get("citations") or []) == _citation_slugs(first.get("citations") or [])
+        for row in clusters
     )
 
 
@@ -703,6 +766,29 @@ def _pretty_citation(cite: dict) -> str | None:
     if volume is None or page is None or not reporter:
         return None
     return f"{volume} {reporter} {page}"
+
+
+def citation_fields(document: dict, meta: dict, court_label: str | None) -> dict:
+    """Source facts for citation drafting, including older imported cases."""
+    reporters = meta.get("reporter_citations") or []
+    if not reporters:
+        for citation in meta.get("citations") or []:
+            if match := _RAW_CITE_RE.fullmatch(citation):
+                reporters.append({
+                    "volume": match["vol"], "reporter": match["rep"].strip(),
+                    "first_page": match["page"],
+                })
+    return {
+        "case_name": document.get("title"),
+        "full_case_name": meta.get("case_name_full"),
+        "reporter_citations": reporters,
+        "court": court_label or document.get("court"),
+        "court_code": document.get("court"),
+        "decision_date": document.get("decision_date"),
+        "docket_number": meta.get("docket_number"),
+        "precedential_status": meta.get("precedential_status"),
+        "source_url": document.get("landing_url"),
+    }
 
 
 def _as_date(value) -> date | None:

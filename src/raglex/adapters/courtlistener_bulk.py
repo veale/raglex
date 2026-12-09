@@ -110,6 +110,7 @@ class CourtListenerBulkAdapter(BaseAdapter):
         # Filled during discover, in dependency order. These are id *sets*, not row
         # stores: the point of streaming is that only the keys stay resident.
         self._docket_courts: dict[str, str] = {}
+        self._docket_numbers: dict[str, str] = {}
         # opinion id → its cluster, so the opinion-to-opinion citation map can be
         # lifted to the cluster level (documents here are clusters, not opinions)
         self._opinion_cluster: dict[str, str] = {}
@@ -191,7 +192,10 @@ class CourtListenerBulkAdapter(BaseAdapter):
         for row in self._rows("dockets"):
             court = (row.get("court_id") or "").strip()
             if court and court in self.courts:
-                self._docket_courts[str(row.get("id"))] = court
+                docket_id = str(row.get("id"))
+                self._docket_courts[docket_id] = court
+                if number := _clean_nullable(row.get("docket_number")):
+                    self._docket_numbers[docket_id] = number
 
     def _scan_clusters(self, since: str | None) -> dict[str, dict]:
         keep: dict[str, dict] = {}
@@ -267,6 +271,11 @@ class CourtListenerBulkAdapter(BaseAdapter):
             "court_code": cluster.get("_court"),
             "cluster_id": stub.hints.get("cluster_id"),
             "citations": [c for c in _bulk_citation_strings(cluster)] or None,
+            "reporter_citations": [
+                {"volume": volume, "reporter": reporter, "first_page": page}
+                for volume, reporter, page in _bulk_citation_parts(cluster)
+            ],
+            "docket_number": self._docket_numbers.get(str(cluster.get("docket_id"))),
             "aliases": aliases or None,
             "precedential_status": _clean_nullable(cluster.get("precedential_status")),
             "judges": _clean_nullable(cluster.get("judges")),
