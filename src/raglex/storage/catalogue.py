@@ -7841,9 +7841,14 @@ class Catalogue:
         return max(cur.rowcount, 0)
 
     def prune_jobs(self, *, keep: int = 200) -> None:
+        # Frequent watch/index jobs can fill the recent window in hours. Keep the
+        # latest backfill outcome for diagnosing a stop and restarting its cursor.
         self.conn.execute(
-            "DELETE FROM jobs WHERE status <> 'running' AND job_id NOT IN "
-            "(SELECT job_id FROM jobs WHERE status <> 'running' ORDER BY started_at DESC LIMIT ?)",
+            "DELETE FROM jobs WHERE status NOT IN ('running','queued') AND job_id NOT IN "
+            "(SELECT job_id FROM jobs WHERE status NOT IN ('running','queued') "
+            "ORDER BY started_at DESC, job_id DESC LIMIT ?) "
+            "AND job_id NOT IN (SELECT job_id FROM jobs WHERE kind='build-document-search' "
+            "AND status NOT IN ('running','queued') ORDER BY started_at DESC, job_id DESC LIMIT 1)",
             (keep,),
         )
         self.conn.commit()

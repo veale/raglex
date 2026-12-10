@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 import shutil
 
 from .document import VERSION
 from .storage import put
 from ..storage.textstore import segment_digest
+
+log = logging.getLogger(__name__)
 
 
 def ordered_sources(facade, sources, jurisdictions):
@@ -34,6 +37,67 @@ def _inventory(cat):
         )
         SELECT source FROM inventory WHERE source IS NOT NULL
     """).fetchall()]
+
+
+_ELIGIBLE = (
+    "d.has_text=1 AND d.search_excluded=0 "
+    "AND (EXISTS(SELECT 1 FROM doc_fts f WHERE f.doc_id=d.stable_id) "
+    "OR EXISTS(SELECT 1 FROM doc_search_index x WHERE x.doc_id=d.stable_id))"
+)
+_CURRENT = (
+    "EXISTS(SELECT 1 FROM doc_search_index x WHERE x.doc_id=d.stable_id "
+    "AND x.payload_hash=d.payload_hash AND x.version=? AND x.body_hash<>'')"
+)
+
+
+class _ProjectionChanged(RuntimeError):
+    pass
+
+
+class _BuildStopped(RuntimeError):
+    def __init__(self, **details):
+        self.details = details
+
+
+def _write_document(cat, ts, source, row, *, keep_running):
+    sid = row['stable_id']
+    for attempt in range(3):
+        keep_running()
+        try:
+            text = ts.get(row['payload_hash'])
+            segments = ts.get_segments(row['payload_hash'])
+            headings = [(row['title'] or sid, 0)]
+            headings.extend((seg.label, seg.char_start) for seg in segments
+                            if seg.label and seg.label != row['title'])
+            with cat._atomic():
+                if not put(cat, sid, text, headings, expected_hash=row['payload_hash'],
+                           expected_segment_hash=segment_digest(segments)):
+                    raise _ProjectionChanged('payload or projection changed')
+                current = cat.conn.execute(
+                    'SELECT title FROM documents WHERE stable_id=?', [sid],
+                ).fetchone()
+                if current['title'] != row['title']:
+                    raise _ProjectionChanged('document title changed while indexing')
+                # A reparse can replace the text without changing its raw hash.
+                if ts.get(row['payload_hash']) != text or ts.get_segments(row['payload_hash']) != segments:
+                    raise _ProjectionChanged('stored projection changed while indexing')
+            return True
+        except Exception as exc:
+            retryable = isinstance(exc, _ProjectionChanged) or getattr(exc, 'sqlstate', None) in {
+                '40001', '40P01', '55P03',
+            }
+            if not retryable or attempt == 2:
+                raise _BuildStopped(error=f'{sid}: {type(exc).__name__}: {exc}') from exc
+            row = cat.conn.execute(
+                f'SELECT d.stable_id,d.payload_hash,d.title FROM documents d '
+                f'WHERE d.source=? AND d.stable_id=? AND {_ELIGIBLE} AND NOT {_CURRENT}',
+                [source, sid, VERSION],
+            ).fetchone()
+            if not row:
+                # The document moved, was withdrawn, or a concurrent writer
+                # already indexed its latest projection.
+                return False
+    return False
 
 
 def build(facade, *, sources=None, jurisdictions=None, min_free_gib=None, after_source='', after_stable_id='',
@@ -64,110 +128,126 @@ def build(facade, *, sources=None, jurisdictions=None, min_free_gib=None, after_
                 event['_checkpoint'] = checkpoint
             on_progress(**event)
 
-    with facade._open() as (cat, _, ts):
-        if cat.backend != 'postgres':
-            return dict(state, error='Document search requires PostgreSQL')
-        progress('selecting document search sources', 'source inventory')
-        targets = ordered_sources(facade, sources or _inventory(cat), jurisdictions)
-        if after_source and after_source not in targets:
-            return dict(state, error='Resume source is absent from the source inventory; start a new walk')
-        start = targets.index(after_source) if after_source else 0
-        for source in targets[start:]:
-            cursor = after_stable_id if source == after_source else ''
-            progress('building document search index', source)
-            while True:
-                if cancel_check and cancel_check():
-                    return dict(state, cancelled=True)
-                if min_free_gib is not None:
-                    free = shutil.disk_usage(facade.config.data_dir).free
-                    if free < min_free_gib * 1024**3:
-                        return dict(state, error=f'Disk reserve reached ({free / 1024**3:.1f} GiB free, '
-                                                 f'{min_free_gib} GiB reserved). Backfill can be resumed.')
-                rows = cat.conn.execute(
-                    'SELECT d.stable_id,d.payload_hash,d.title,'
-                    '(EXISTS(SELECT 1 FROM doc_fts f WHERE f.doc_id=d.stable_id) '
-                    'OR EXISTS(SELECT 1 FROM doc_search_index x WHERE x.doc_id=d.stable_id)) AS indexed,'
-                    '(SELECT x.version FROM doc_search_index x WHERE x.doc_id=d.stable_id '
-                    "AND x.payload_hash=d.payload_hash AND x.body_hash<>'') AS search_version "
-                    'FROM (SELECT stable_id,payload_hash,title FROM documents '
-                    'WHERE source=? AND stable_id>? AND has_text=1 AND search_excluded=0 '
-                    'ORDER BY stable_id LIMIT 250) d ORDER BY stable_id', [source, cursor]).fetchall()
-                if not rows:
-                    break
-                for row in rows:
-                    if cancel_check and cancel_check():
-                        return dict(state, cancelled=True)
-                    if limit is not None and state['examined'] >= limit:
-                        return dict(state, limit_reached=True,
-                                    error='Requested document limit reached; source coverage remains incomplete')
-                    sid = row['stable_id']
-                    if not row['indexed'] or row['search_version'] == VERSION:
-                        state['skipped'] += 1
-                    else:
-                        try:
-                            text = ts.get(row['payload_hash'])
-                            segments = ts.get_segments(row['payload_hash'])
-                            headings = [(row['title'] or sid, 0)]
-                            headings.extend((seg.label, seg.char_start) for seg in segments
-                                            if seg.label and seg.label != row['title'])
-                            with cat._atomic():
-                                if not put(cat, sid, text, headings, expected_hash=row['payload_hash'],
-                                           expected_segment_hash=segment_digest(segments)):
-                                    return dict(state, error=f'{sid}: payload changed; retry from the preserved checkpoint')
-                                # Source projections can be reparsed under the same
-                                # RAW hash. Verify after locking the index row so a
-                                # concurrent publisher cannot certify an older read.
-                                if ts.get(row['payload_hash']) != text or ts.get_segments(row['payload_hash']) != segments:
-                                    raise RuntimeError('Text projection changed while indexing; retry this document')
-                        except Exception as exc:
-                            # Do not advance past an unreadable or failed document;
-                            # a resumed job must retry it, not certify the suffix.
-                            return dict(state, error=f'{sid}: {type(exc).__name__}: {exc}')
-                        state['indexed'] += 1
-                    state['examined'] += 1
-                    cursor = sid
-                    progress('building document search index', sid,
-                             {'source': source, 'after_stable_id': sid})
-            progress('validating document search coverage', source)
-            # This reconciliation belongs in the durable job, never in requests.
-            # It catches writes/renames behind the cursor and proves that a resume
-            # did not overlook an older document or a missing index row.
-            with cat._maintenance_timeout():
-                missing = cat.conn.execute(
-                    'SELECT d.stable_id FROM documents d WHERE d.source=? AND d.has_text=1 '
-                    'AND d.search_excluded=0 '
-                    'AND (EXISTS(SELECT 1 FROM doc_fts f WHERE f.doc_id=d.stable_id) '
-                    'OR EXISTS(SELECT 1 FROM doc_search_index x WHERE x.doc_id=d.stable_id)) '
-                    'AND NOT EXISTS(SELECT 1 FROM doc_search_index x WHERE x.doc_id=d.stable_id '
-                    "AND x.payload_hash=d.payload_hash AND x.version=? AND x.body_hash<>'') LIMIT 1",
-                    [source, VERSION]).fetchone()
-            if missing:
-                progress('validating document search coverage', missing['stable_id'],
-                         {'source': source, 'after_stable_id': ''})
-                return dict(state, error='Source changed behind the cursor; retry from the preserved source-start checkpoint')
-            # A bounded run never reaches here for a partly examined source.
-            cat.conn.execute(
-                'INSERT INTO doc_search_sources(source,version,measured_at) VALUES (?,?,?) '
-                'ON CONFLICT(source) DO UPDATE SET version=excluded.version,measured_at=excluded.measured_at',
-                [source, VERSION, datetime.now(timezone.utc).isoformat()])
+    def keep_running():
+        if cancel_check and cancel_check():
+            raise _BuildStopped(cancelled=True)
+
+    def check_batch():
+        keep_running()
+        if min_free_gib is not None:
+            free = shutil.disk_usage(facade.config.data_dir).free
+            if free < min_free_gib * 1024**3:
+                raise _BuildStopped(error=f'Disk reserve reached ({free / 1024**3:.1f} GiB free, '
+                                          f'{min_free_gib} GiB reserved). Backfill can be resumed.')
+
+    def examine(cat, ts, source, row, *, refresh):
+        keep_running()
+        if limit is not None and state['examined'] >= limit:
+            raise _BuildStopped(limit_reached=True,
+                                error='Requested document limit reached; source coverage remains incomplete')
+        written = refresh and _write_document(cat, ts, source, row, keep_running=keep_running)
+        state['indexed' if written else 'skipped'] += 1
+        state['examined'] += 1
+        return written
+
+    def certify(cat, source):
+        cat.conn.execute(
+            'INSERT INTO doc_search_sources(source,version,measured_at) VALUES (?,?,?) '
+            'ON CONFLICT(source) DO UPDATE SET version=excluded.version,measured_at=excluded.measured_at',
+            [source, VERSION, datetime.now(timezone.utc).isoformat()],
+        )
+        if source != '*' and source not in state['sources_complete']:
             state['sources_complete'].append(source)
-        if not sources:
-            ready = {row['source'] for row in cat.conn.execute(
-                'SELECT source FROM doc_search_sources WHERE version=?', [VERSION]).fetchall()}
-            missing_sources = set(_inventory(cat))-ready
-            pending = cat.conn.execute(
-                'SELECT d.source,x.doc_id FROM doc_search_index x JOIN documents d ON d.stable_id=x.doc_id '
-                f'WHERE x.version<>{VERSION} AND d.search_excluded=0 AND d.has_text=1 LIMIT 1').fetchone()
-            if missing_sources or pending:
-                retry_source = ordered_sources(facade, missing_sources, jurisdictions)[0] if missing_sources else pending['source']
-                progress('validating global document search coverage', retry_source,
-                         {'source': retry_source, 'after_stable_id': ''})
-                return dict(state, error='Global coverage is incomplete; retry from the preserved source checkpoint')
-            cat.conn.execute(
-                'INSERT INTO doc_search_sources(source,version,measured_at) VALUES (?,?,?) '
-                'ON CONFLICT(source) DO UPDATE SET version=excluded.version,measured_at=excluded.measured_at',
-                ['*', VERSION, datetime.now(timezone.utc).isoformat()])
-        progress('analyzing document search index', 'planner statistics')
-        with cat._maintenance_timeout():
-            cat.conn.execute('ANALYZE doc_search_index')
+
+    def reconcile(cat, ts, source, cursor):
+        # Completed forward-pass rows never need to be traversed again merely
+        # because a harvest published fresh entries behind the cursor. Re-query
+        # outstanding work until the same eligibility check can certify the scope.
+        no_progress = 0
+        checkpoint = {'source': source, 'after_stable_id': cursor}
+        progress('reconciling document search coverage', source, checkpoint)
+        while True:
+            check_batch()
+            with cat._maintenance_timeout():
+                rows = cat.conn.execute(
+                    f'SELECT d.stable_id,d.payload_hash,d.title FROM documents d '
+                    f'WHERE d.source=? AND {_ELIGIBLE} AND NOT {_CURRENT} '
+                    'ORDER BY d.stable_id LIMIT 250',
+                    [source, VERSION],
+                ).fetchall()
+            if not rows:
+                certify(cat, source)
+                return
+            indexed_before = state['indexed']
+            for row in rows:
+                if examine(cat, ts, source, row, refresh=True):
+                    state['reconciled'] += 1
+                # The forward cursor is safe to keep. Completed repairs are
+                # durable and the next reconciliation reselects only gaps.
+                progress('reconciling document search coverage', row['stable_id'], checkpoint)
+            no_progress = no_progress + 1 if indexed_before == state['indexed'] else 0
+            if no_progress >= 3:
+                raise _BuildStopped(error=f'{source}: coverage reconciliation made no progress')
+
+    def walk(cat, ts, source, cursor):
+        progress('building document search index', source)
+        while True:
+            check_batch()
+            rows = cat.conn.execute(
+                f'SELECT d.stable_id,d.payload_hash,d.title,({_ELIGIBLE}) AS indexed,'
+                f'{_CURRENT} AS current FROM (SELECT stable_id,payload_hash,title,has_text,search_excluded '
+                'FROM documents WHERE source=? AND stable_id>? AND has_text=1 AND search_excluded=0 '
+                'ORDER BY stable_id LIMIT 250) d ORDER BY stable_id',
+                [VERSION, source, cursor],
+            ).fetchall()
+            if not rows:
+                break
+            for row in rows:
+                examine(cat, ts, source, row, refresh=row['indexed'] and not row['current'])
+                cursor = row['stable_id']
+                progress('building document search index', cursor,
+                         {'source': source, 'after_stable_id': cursor})
+        reconcile(cat, ts, source, cursor)
+
+    state['reconciled'] = 0
+    try:
+        with facade._open() as (cat, _, ts):
+            if cat.backend != 'postgres':
+                return dict(state, error='Document search requires PostgreSQL')
+            progress('selecting document search sources', 'source inventory')
+            targets = ordered_sources(facade, sources or _inventory(cat), jurisdictions)
+            if after_source and after_source not in targets:
+                return dict(state, error='Resume source is absent from the source inventory; start a new walk')
+            start = targets.index(after_source) if after_source else 0
+            for source in targets[start:]:
+                walk(cat, ts, source, after_stable_id if source == after_source else '')
+            if not sources:
+                while True:
+                    check_batch()
+                    progress('validating global document search coverage', 'source inventory')
+                    ready = {row['source'] for row in cat.conn.execute(
+                        'SELECT source FROM doc_search_sources WHERE version=?', [VERSION]).fetchall()}
+                    missing = set(_inventory(cat)) - ready
+                    pending = {row['source'] for row in cat.conn.execute(
+                        'SELECT DISTINCT d.source FROM doc_search_index x JOIN documents d '
+                        f'ON d.stable_id=x.doc_id WHERE x.version<>{VERSION} '
+                        'AND d.search_excluded=0 AND d.has_text=1').fetchall()}
+                    if not missing and not pending:
+                        certify(cat, '*')
+                        break
+                    for source in ordered_sources(facade, missing | pending, jurisdictions):
+                        # A source that appeared (or was not reached on resume)
+                        # needs a full walk. Previously certified sources just
+                        # need to catch up on stale entries.
+                        if source in missing:
+                            walk(cat, ts, source, '')
+                        else:
+                            reconcile(cat, ts, source, '')
+            progress('analyzing document search index', 'planner statistics')
+            with cat._maintenance_timeout():
+                cat.conn.execute('ANALYZE doc_search_index')
+    except _BuildStopped as exc:
+        if error := exc.details.get('error'):
+            log.warning('Document search build stopped: %s', error)
+        return dict(state, **exc.details)
     return dict(state, complete=True)

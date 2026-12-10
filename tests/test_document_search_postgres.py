@@ -431,6 +431,84 @@ def test_unreadable_backfill_does_not_checkpoint_past_failure(indexed):
     assert not cat.conn.execute('SELECT * FROM doc_search_sources').fetchall()
 
 
+def test_backfill_repairs_documents_published_behind_its_cursor(indexed):
+    from raglex.fulltext.build_documents import build
+
+    cat, ts, add = indexed
+    add('z-existing', 'duty of care')
+    cat.conn.execute('DELETE FROM doc_search_index')
+    cat.conn.execute('DELETE FROM doc_search_sources')
+
+    @contextmanager
+    def opened():
+        yield cat, None, ts
+
+    events = []
+    added = False
+
+    def progress(**event):
+        nonlocal added
+        events.append(event)
+        if not added and event.get('_checkpoint', {}).get('after_stable_id') == 'z-existing':
+            added = True
+            add('a-late', 'duty of care')
+
+    result = build(SimpleNamespace(_open=opened), sources=['test'], on_progress=progress)
+    assert result['complete'] and result['indexed'] == 2 and result['reconciled'] == 1
+    assert [event['_checkpoint']['after_stable_id'] for event in events if '_checkpoint' in event] == [
+        'z-existing', 'z-existing', 'z-existing',
+    ]
+    assert ids(cat, ts, '"duty of care"', filters={'source': ['test']}) == {'a-late', 'z-existing'}
+
+
+def test_global_backfill_reconciles_source_dirtied_while_building_another(indexed):
+    from raglex.fulltext.build_documents import build
+
+    cat, ts, add = indexed
+    ph = add('a', 'duty of care', source='a-source')
+    add('b', 'separate text', source='b-source')
+    cat.conn.execute('DELETE FROM doc_search_index')
+    cat.conn.execute('DELETE FROM doc_search_sources')
+
+    @contextmanager
+    def opened():
+        yield cat, None, ts
+
+    def progress(**event):
+        if event.get('stage') == 'building document search index' and event['item'] == 'b-source':
+            ts.put(ph, 'new wording')
+
+    result = build(SimpleNamespace(_open=opened), on_progress=progress)
+    assert result['complete'] and result['reconciled'] == 1
+    assert ids(cat, ts, '"new wording"') == {'a'}
+
+
+def test_backfill_retries_a_concurrent_projection_change(indexed, monkeypatch):
+    from raglex.fulltext import build_documents
+
+    cat, ts, add = indexed
+    add('a', 'duty of care')
+    cat.conn.execute('DELETE FROM doc_search_index')
+    cat.conn.execute('DELETE FROM doc_search_sources')
+    put = build_documents.put
+    attempts = []
+
+    def race_once(cat, sid, *args, **kwargs):
+        attempts.append(sid)
+        if len(attempts) == 1:
+            return False
+        return put(cat, sid, *args, **kwargs)
+
+    @contextmanager
+    def opened():
+        yield cat, None, ts
+
+    monkeypatch.setattr(build_documents, 'put', race_once)
+    result = build_documents.build(SimpleNamespace(_open=opened), sources=['test'])
+    assert result['complete'] and result['indexed'] == 1
+    assert attempts == ['a', 'a']
+
+
 def test_universal_scope_is_walked_and_a_resume_cursor_cannot_certify_unexamined_sources(indexed):
     from raglex.fulltext.build_documents import build
     cat, ts, add = indexed

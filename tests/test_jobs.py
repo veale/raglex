@@ -618,3 +618,21 @@ def test_returned_source_errors_are_not_successful_jobs(monkeypatch):
         job=mgr.get(jid)
         assert job['status']==('done' if index==3 else 'error')
         assert job['result']==result
+
+
+def test_pruning_preserves_latest_backfill_stop_and_queued_work():
+    f = _facade()
+    with f._open() as (cat, _, __):
+        cat.create_job("backfill", "build-document-search", "build", {},
+                       checkpoint={"source": "uk-caselaw", "after_stable_id": "example"})
+        cat.finish_job("backfill", "error", {"error": "Source changed behind cursor"})
+        cat.create_job("queued", "build-fts", "queued", {}, status="queued")
+        for i in range(3):
+            job_id = f"watch-{i}"
+            cat.create_job(job_id, "run-watch", "watch", {})
+            cat.finish_job(job_id, "done", {})
+        cat.prune_jobs(keep=1)
+        assert cat.get_job("backfill")["status"] == "error"
+        assert "uk-caselaw" in cat.get_job("backfill")["checkpoint_json"]
+        assert cat.get_job("queued")["status"] == "queued"
+        assert cat.get_job("watch-0") is None
