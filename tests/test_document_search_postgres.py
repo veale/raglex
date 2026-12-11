@@ -509,6 +509,30 @@ def test_backfill_retries_a_concurrent_projection_change(indexed, monkeypatch):
     assert attempts == ['a', 'a']
 
 
+def test_backfill_and_search_preserve_fingerprinted_line_endings(indexed):
+    from raglex.fulltext.build_documents import build
+
+    cat, ts, add = indexed
+    body = 'Introduction\r\nduty of care'
+    payload = add('a', body)
+    cat.conn.execute('DELETE FROM doc_search_index')
+    cat.conn.execute('DELETE FROM doc_search_sources')
+
+    @contextmanager
+    def opened():
+        yield cat, None, ts
+
+    result = build(SimpleNamespace(_open=opened), sources=['test'])
+    assert result['complete'] and result['indexed'] == 1
+    filters = {'source': ['test']}
+    assert ids(cat, ts, '"duty of care"', filters=filters) == {'a'}
+
+    # Simulate a row written by the old backfill before the source was stamped.
+    old_hash = hashlib.sha256(ts.get(payload).encode()).hexdigest()
+    cat.conn.execute('UPDATE doc_search_index SET body_hash=? WHERE doc_id=?', [old_hash, 'a'])
+    assert ids(cat, ts, '"duty of care"', filters=filters) == {'a'}
+
+
 def test_universal_scope_is_walked_and_a_resume_cursor_cannot_certify_unexamined_sources(indexed):
     from raglex.fulltext.build_documents import build
     cat, ts, add = indexed

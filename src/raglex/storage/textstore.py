@@ -162,8 +162,9 @@ class TextStore:
             self.on_write(payload_hash, digest)
         return dest
 
-    def get(self, payload_hash: str) -> str:
-        return self.path_for(payload_hash).read_text(encoding="utf-8")
+    def get(self, payload_hash: str, *, preserve_newlines: bool = False) -> str:
+        with self.path_for(payload_hash).open(encoding="utf-8", newline="" if preserve_newlines else None) as stream:
+            return stream.read()
 
     def exists(self, payload_hash: str) -> bool:
         return self.locate(payload_hash) is not None

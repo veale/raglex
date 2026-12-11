@@ -16995,7 +16995,7 @@ class Facade:
             if doc is None or not doc["payload_hash"] or doc["search_excluded"]:
                 continue
             try:
-                text = ts.get(doc["payload_hash"])
+                text = ts.get(doc["payload_hash"], preserve_newlines=True)
                 segments = ts.get_segments(doc["payload_hash"])
             except (OSError, TypeError):
                 out["unreadable"] += 1
@@ -17036,7 +17036,7 @@ class Facade:
                     _progress(on_progress, stage="repairing full-text phrase positions",
                               done=n, total=len(rows), item=row["stable_id"])
                 try:
-                    text = ts.get(row["payload_hash"])
+                    text = ts.get(row["payload_hash"], preserve_newlines=True)
                     segments = ts.get_segments(row['payload_hash'])
                 except (OSError, TypeError):
                     st["unreadable"] += 1

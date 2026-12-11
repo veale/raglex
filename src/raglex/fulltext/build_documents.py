@@ -64,7 +64,9 @@ def _write_document(cat, ts, source, row, *, keep_running):
     for attempt in range(3):
         keep_running()
         try:
-            text = ts.get(row['payload_hash'])
+            # Writer fingerprints and segment offsets refer to the stored text,
+            # including any carriage returns from the source.
+            text = ts.get(row['payload_hash'], preserve_newlines=True)
             segments = ts.get_segments(row['payload_hash'])
             headings = [(row['title'] or sid, 0)]
             headings.extend((seg.label, seg.char_start) for seg in segments
@@ -79,7 +81,8 @@ def _write_document(cat, ts, source, row, *, keep_running):
                 if current['title'] != row['title']:
                     raise _ProjectionChanged('document title changed while indexing')
                 # A reparse can replace the text without changing its raw hash.
-                if ts.get(row['payload_hash']) != text or ts.get_segments(row['payload_hash']) != segments:
+                if (ts.get(row['payload_hash'], preserve_newlines=True) != text
+                        or ts.get_segments(row['payload_hash']) != segments):
                     raise _ProjectionChanged('stored projection changed while indexing')
             return True
         except Exception as exc:

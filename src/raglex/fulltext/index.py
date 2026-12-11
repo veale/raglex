@@ -465,7 +465,7 @@ def build(cat, ts, *, sources: list[str] | None = None, limit: int | None = 1_00
                     st["unreadable"] += 1
                     continue
                 try:
-                    text = ts.get(row["payload_hash"])
+                    text = ts.get(row["payload_hash"], preserve_newlines=True)
                     segments = ts.get_segments(row["payload_hash"])
                 except OSError:
                     st["unreadable"] += 1

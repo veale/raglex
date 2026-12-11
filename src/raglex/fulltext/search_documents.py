@@ -11,6 +11,19 @@ from . import storage
 from .query import And, Near, Not, Or, Phrase, Term, _WORD_CHARS, parse, to_tsquery
 
 
+def _verified_text(ts, payload_hash, body_hash):
+    text = ts.get(payload_hash, preserve_newlines=True)
+    if hashlib.sha256(text.encode('utf-8')).hexdigest() == body_hash:
+        return text
+    # Older backfills read files with universal newlines. Keep their existing
+    # offsets and evidence valid until those documents are indexed again.
+    if '\r' in text:
+        text = text.replace('\r\n', '\n').replace('\r', '\n')
+        if hashlib.sha256(text.encode('utf-8')).hexdigest() == body_hash:
+            return text
+    return None
+
+
 def rank_confirmed(cat, ids, parsed, *, timeout_ms):
     """Preserve legacy cover-density relevance, reading only confirmed documents.
 
@@ -109,10 +122,10 @@ def search(cat, ts, query, *, filters=None, exact=True, limit=25, offset=0,
                 text = ''
                 if requires_text:
                     try:
-                        text = ts.get(row['payload_hash'])
+                        text = _verified_text(ts, row['payload_hash'], row['body_hash'])
                     except (OSError, KeyError) as exc:
                         raise FtsQueryError('Candidate source text is unavailable; no complete result is available.') from exc
-                    if hashlib.sha256(text.encode('utf-8')).hexdigest() != row['body_hash']:
+                    if text is None:
                         raise FtsQueryError('Source text projection changed; refresh the document search index. '
                                             'No complete result is available.')
                 streams = [text]+[label for label, _ in headings]
@@ -146,10 +159,10 @@ def search(cat, ts, query, *, filters=None, exact=True, limit=25, offset=0,
                     fragment = heading[0]
                 else:
                     try:
-                        text = ts.get(ph)
+                        text = _verified_text(ts, ph, body_hash)
                     except (OSError, KeyError) as exc:
                         raise FtsQueryError('Result text is unavailable; no complete result is available.') from exc
-                    if hashlib.sha256(text.encode('utf-8')).hexdigest() != body_hash:
+                    if text is None:
                         raise FtsQueryError('Result text projection changed; refresh the document search index.')
                     if at is None:
                         at = _first_term_at(text, parsed)
