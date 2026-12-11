@@ -19,7 +19,8 @@ Auth is **opt-in**: with no password, IP list or API token configured the API is
 local/dev/test setups keep working untouched. Configure any of them and the surface closes.
 
 Sessions are a compact HMAC-signed cookie (no server-side session table, no extra deps);
-``RAGLEX_API_TOKEN`` still works as an admin bearer token for programmatic clients. CSRF on
+``RAGLEX_API_TOKEN`` still works as an admin bearer token for programmatic clients, and
+``RAGLEX_READER_API_TOKEN`` as a read-only one. CSRF on
 cookie-authenticated writes is a session-bound double-submit token (``SameSite=Lax`` already
 blocks cross-site cookie-bearing POSTs; the token closes the residual gap).
 """
@@ -182,7 +183,27 @@ def auth_enabled() -> bool:
         passwords_enabled(),
         ip_gating_enabled(),
         _env("RAGLEX_API_TOKEN"),
+        _env("RAGLEX_READER_API_TOKEN"),
     ))
+
+
+def role_for_api_token(supplied: str) -> Optional[str]:
+    """"admin" | "reader" | None for a static bearer token.
+
+    ``RAGLEX_API_TOKEN`` is admin (programmatic back-compat); ``RAGLEX_READER_API_TOKEN``
+    is a key that can be handed to someone who should read the corpus but never change
+    it. Admin is checked first so a token configured as both is never demoted. Shared by
+    the REST middleware and the MCP endpoint, so the two cannot disagree on what a key
+    is worth."""
+    if not supplied:
+        return None
+    admin = _env("RAGLEX_API_TOKEN")
+    if admin and hmac.compare_digest(supplied, admin):
+        return ADMIN
+    reader = _env("RAGLEX_READER_API_TOKEN")
+    if reader and hmac.compare_digest(supplied, reader):
+        return READER
+    return None
 
 
 def _hash_password(password: str, salt: bytes) -> bytes:
@@ -384,14 +405,14 @@ def resolve_principal(request: Request, secret: bytes) -> Principal:
     reader-IP session)."""
     best = Principal(role=ANON, method="anon")
 
-    # bearer / API token → admin (programmatic back-compat)
-    api_token = _env("RAGLEX_API_TOKEN")
-    if api_token:
-        header = request.headers.get("authorization", "")
-        supplied = header[7:] if header.lower().startswith("bearer ") else \
-            request.headers.get("x-api-key", "")
-        if supplied and hmac.compare_digest(supplied, api_token):
-            best = Principal(role=ADMIN, method="token", sub="api-token")
+    # bearer / API token → admin (RAGLEX_API_TOKEN) or reader (RAGLEX_READER_API_TOKEN)
+    header = request.headers.get("authorization", "")
+    supplied = header[7:] if header.lower().startswith("bearer ") else \
+        request.headers.get("x-api-key", "")
+    token_role = role_for_api_token(supplied)
+    if token_role is not None:
+        best = Principal(role=token_role, method="token",
+                         sub="api-token" if token_role == ADMIN else "reader-api-token")
 
     # signed session cookie
     cookie = request.cookies.get(_SESSION_COOKIE, "")

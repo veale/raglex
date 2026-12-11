@@ -75,7 +75,14 @@ def _role_for(password: str) -> Optional[str]:
     mcp_only = os.environ.get("RAGLEX_MCP_PASSWORD")
     if mcp_only and hmac.compare_digest(password, mcp_only):
         return "admin"
-    return role_for_password(password)
+    role = role_for_password(password)
+    if role is not None:
+        return role
+    # The reader API key is accepted here too, so the key handed to someone can be typed
+    # into claude.ai's connector sign-in (which has no header field) as well as sent as a
+    # bearer header. Reader only: the admin RAGLEX_API_TOKEN is not a consent credential.
+    from .auth import READER, role_for_api_token
+    return READER if role_for_api_token(password) == READER else None
 
 
 def public_base_url() -> Optional[str]:
@@ -234,7 +241,18 @@ def build_provider(facade):
         # -- access-token verification (Resource Server) ----------------------
         async def load_access_token(self, token: str) -> Optional[AccessToken]:
             p = _unsign(secret, token)
-            if p is None or p.get("t") != "access" or token in self._revoked:
+            if p is None:
+                # Not one of our OAuth tokens: a static reader API key also opens the
+                # endpoint, for clients that send a fixed bearer header instead of doing
+                # the OAuth dance. Read scope only — the admin RAGLEX_API_TOKEN is
+                # deliberately NOT accepted here, so a pasted key can never reach
+                # maintenance(); admin over MCP still goes through the consent page.
+                from .auth import READER, role_for_api_token
+                if role_for_api_token(token) == READER:
+                    return AccessToken(token=token, client_id="reader-api-token",
+                                       scopes=[SCOPE_READ], expires_at=None, resource=None)
+                return None
+            if p.get("t") != "access" or token in self._revoked:
                 return None
             return AccessToken(token=token, client_id=p.get("client_id", ""),
                                scopes=p.get("scopes", []), expires_at=p.get("exp"),

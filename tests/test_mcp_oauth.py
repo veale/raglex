@@ -110,3 +110,58 @@ def test_pkce_mismatch_rejected(client):
 
 def test_garbage_token_rejected(client):
     assert client.get("/mcp/", headers={"Authorization": "Bearer garbage"}).status_code == 401
+
+
+_INIT = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": {"name": "t", "version": "1"}}}
+# Host must be one the transport guard trusts (RAGLEX_PUBLIC_URL is http://localhost).
+_MCP_HDRS = {"Accept": "application/json, text/event-stream", "Host": "localhost"}
+
+
+def test_reader_api_token_opens_mcp_read_only(client, monkeypatch):
+    monkeypatch.setenv("RAGLEX_READER_API_TOKEN", "read-tok")
+    hdr = {**_MCP_HDRS, "Authorization": "Bearer read-tok"}
+    assert client.post("/mcp/", json=_INIT, headers=hdr).status_code == 200
+    r = client.post("/mcp/", headers=hdr, json={
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "maintenance", "arguments": {"op": "set_setting"}}})
+    assert r.status_code == 200
+    # Refused by _require_admin (the SDK reports it as a generic tool error).
+    assert '"isError":true' in r.text
+    # report_feedback is not a corpus change: a reader key must be able to file one.
+    r = client.post("/mcp/", headers=hdr, json={
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "report_feedback", "arguments": {"message": "pinpoint wrong"}}})
+    assert r.status_code == 200
+    assert '"isError":true' not in r.text, r.text
+
+
+def test_admin_api_token_is_not_an_mcp_credential(client, monkeypatch):
+    # A pasted key must never reach maintenance(); admin over MCP goes through consent.
+    monkeypatch.setenv("RAGLEX_API_TOKEN", "admin-tok")
+    hdr = {**_MCP_HDRS, "Authorization": "Bearer admin-tok"}
+    assert client.post("/mcp/", json=_INIT, headers=hdr).status_code == 401
+
+
+def test_reader_api_token_is_accepted_at_consent_as_reader(client, monkeypatch):
+    # claude.ai's connector has no header field, so the key must work as a sign-in too.
+    monkeypatch.setenv("RAGLEX_READER_API_TOKEN", "read-tok")
+    monkeypatch.setenv("RAGLEX_API_TOKEN", "admin-tok")
+    cid = _register(client)
+    verifier, challenge = _pkce()
+    # the admin API token is NOT a consent credential
+    req = _authorize_req(client, cid, challenge, "a")
+    assert client.post("/mcp-oauth/consent", data={"req": req, "password": "admin-tok"},
+                       follow_redirects=False).status_code == 401
+    req = _authorize_req(client, cid, challenge, "r")
+    r = client.post("/mcp-oauth/consent", data={"req": req, "password": "read-tok"},
+                    follow_redirects=False)
+    assert r.status_code == 302
+    code = up.parse_qs(up.urlparse(r.headers["location"]).query)["code"][0]
+    tok = client.post("/mcp/token", data={
+        "grant_type": "authorization_code", "code": code,
+        "redirect_uri": "http://localhost:9999/callback", "client_id": cid,
+        "code_verifier": verifier}).json()
+    assert "raglex:admin" not in tok.get("scope", "")
+    assert "raglex:read" in tok.get("scope", "")

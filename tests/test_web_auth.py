@@ -125,6 +125,33 @@ def test_api_token_is_admin_bearer(build):
     assert c.post("/link", json={}, headers=hdr).status_code != 403
 
 
+def test_reader_api_token_is_read_only_bearer(build):
+    c = build(RAGLEX_ADMIN_PASSWORD="admin-pw", RAGLEX_READER_API_TOKEN="read-tok")
+    assert c.get("/stats").status_code == 401
+    for hdr in ({"Authorization": "Bearer read-tok"}, {"X-API-Key": "read-tok"}):
+        assert c.get("/stats", headers=hdr).status_code == 200
+        # a reader key must not reach admin reads or corpus writes
+        assert c.get("/settings", headers=hdr).status_code == 403
+        assert c.post("/link", json={}, headers=hdr).status_code == 403
+    assert c.get("/stats", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    # ...but a reader key-holder can still file feedback (on the reader write allow-list)
+    r = c.post("/feedback", json={"kind": "bug", "message": "x"},
+               headers={"Authorization": "Bearer read-tok"})
+    assert r.status_code == 200, r.text
+
+
+def test_reader_api_token_alone_closes_the_api(build):
+    # Setting only a reader key must not leave the API open to anonymous callers.
+    c = build(RAGLEX_READER_API_TOKEN="read-tok")
+    assert c.get("/stats").status_code == 401
+    assert c.get("/stats", headers={"Authorization": "Bearer read-tok"}).status_code == 200
+
+
+def test_admin_token_wins_when_both_keys_match(build):
+    c = build(RAGLEX_API_TOKEN="same", RAGLEX_READER_API_TOKEN="same")
+    assert c.get("/settings", headers={"Authorization": "Bearer same"}).status_code == 200
+
+
 def test_admin_ip_whitelist_elevates(build):
     c = build(RAGLEX_ADMIN_PASSWORD="admin-pw", RAGLEX_ADMIN_IPS="9.9.9.9",
               RAGLEX_TRUST_FORWARDED="1")

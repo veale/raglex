@@ -232,8 +232,12 @@ KNOWN_SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("RAGLEX_READER_PASSWORD", "Reader password", True, "Security",
                 "optional second credential for view-only (read-only) access; blank = no reader login"),
     SettingSpec("RAGLEX_API_TOKEN", "API bearer token", True, "Security",
-                "blank = open. Set it and the REST API + MCP endpoint both require it "
-                "(Authorization: Bearer …); also works as an admin token for scripts"),
+                "blank = open. Set it and the REST API requires a credential "
+                "(Authorization: Bearer …); this token is ADMIN — for your own scripts only"),
+    SettingSpec("RAGLEX_READER_API_TOKEN", "Reader API key", True, "Security",
+                "read-only bearer key to hand out (Authorization: Bearer … or X-API-Key). "
+                "Works on the REST API and on the MCP endpoint, never for maintenance(); "
+                "blank = none"),
     SettingSpec("RAGLEX_ADMIN_IPS", "Admin IP allow-list", False, "Security",
                 "comma-separated IPs/CIDRs granted admin without a password (e.g. 100.64.0.0/10 "
                 "for your Tailnet, 192.168.1.0/24); blank = none"),
