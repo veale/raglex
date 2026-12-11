@@ -37,6 +37,14 @@ CREATE TABLE IF NOT EXISTS doc_search_projections (
     body_hash TEXT,
     segment_hash TEXT
 );
+CREATE TABLE IF NOT EXISTS doc_search_build_failures (
+    doc_id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    error TEXT NOT NULL,
+    failed_at TEXT NOT NULL,
+    deferred_by TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS doc_search_build_failures_source_idx ON doc_search_build_failures(source);
 """
 
 

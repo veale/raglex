@@ -413,22 +413,38 @@ def test_cancelled_backfill_resumes_without_certifying_a_partial_source(indexed)
     assert ids(cat, ts, '"duty of care"', filters={'source': ['test']}) == {'a', 'b', 'c'}
 
 
-def test_unreadable_backfill_does_not_checkpoint_past_failure(indexed):
+def test_backfill_records_unreadable_documents_and_continues_to_later_sources(indexed, caplog):
     from raglex.fulltext.build_documents import build
     cat, ts, add = indexed
-    ph = add('a', 'duty of care')
+    ph = add('a', 'lost text', source='first')
+    add('b', 'duty of care', source='first')
+    add('c', 'duty of care', source='second')
     cat.conn.execute('DELETE FROM doc_search_index')
     cat.conn.execute('DELETE FROM doc_search_sources')
     ts.path_for(ph).unlink()
+
     @contextmanager
     def opened():
         yield cat, None, ts
+
+    facade = SimpleNamespace(_open=opened)
     events = []
-    result = build(SimpleNamespace(_open=opened), sources=['test'],
-                   on_progress=lambda **event: events.append(event))
+    result = build(facade, on_progress=lambda **event: events.append(event))
     assert result['error'] and not result['complete']
-    assert not any('_checkpoint' in event for event in events)
-    assert not cat.conn.execute('SELECT * FROM doc_search_sources').fetchall()
+    assert result['indexed'] == 2 and result['failures_by_source'] == {'first': 1}
+    assert result['failures_pending'] == 1 and result['failure_examples'][0]['doc_id'] == 'a'
+    assert {row['source'] for row in cat.conn.execute('SELECT source FROM doc_search_sources').fetchall()} == {'second'}
+    failure = cat.conn.execute('SELECT doc_id,error FROM doc_search_build_failures').fetchone()
+    assert failure['doc_id'] == 'a' and 'FileNotFoundError' in failure['error']
+    assert 'deferred a (first)' in caplog.text
+    checkpoint = [event['_checkpoint'] for event in events if '_checkpoint' in event][-1]
+    assert checkpoint == {'source': 'second', 'after_stable_id': 'c'}
+
+    ts.put(ph, 'lost text')
+    resumed = build(facade, after_source=checkpoint['source'], after_stable_id=checkpoint['after_stable_id'])
+    assert resumed['complete'] and resumed['indexed'] == 1
+    assert not cat.conn.execute('SELECT 1 FROM doc_search_build_failures').fetchone()
+    assert ids(cat, ts, '"lost text"') == {'a'}
 
 
 def test_backfill_repairs_documents_published_behind_its_cursor(indexed):

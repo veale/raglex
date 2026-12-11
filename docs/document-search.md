@@ -66,10 +66,17 @@ when the app data directory and PostgreSQL share a volume. The job checks that
 volume between batches and preserves its checkpoint if the reserve is reached.
 A supplied positive `limit` is useful for
 bounded validation but cannot certify a partial source. Cancelled or failed jobs
-resume by source and stable ID, advancing only after durable work. During the
-coverage check the job repairs missing or stale rows published behind its cursor
-and rechecks coverage before certifying the source. Global reconciliation also
-revisits sources that changed after their first pass. Job-history cleanup retains
+resume by source and stable ID, advancing only after indexing the document or
+recording its failure. During the coverage check the job retries missing or stale
+rows behind its cursor before certifying the source. Unreadable documents and
+persistent projection conflicts leave the source and global index uncertified,
+while the job continues through other documents and sources. The job reports its
+outstanding failure count and examples. The full worklist persists independently
+of job history in `doc_search_build_failures` with `doc_id`, `source`, `error` and
+`failed_at`. After repairing a document, restart the job or run a source-scoped
+build to retry the work. Reconciliation removes the entry once the document is
+current or no longer eligible. Global reconciliation also revisits sources that
+changed after their first pass. Job-history cleanup retains
 the latest completed or stopped document backfill and its checkpoint. The universe is
 search-eligible documents with a legacy body index or an existing document index;
 this build does not certify ingestion or extraction completeness.

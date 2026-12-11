@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import logging
 import shutil
+from uuid import uuid4
 
 from .document import VERSION
 from .storage import put
@@ -90,7 +91,7 @@ def _write_document(cat, ts, source, row, *, keep_running):
                 '40001', '40P01', '55P03',
             }
             if not retryable or attempt == 2:
-                raise _BuildStopped(error=f'{sid}: {type(exc).__name__}: {exc}') from exc
+                raise
             row = cat.conn.execute(
                 f'SELECT d.stable_id,d.payload_hash,d.title FROM documents d '
                 f'WHERE d.source=? AND d.stable_id=? AND {_ELIGIBLE} AND NOT {_CURRENT}',
@@ -118,7 +119,9 @@ def build(facade, *, sources=None, jurisdictions=None, min_free_gib=None, after_
         if not isinstance(sources, list) or not sources or any(not isinstance(s, str) or not s.strip() for s in sources):
             raise ValueError('sources must be a non-empty list or None')
         sources = None if '*' in sources else sorted(set(sources))
-    state = dict(examined=0, indexed=0, skipped=0, sources_complete=[], complete=False)
+    state = dict(examined=0, indexed=0, skipped=0, deferred_attempts=0, sources_complete=[], complete=False)
+    blocked_sources = {}
+    attempt_id = uuid4().hex
     phase = ['', 0]
 
     def progress(stage, item, checkpoint=None):
@@ -143,12 +146,31 @@ def build(facade, *, sources=None, jurisdictions=None, min_free_gib=None, after_
                 raise _BuildStopped(error=f'Disk reserve reached ({free / 1024**3:.1f} GiB free, '
                                           f'{min_free_gib} GiB reserved). Backfill can be resumed.')
 
-    def examine(cat, ts, source, row, *, refresh):
+    def examine(cat, ts, source, row, *, refresh, reconciling=False):
         keep_running()
         if limit is not None and state['examined'] >= limit:
             raise _BuildStopped(limit_reached=True,
                                 error='Requested document limit reached; source coverage remains incomplete')
-        written = refresh and _write_document(cat, ts, source, row, keep_running=keep_running)
+        try:
+            written = refresh and _write_document(cat, ts, source, row, keep_running=keep_running)
+        except Exception as exc:
+            data_error = getattr(exc, 'sqlstate', None) in {'22021', '22P05', '54000'}
+            if not isinstance(exc, (FileNotFoundError, UnicodeError, _ProjectionChanged)) and not data_error:
+                raise
+            sid = row['stable_id']
+            error = f'{type(exc).__name__}: {exc}'.replace('\x00', '\\x00')
+            with cat._atomic():
+                cat.conn.execute(
+                    'INSERT INTO doc_search_build_failures(doc_id,source,error,failed_at,deferred_by) VALUES (?,?,?,?,?) '
+                    'ON CONFLICT(doc_id) DO UPDATE SET source=excluded.source,error=excluded.error,'
+                    'failed_at=excluded.failed_at,deferred_by=excluded.deferred_by',
+                    [sid, source, error, datetime.now(timezone.utc).isoformat(), attempt_id if reconciling else ''],
+                )
+                cat.conn.execute("DELETE FROM doc_search_sources WHERE source IN (?, '*')", [source])
+            log.warning('Document search backfill deferred %s (%s): %s', sid, source, error)
+            state['deferred_attempts'] += 1
+            state['examined'] += 1
+            return False
         state['indexed' if written else 'skipped'] += 1
         state['examined'] += 1
         return written
@@ -166,8 +188,9 @@ def build(facade, *, sources=None, jurisdictions=None, min_free_gib=None, after_
         # Completed forward-pass rows never need to be traversed again merely
         # because a harvest published fresh entries behind the cursor. Re-query
         # outstanding work until the same eligibility check can certify the scope.
-        no_progress = 0
         checkpoint = {'source': source, 'after_stable_id': cursor}
+        previous_batch = ()
+        repeats = 0
         progress('reconciling document search coverage', source, checkpoint)
         while True:
             check_batch()
@@ -175,22 +198,39 @@ def build(facade, *, sources=None, jurisdictions=None, min_free_gib=None, after_
                 rows = cat.conn.execute(
                     f'SELECT d.stable_id,d.payload_hash,d.title FROM documents d '
                     f'WHERE d.source=? AND {_ELIGIBLE} AND NOT {_CURRENT} '
+                    'AND NOT EXISTS(SELECT 1 FROM doc_search_build_failures f '
+                    'WHERE f.doc_id=d.stable_id AND f.deferred_by=?) '
                     'ORDER BY d.stable_id LIMIT 250',
-                    [source, VERSION],
+                    [source, VERSION, attempt_id],
                 ).fetchall()
             if not rows:
-                certify(cat, source)
+                # A restored, withdrawn or moved document no longer has an
+                # outstanding failure in this source.
+                with cat._maintenance_timeout():
+                    cat.conn.execute(
+                        'DELETE FROM doc_search_build_failures f WHERE f.source=? AND NOT EXISTS('
+                        f'SELECT 1 FROM documents d WHERE d.stable_id=f.doc_id AND d.source=f.source '
+                        f'AND {_ELIGIBLE} AND NOT {_CURRENT})', [source, VERSION],
+                    )
+                remaining = cat.conn.execute(
+                    'SELECT count(*) AS n FROM doc_search_build_failures WHERE source=?', [source],
+                ).fetchone()['n']
+                if remaining:
+                    blocked_sources[source] = remaining
+                else:
+                    certify(cat, source)
                 return
-            indexed_before = state['indexed']
+            batch = tuple((row['stable_id'], row['payload_hash']) for row in rows)
+            repeats = repeats + 1 if batch == previous_batch else 0
+            if repeats >= 3:
+                raise _BuildStopped(error=f'{source}: the same document projections keep changing during reconciliation')
+            previous_batch = batch
             for row in rows:
-                if examine(cat, ts, source, row, refresh=True):
+                if examine(cat, ts, source, row, refresh=True, reconciling=True):
                     state['reconciled'] += 1
                 # The forward cursor is safe to keep. Completed repairs are
                 # durable and the next reconciliation reselects only gaps.
                 progress('reconciling document search coverage', row['stable_id'], checkpoint)
-            no_progress = no_progress + 1 if indexed_before == state['indexed'] else 0
-            if no_progress >= 3:
-                raise _BuildStopped(error=f'{source}: coverage reconciliation made no progress')
 
     def walk(cat, ts, source, cursor):
         progress('building document search index', source)
@@ -224,7 +264,11 @@ def build(facade, *, sources=None, jurisdictions=None, min_free_gib=None, after_
             start = targets.index(after_source) if after_source else 0
             for source in targets[start:]:
                 walk(cat, ts, source, after_stable_id if source == after_source else '')
-            if not sources:
+            if sources:
+                # A scoped resume can start after a source which left failures.
+                for source in targets[:start]:
+                    reconcile(cat, ts, source, '')
+            else:
                 while True:
                     check_batch()
                     progress('validating global document search coverage', 'source inventory')
@@ -235,10 +279,12 @@ def build(facade, *, sources=None, jurisdictions=None, min_free_gib=None, after_
                         'SELECT DISTINCT d.source FROM doc_search_index x JOIN documents d '
                         f'ON d.stable_id=x.doc_id WHERE x.version<>{VERSION} '
                         'AND d.search_excluded=0 AND d.has_text=1').fetchall()}
-                    if not missing and not pending:
-                        certify(cat, '*')
+                    remaining = (missing | pending) - blocked_sources.keys()
+                    if not remaining:
+                        if not blocked_sources:
+                            certify(cat, '*')
                         break
-                    for source in ordered_sources(facade, missing | pending, jurisdictions):
+                    for source in ordered_sources(facade, remaining, jurisdictions):
                         # A source that appeared (or was not reached on resume)
                         # needs a full walk. Previously certified sources just
                         # need to catch up on stale entries.
@@ -249,6 +295,15 @@ def build(facade, *, sources=None, jurisdictions=None, min_free_gib=None, after_
             progress('analyzing document search index', 'planner statistics')
             with cat._maintenance_timeout():
                 cat.conn.execute('ANALYZE doc_search_index')
+            if blocked_sources:
+                failures = cat.conn.execute(
+                    'SELECT doc_id,source,error,failed_at FROM doc_search_build_failures '
+                    'WHERE source=ANY(?::text[]) ORDER BY source,doc_id LIMIT 20', [list(blocked_sources)],
+                ).fetchall()
+                total = sum(blocked_sources.values())
+                return dict(state, failures_pending=total, failures_by_source=blocked_sources,
+                            failure_examples=[dict(row) for row in failures],
+                            error=f'{total} documents still need repair; see doc_search_build_failures')
     except _BuildStopped as exc:
         if error := exc.details.get('error'):
             log.warning('Document search build stopped: %s', error)
