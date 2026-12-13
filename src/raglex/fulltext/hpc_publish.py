@@ -49,8 +49,6 @@ def _publish_shard(db, textstore, directory, shard, number, cancel_check):
         # Keep small transactions from repeatedly flushing the large live GIN
         # indexes. This applies only to the publishing transaction.
         db.execute("SET LOCAL gin_pending_list_limit='16MB'")
-        # Foreground GIN cleanup uses work_mem for its posting accumulator.
-        db.execute("SET LOCAL work_mem='64MB'")
         db.execute("CREATE TEMP TABLE relay_inputs(doc_id text PRIMARY KEY,payload_hash text,"
                    "title text,body_hash text,segment_hash text,headings text) ON COMMIT DROP")
         db.execute("CREATE TEMP TABLE relay_rows (LIKE doc_search_index) ON COMMIT DROP")
@@ -182,6 +180,12 @@ def publish(_facade, params, on_progress, cancel_check):
                             if attempt == 3 or cancel_check():
                                 raise
                             time.sleep(attempt + 1)
+                        except psycopg.errors.QueryCanceled as exc:
+                            if (attempt == 3 or cancel_check()
+                                    or "statement timeout" not in (exc.diag.message_primary or "")):
+                                raise
+                            _progress(on_progress, "retrying a timed-out publication", name,
+                                      result["shards"], len(manifest["shards"]))
                     _json(marker, outcome)
                     imported_now += 1
                 else:
