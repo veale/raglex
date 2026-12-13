@@ -655,7 +655,7 @@ def test_background_literal_scans_uncertified_scope_by_complete_body(indexed):
 
     cat, ts, add = indexed
     add('a', 'the right to\neducation', source='echr')
-    add('b', 'an unrelated judgment', source='echr')
+    missing_hash = add('b', 'an unrelated judgment', source='echr')
     add('c', 'the right to education', source='other')
     cat.conn.execute('DELETE FROM doc_search_sources')
     cat.conn.execute('DELETE FROM doc_fts')
@@ -663,3 +663,13 @@ def test_background_literal_scans_uncertified_scope_by_complete_body(indexed):
                       timeout_ms=300_000, cancel_check=lambda: False)
     assert result.route == 'scoped_text_scan'
     assert result.matched == ['a'] and result.verified == 1 and result.candidates == 2
+    assert result.scan_incomplete is None
+
+    ts.path_for(missing_hash).unlink()
+    partial = dispatch(cat, ts, '"right to education"', filters={'source': ['echr']},
+                       timeout_ms=300_000, cancel_check=lambda: False)
+    assert partial.matched == ['a'] and partial.verified == 1
+    assert partial.scan_incomplete == {
+        'examined': 2, 'scope_documents': 2, 'unreadable': 1,
+        'unreadable_examples': ['b'], 'time_budget_reached': False,
+    }

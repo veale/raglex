@@ -16695,8 +16695,16 @@ class Facade:
                     "anchor": seg_label,
                     "rank": h.rank,
                 })
+        if res.scan_incomplete:
+            missing = res.scan_incomplete
+            notes.append(
+                f"Verified {missing['examined'] - missing['unreadable']:,} of "
+                f"{missing['scope_documents']:,} documents in scope. "
+                "Counts and facets describe only the documents that could be checked."
+            )
         return {
             "items": items, "total": res.total, "verified": res.verified,
+            **({"scan_incomplete": res.scan_incomplete} if res.scan_incomplete else {}),
             **({"error": res.error} if res.error else {}),
             **({"timed_out": True} if res.timed_out else {}),
             **({"search_route": res.route} if res.route else {}),
@@ -17045,7 +17053,12 @@ class Facade:
         if res.get("search_route") == "scoped_text_scan":
             out["search_route"] = res["search_route"]
             out["order"] = "stable document ID"
-        if items and offset + len(items) < len(res.get("matched") or []):
+        incomplete = res.get("scan_incomplete")
+        if incomplete:
+            out["scan_incomplete"] = incomplete
+            out["complete"] = False
+        if (items and not (incomplete or {}).get("time_budget_reached")
+                and offset + len(items) < len(res.get("matched") or [])):
             out["next_offset"] = offset + len(items)
         if res.get("truncated"):
             out["truncated"] = True

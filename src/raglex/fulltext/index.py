@@ -67,6 +67,7 @@ class SearchResult:
     #: which is what an empty result set would otherwise be taken to mean.
     error: str | None = None
     route: str | None = None
+    scan_incomplete: dict | None = None
 
 
 # -- literal verification ------------------------------------------------------
@@ -276,22 +277,37 @@ def _scan_scoped_phrase(cat, ts, parsed, filters, *, limit, offset, timeout_ms, 
             fragment, at = heading
         return Hit(sid, 0.0, at, fragment, highlight_spans(fragment, parsed))
 
+    def try_hit(row):
+        try:
+            return hit(row), None
+        except (OSError, TypeError, ValueError):
+            return None, row["stable_id"]
+
     matches = []
+    unreadable = []
+    examined = 0
     with ThreadPoolExecutor(max_workers=4) as workers:
         for start in range(0, len(rows), 128):
             if cancel_check():
                 return SearchResult(error="Search cancelled.")
             if time.monotonic() >= deadline:
-                return SearchResult(timed_out=True, error="Scoped phrase verification exceeded its time budget.")
-            try:
-                matches.extend(found for found in workers.map(hit, rows[start:start + 128])
-                               if found is not None)
-            except (OSError, TypeError, ValueError):
-                return SearchResult(error="A document in scope could not be read. No complete result is available.")
+                break
+            for found, missing in workers.map(try_hit, rows[start:start + 128]):
+                examined += 1
+                if found is not None:
+                    matches.append(found)
+                elif missing is not None:
+                    unreadable.append(missing)
+    incomplete = None
+    if unreadable or examined < len(rows):
+        incomplete = {"examined": examined, "scope_documents": len(rows),
+                      "unreadable": len(unreadable), "unreadable_examples": unreadable[:10],
+                      "time_budget_reached": examined < len(rows)}
     matches.sort(key=lambda found: found.doc_id)
     return SearchResult(hits=matches[offset:offset + limit], matched=[found.doc_id for found in matches],
                         total=len(matches), verified=len(matches), candidates=len(rows),
-                        took_ms=int((time.monotonic() - started) * 1000), route="scoped_text_scan")
+                        took_ms=int((time.monotonic() - started) * 1000), route="scoped_text_scan",
+                        scan_incomplete=incomplete)
 
 
 def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = True,
