@@ -16668,8 +16668,7 @@ class Facade:
                         network = {'cites': cat.cited_by_documents(res.matched, limit=20)}
                 except Exception:
                     network = {'available': False}
-                    notes.append('Commonly cited authorities are unavailable for this search; '
-                                 'documents, counts and facets remain complete.')
+                    notes.append('Commonly cited authorities are unavailable for this search.')
             items = []
             for h in res.hits:
                 doc = cat.get_document(h.doc_id)

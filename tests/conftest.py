@@ -7,10 +7,16 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _isolate_env():
+def _isolate_env(tmp_path):
     """The settings store deliberately writes into os.environ (apply_to_env); snapshot
     and restore it around every test so those writes don't leak between tests."""
     saved = dict(os.environ)
+    # A temporary data directory alone leaves a deployment DSN in effect.
+    # PostgreSQL integration tests request their own DSN explicitly.
+    for key in ("RAGLEX_DB_URL", "RAGLEX_CATALOGUE", "RAGLEX_SETTINGS",
+                "RAGLEX_RAW_DIR", "RAGLEX_TEXT_DIR"):
+        os.environ.pop(key, None)
+    os.environ["RAGLEX_DATA_DIR"] = str(tmp_path)
     try:
         yield
     finally:
