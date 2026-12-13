@@ -30,7 +30,7 @@ def _inputs(path):
                    json.dumps(row["headings"])), row["body_digest"]
 
 
-def _publish_shard(db, textstore, directory, shard, number, cancel_check):
+def _publish_shard(db, textstore, directory, shard, number, cancel_check, *, gin_pending_mib=16):
     filename = f"shard-{number:04d}.json"
     rows_path = directory / "myriad" / f"rows-{number:04d}.csv.gz"
     output = json.loads((directory / "myriad" / filename).read_text())
@@ -48,7 +48,7 @@ def _publish_shard(db, textstore, directory, shard, number, cancel_check):
         db.execute("SET LOCAL statement_timeout='600s'")
         # Keep small transactions from repeatedly flushing the large live GIN
         # indexes. This applies only to the publishing transaction.
-        db.execute("SET LOCAL gin_pending_list_limit='16MB'")
+        db.execute("SELECT set_config('gin_pending_list_limit',%s,true)", (f"{gin_pending_mib}MB",))
         db.execute("CREATE TEMP TABLE relay_inputs(doc_id text PRIMARY KEY,payload_hash text,"
                    "title text,body_hash text,segment_hash text,headings text) ON COMMIT DROP")
         db.execute("CREATE TEMP TABLE relay_rows (LIKE doc_search_index) ON COMMIT DROP")
@@ -149,6 +149,9 @@ def publish(_facade, params, on_progress, cancel_check):
     pending = dict(enumerate(manifest["shards"], 1))
     result = {"shards": 0, "published": 0, "skipped": 0}
     imported_now = 0
+    gin_pending_mib = params.get("gin_pending_mib", 16)
+    if not 4 <= gin_pending_mib <= 64:
+        raise ValueError("The session GIN pending list limit must be between 4 and 64 MiB")
     deadline = time.monotonic() + params.get("wait_seconds", 0)
     with psycopg.connect(os.environ["RAGLEX_PILOT_SOURCE_DSN"], autocommit=True,
                          row_factory=dict_row, options="-c application_name=raglex-myriad-publisher") as db:
@@ -173,7 +176,8 @@ def publish(_facade, params, on_progress, cancel_check):
                               len(manifest["shards"]))
                     for attempt in range(4):
                         try:
-                            outcome = _publish_shard(db, textstore, directory, shard, number, cancel_check)
+                            outcome = _publish_shard(db, textstore, directory, shard, number, cancel_check,
+                                                     gin_pending_mib=gin_pending_mib)
                             break
                         except (psycopg.errors.DeadlockDetected, psycopg.errors.LockNotAvailable,
                                 psycopg.errors.SerializationFailure):

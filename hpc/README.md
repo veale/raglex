@@ -195,6 +195,8 @@ directory, separate from the production index.
 ### Publishing an outstanding-work export
 
 Use a new directory per wave and a dedicated `pilot.sqlite` job catalogue.
+When running coordinators in containers, give each one a native volume for
+that catalogue and share the shard files through a bind mount.
 The exporter uses RagLex's document-search eligibility and freshness checks on
 bounded keyset pages. An optional `--after` JSON object uses source keys and
 stable IDs to start in a separate range from the live serial worker.
@@ -231,3 +233,7 @@ binds each row to its exported document, and rechecks the live text and
 segment projection under the regular writer's locks. It publishes only
 still-outstanding rows. The backfill's normal coverage reconciliation handles
 rows changed during transport and certifies sources.
+
+`--gin-pending-mib` changes the pending-list threshold for the publishing
+transaction only. Start with the default and check live search latency when
+testing a larger threshold.
