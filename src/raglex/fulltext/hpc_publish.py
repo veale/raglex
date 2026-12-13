@@ -1,0 +1,201 @@
+"""Publish completed Myriad shards using RagLex's live projection locks."""
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import time
+
+from .build_documents import _ELIGIBLE
+from .document import VERSION
+from .hpc_pilot import _COLUMNS, _check_file, _environment, _json, _progress
+from ..core.text import fix_cp1252_c1, scrub_surrogates
+from ..storage.textstore import TextStore, segment_digest
+
+_INPUT_COLUMNS = "doc_id,payload_hash,title,body_hash,segment_hash,headings"
+_PUBLISH_COLUMNS = _COLUMNS.removesuffix(",indexed_at")
+_UPDATE = ",".join(f"{column}=EXCLUDED.{column}" for column in _COLUMNS.split(",")[1:])
+
+
+def _inputs(path):
+    with gzip.open(path, "rt", encoding="utf-8") as stream:
+        for line in stream:
+            row = json.loads(line)
+            body = row["body"]
+            normalized = fix_cp1252_c1(scrub_surrogates(body, join_pairs=False))
+            yield (row["stable_id"], row["payload_hash"], row["title"],
+                   hashlib.sha256(normalized.encode()).hexdigest(), row["segment_digest"],
+                   json.dumps(row["headings"])), row["body_digest"]
+
+
+def _publish_shard(db, textstore, directory, shard, number, cancel_check):
+    filename = f"shard-{number:04d}.json"
+    rows_path = directory / "myriad" / f"rows-{number:04d}.csv.gz"
+    output = json.loads((directory / "myriad" / filename).read_text())
+    if (output["file"] != rows_path.name or output["input_sha256"] != shard["sha256"]
+            or output["rows"] != shard["rows"]):
+        raise ValueError(f"Returned manifest differs from export for {filename}")
+    input_path = directory / shard["file"]
+    _check_file(input_path, shard)
+    _check_file(rows_path, output)
+    inputs = list(_inputs(input_path))
+    expected = {row[0]: raw_digest for row, raw_digest in inputs}
+
+    with db.transaction():
+        db.execute("SET LOCAL lock_timeout='3s'")
+        db.execute("SET LOCAL statement_timeout='300s'")
+        # Keep small transactions from repeatedly flushing the large live GIN
+        # indexes. This applies only to the publishing transaction.
+        db.execute("SET LOCAL gin_pending_list_limit='16MB'")
+        # Foreground GIN cleanup uses work_mem for its posting accumulator.
+        db.execute("SET LOCAL work_mem='64MB'")
+        db.execute("CREATE TEMP TABLE relay_inputs(doc_id text PRIMARY KEY,payload_hash text,"
+                   "title text,body_hash text,segment_hash text,headings text) ON COMMIT DROP")
+        db.execute("CREATE TEMP TABLE relay_rows (LIKE doc_search_index) ON COMMIT DROP")
+        with db.cursor().copy(f"COPY relay_inputs ({_INPUT_COLUMNS}) FROM STDIN") as copy:
+            for record, _ in inputs:
+                copy.write_row(record)
+        digest = hashlib.sha256()
+        with gzip.open(rows_path, "rb") as stream:
+            with db.cursor().copy(f"COPY relay_rows ({_COLUMNS}) FROM STDIN WITH (FORMAT CSV)") as copy:
+                while chunk := stream.read(1024 * 1024):
+                    digest.update(chunk)
+                    copy.write(chunk)
+        if digest.hexdigest() != output["row_sha256"]:
+            raise ValueError(f"Returned row checksum differs for {filename}")
+        stats = db.execute(
+            "SELECT count(*) AS n,count(DISTINCT r.doc_id) AS unique_ids,"
+            "count(*) FILTER (WHERE i.doc_id IS NOT NULL AND i.payload_hash=r.payload_hash "
+            "AND i.body_hash=r.body_hash AND i.headings=r.headings_json "
+            "AND r.version=%s) AS bound FROM relay_rows r LEFT JOIN relay_inputs i USING(doc_id)",
+            (VERSION,),
+        ).fetchone()
+        if any(stats[key] != shard["rows"] for key in ("n", "unique_ids", "bound")):
+            raise ValueError(f"Compiled rows do not match their input identities for {filename}")
+
+        # Match the production writer's document -> index -> projection lock order.
+        # A placeholder supplies the index lock for a new document during reparses.
+        candidates = db.execute(
+            "SELECT i.doc_id,i.payload_hash,i.body_hash,i.segment_hash FROM relay_inputs i "
+            "JOIN documents d ON d.stable_id=i.doc_id "
+            "WHERE d.payload_hash=i.payload_hash AND d.title IS NOT DISTINCT FROM i.title "
+            f"AND d.source=%s AND ({_ELIGIBLE}) "
+            "AND NOT EXISTS (SELECT 1 FROM doc_search_index x WHERE x.doc_id=i.doc_id "
+            "AND x.payload_hash=i.payload_hash AND x.version=%s AND x.body_hash<>'') "
+            "ORDER BY d.stable_id FOR UPDATE OF d",
+            (shard["source"], VERSION),
+        ).fetchall()
+        ids = [record["doc_id"] for record in candidates]
+        created = db.execute(
+            "INSERT INTO doc_search_index (doc_id,payload_hash,version,body_terms,heading_terms,"
+            "body_keys,heading_keys,headings_json,indexed_at) "
+            "SELECT doc_id,payload_hash,0,''::tsvector,''::tsvector,ARRAY[]::bigint[],"
+            "ARRAY[]::bigint[],'[]','' FROM relay_inputs WHERE doc_id=ANY(%s) ORDER BY doc_id "
+            "ON CONFLICT(doc_id) DO NOTHING RETURNING doc_id", (ids,),
+        ).fetchall()
+        db.execute("SELECT doc_id FROM doc_search_index WHERE doc_id=ANY(%s) ORDER BY doc_id FOR UPDATE",
+                   (ids,)).fetchall()
+        payloads = sorted({row["payload_hash"] for row in candidates})
+        db.execute("INSERT INTO doc_search_projections(payload_hash) "
+                   "SELECT unnest(%s::text[]) ORDER BY 1 ON CONFLICT DO NOTHING", (payloads,))
+        projections = {row["payload_hash"]: row for row in db.execute(
+            "SELECT * FROM doc_search_projections WHERE payload_hash=ANY(%s) "
+            "ORDER BY payload_hash FOR SHARE", (payloads,))}
+        verified = []
+        for record in candidates:
+            if cancel_check():
+                raise InterruptedError("Search import cancelled")
+            sid, payload = record["doc_id"], record["payload_hash"]
+            projection = projections[payload]
+            if (projection["body_hash"] and projection["body_hash"] != record["body_hash"]
+                    or projection["segment_hash"] and projection["segment_hash"] != record["segment_hash"]):
+                continue
+            try:
+                body = textstore.get(payload, preserve_newlines=True)
+                segments = textstore.get_segments(payload)
+            except (OSError, UnicodeError):
+                continue
+            if (hashlib.sha256(body.encode()).hexdigest() == expected[sid]
+                    and segment_digest(segments) == record["segment_hash"]):
+                verified.append(sid)
+        verified_set = set(verified)
+        db.execute("DELETE FROM doc_search_index WHERE doc_id=ANY(%s) AND version=0",
+                   ([row["doc_id"] for row in created if row["doc_id"] not in verified_set],))
+        published = db.execute(
+            f"INSERT INTO doc_search_index ({_COLUMNS}) "
+            f"SELECT {_PUBLISH_COLUMNS},now()::text FROM relay_rows WHERE doc_id=ANY(%s) ORDER BY doc_id "
+            f"ON CONFLICT(doc_id) DO UPDATE SET {_UPDATE} "
+            "WHERE doc_search_index.version<>%s OR doc_search_index.payload_hash<>EXCLUDED.payload_hash "
+            "OR doc_search_index.body_hash=''", (verified, VERSION),
+        ).rowcount
+        db.execute("DELETE FROM doc_search_build_failures f USING doc_search_index x "
+                   "WHERE f.doc_id=x.doc_id AND f.doc_id=ANY(%s) AND x.version=%s", (verified, VERSION))
+    return {"rows": shard["rows"], "published": published, "skipped": shard["rows"] - published,
+            "changed_or_unreadable": len(candidates) - len(verified),
+            "input_sha256": shard["sha256"]}
+
+
+def publish(_facade, params, on_progress, cancel_check):
+    import psycopg
+    from psycopg.rows import dict_row
+
+    directory = Path(params["directory"])
+    manifest = json.loads((directory / "input.json").read_text())
+    if not manifest.get("outstanding"):
+        raise ValueError("Publishing requires an outstanding-work manifest")
+    textstore = TextStore(os.environ["RAGLEX_PILOT_TEXT_DIR"])
+    markers = directory / "published"
+    markers.mkdir(exist_ok=True)
+    pending = dict(enumerate(manifest["shards"], 1))
+    result = {"shards": 0, "published": 0, "skipped": 0}
+    imported_now = 0
+    deadline = time.monotonic() + params.get("wait_seconds", 0)
+    with psycopg.connect(os.environ["RAGLEX_PILOT_SOURCE_DSN"], autocommit=True,
+                         row_factory=dict_row, options="-c application_name=raglex-myriad-publisher") as db:
+        if _environment(db) != manifest["environment"]:
+            raise ValueError("Publication database differs from the export environment")
+        while pending:
+            if cancel_check():
+                return result
+            advanced = False
+            for number, shard in list(pending.items()):
+                if cancel_check():
+                    return result
+                name = f"shard-{number:04d}.json"
+                marker = markers / name
+                if marker.exists():
+                    outcome = json.loads(marker.read_text())
+                    if (outcome["input_sha256"] != shard["sha256"] or outcome["rows"] != shard["rows"]):
+                        raise ValueError(f"Publication checkpoint differs from source manifest: {name}")
+                elif ((directory / "myriad" / name).exists()
+                      and (directory / "myriad" / f"rows-{number:04d}.csv.gz").exists()):
+                    _progress(on_progress, "publishing compiled search rows", name, result["shards"],
+                              len(manifest["shards"]))
+                    for attempt in range(4):
+                        try:
+                            outcome = _publish_shard(db, textstore, directory, shard, number, cancel_check)
+                            break
+                        except (psycopg.errors.DeadlockDetected, psycopg.errors.LockNotAvailable,
+                                psycopg.errors.SerializationFailure):
+                            if attempt == 3 or cancel_check():
+                                raise
+                            time.sleep(attempt + 1)
+                    _json(marker, outcome)
+                    imported_now += 1
+                else:
+                    continue
+                for key in ("published", "skipped"):
+                    result[key] += outcome[key]
+                result["shards"] += 1
+                del pending[number]
+                advanced = True
+                if params.get("limit_shards") == imported_now:
+                    return {**result, "remaining": len(pending)}
+            if not advanced and pending:
+                if time.monotonic() >= deadline:
+                    return {**result, "error": f"{len(pending)} Myriad shards are still missing"}
+                _progress(on_progress, "waiting for returned shards", "", result["shards"], len(manifest["shards"]))
+                time.sleep(3)
+    return result

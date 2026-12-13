@@ -673,3 +673,57 @@ def test_background_literal_scans_uncertified_scope_by_complete_body(indexed):
         'examined': 2, 'scope_documents': 2, 'unreadable': 1,
         'unreadable_examples': ['b'], 'time_budget_reached': False,
     }
+
+
+def test_myriad_publish_preserves_current_rows_and_rejects_changed_text(indexed, tmp_path):
+    import gzip
+    import json
+
+    from raglex.fulltext.hpc_pilot import _COLUMNS, _file_record
+    from raglex.fulltext.hpc_publish import _publish_shard
+    from raglex.fulltext.storage import put
+    from raglex.storage.textstore import segment_digest
+
+    cat, ts, add = indexed
+    raw = cat.conn.raw
+    texts = {"good": "a duty of care", "changed": "the former decision",
+             "current": "the current decision", "withdrawn": "the withdrawn decision"}
+    source = tmp_path / "shard-0001.jsonl.gz"
+    output = tmp_path / "myriad" / "rows-0001.csv.gz"
+    output.parent.mkdir()
+    payloads = {}
+    with gzip.open(source, "wt", encoding="utf-8") as stream:
+        for sid, body in texts.items():
+            payload = add(sid, body)
+            payloads[sid] = payload
+            segments = segment_digest([])
+            with raw.transaction():
+                assert put(cat, sid, body, [(sid, 0)], expected_hash=payload, expected_segment_hash=segments)
+            stream.write(json.dumps({"stable_id": sid, "payload_hash": payload, "title": sid, "body": body,
+                                     "body_digest": hashlib.sha256(body.encode()).hexdigest(),
+                                     "headings": [[sid, 0]], "segment_digest": segments}) + "\n")
+    digest = hashlib.sha256()
+    with gzip.open(output, "wb") as stream:
+        with raw.cursor().copy(f"COPY (SELECT {_COLUMNS} FROM doc_search_index ORDER BY doc_id) "
+                               "TO STDOUT WITH (FORMAT CSV)") as copy:
+            for chunk in copy:
+                digest.update(chunk)
+                stream.write(chunk)
+    shard = {**_file_record(source, 4), "source": "test"}
+    receipt = {**_file_record(output, 4), "input_sha256": shard["sha256"],
+               "row_sha256": digest.hexdigest()}
+    receipt_path = output.parent / "shard-0001.json"
+    receipt_path.write_text(json.dumps({**receipt, "row_sha256": "wrong"}))
+    raw.execute("UPDATE doc_search_index SET version=0 WHERE doc_id<>'current'")
+    ts.put(payloads["changed"], "a different decision")
+    raw.execute("UPDATE documents SET search_excluded=1 WHERE stable_id='withdrawn'")
+    with pytest.raises(ValueError, match="row checksum"):
+        _publish_shard(raw, ts, tmp_path, shard, 1, lambda: False)
+    assert raw.execute("SELECT version FROM doc_search_index WHERE doc_id='good'").fetchone()["version"] == 0
+    receipt_path.write_text(json.dumps(receipt))
+    result = _publish_shard(raw, ts, tmp_path, shard, 1, lambda: False)
+    assert result["published"] == 1 and result["skipped"] == 3
+    ready = raw.execute("SELECT doc_id FROM doc_search_index WHERE version=1 ORDER BY doc_id").fetchall()
+    assert [row["doc_id"] for row in ready] == ["current", "good"]
+    retry = _publish_shard(raw, ts, tmp_path, shard, 1, lambda: False)
+    assert retry["published"] == 0 and retry["skipped"] == 4

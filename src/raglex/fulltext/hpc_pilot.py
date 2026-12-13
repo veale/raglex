@@ -74,20 +74,29 @@ def export(_facade, params, on_progress, cancel_check):
     directory = Path(params["directory"])
     directory.mkdir(parents=True, exist_ok=True)
     sources = params["sources"]
-    if not sources or not all(0 < count <= 20_000 for count in sources.values()):
+    outstanding = bool(params.get("outstanding"))
+    shard_size = params.get("shard_size", 250)
+    if not 1 <= shard_size <= 250:
+        raise ValueError("Shard size must be between 1 and 250")
+    if not sources or not all(0 < count <= 50_000 for count in sources.values()):
         raise ValueError("A bounded positive sample per source is required")
     cursors = params.get("after", {})
     destination = directory / "input.json"
     if destination.exists():
         result = json.loads(destination.read_text())
-        if result["counts"] != sources or result.get("after", {}) != cursors:
+        if (result.get("requested", result["counts"]) != sources or result.get("after", {}) != cursors
+                or result.get("outstanding", False) != outstanding
+                or result.get("shard_size", 250) != shard_size):
             raise ValueError("The completed export belongs to a different sample")
         for shard in result["shards"]:
             _check_file(directory / shard["file"], shard)
         return result
     ts = TextStore(os.environ["RAGLEX_PILOT_TEXT_DIR"])
     started = time.monotonic()
-    result = {"shards": [], "unreadable": [], "counts": dict.fromkeys(sources, 0), "after": cursors}
+    result = {"shards": [], "unreadable": [], "counts": dict.fromkeys(sources, 0), "after": cursors,
+              "requested": sources, "outstanding": outstanding, "shard_size": shard_size}
+    from .build_documents import _CURRENT, _ELIGIBLE
+
     with psycopg.connect(os.environ["RAGLEX_PILOT_SOURCE_DSN"], row_factory=dict_row,
                          autocommit=True,
                          options="-c default_transaction_read_only=on -c statement_timeout=30000") as db:
@@ -99,11 +108,18 @@ def export(_facade, params, on_progress, cancel_check):
                     return {"cancelled": True}
                 _progress(on_progress, "selecting public judgments", source,
                           result["counts"][source], requested)
+                # Materialize the next bounded keyset page before probing the full-text
+                # and document-search indexes. An already-indexed prefix can be huge.
+                eligibility = (f"({_ELIGIBLE}) AND NOT ({_CURRENT.replace('?', '%s')})"
+                               if outstanding else "true")
                 rows = db.execute(
-                    "SELECT stable_id,payload_hash,title FROM documents WHERE source=%s "
-                    "AND stable_id>%s AND doc_type='judgment' AND search_excluded=0 "
-                    "AND has_text=1 AND payload_hash IS NOT NULL AND landing_url LIKE 'https://%%' "
-                    "ORDER BY stable_id LIMIT 250", (source, after),
+                    "WITH page AS MATERIALIZED (SELECT stable_id,payload_hash,title,has_text,search_excluded "
+                    "FROM documents WHERE source=%s AND stable_id>%s AND doc_type='judgment' "
+                    "AND search_excluded=0 AND has_text=1 AND payload_hash IS NOT NULL "
+                    "AND landing_url LIKE 'https://%%' ORDER BY stable_id LIMIT %s) "
+                    f"SELECT stable_id,payload_hash,title,({eligibility}) AS eligible "
+                    "FROM page d ORDER BY stable_id",
+                    (source, after, shard_size, VERSION) if outstanding else (source, after, shard_size),
                 ).fetchall()
                 if not rows:
                     break
@@ -112,8 +128,10 @@ def export(_facade, params, on_progress, cancel_check):
                     if cancel_check():
                         return {"cancelled": True}
                     after = row["stable_id"]
-                    _progress(on_progress, "packing public judgment text", after,
-                              result["counts"][source], requested)
+                    if not row.pop("eligible"):
+                        continue
+                    if len(records) % 16 == 0:
+                        _progress(on_progress, "packing public judgment text", after, len(records))
                     payload = row["payload_hash"]
                     try:
                         body = ts.get(payload, preserve_newlines=True)
@@ -143,7 +161,7 @@ def export(_facade, params, on_progress, cancel_check):
                     temporary.replace(path)
                     result["shards"].append({**_file_record(path, len(records)),
                                              "source": source, "input_bytes": byte_count})
-    if result["counts"] != sources:
+    if result["counts"] != sources and not outstanding:
         return {"error": "A source could not provide its full pilot sample", **result}
     result["documents"] = sum(result["counts"].values())
     result["export_seconds"] = round(time.monotonic() - started, 3)
@@ -372,13 +390,18 @@ def build(_facade, params, on_progress, cancel_check):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("export", "serial", "batch", "reference", "myriad", "merge"))
+    parser.add_argument("mode", choices=("export", "serial", "batch", "reference", "myriad", "merge", "publish"))
     parser.add_argument("directory")
     parser.add_argument("--shard", type=int)
     parser.add_argument("--stride", type=int, help="Process every Nth shard from the task index")
     parser.add_argument("--reference", action="store_true",
                         help="Require parity with a separate build on the production PostgreSQL image")
     parser.add_argument("--sources", type=json.loads)
+    parser.add_argument("--outstanding", action="store_true")
+    parser.add_argument("--shard-size", type=int, default=250)
+    parser.add_argument("--after", type=json.loads, default={})
+    parser.add_argument("--wait-seconds", type=int, default=0)
+    parser.add_argument("--limit-shards", type=int)
     args = parser.parse_args()
     if args.mode == "myriad":
         # Slurm owns the worker lifecycle. Its published shard marker is the
@@ -396,7 +419,9 @@ def main():
     if not str(config.catalogue_path).endswith("pilot.sqlite"):
         parser.error("the pilot coordinator requires a dedicated pilot.sqlite catalogue")
     manager = JobManager(Facade(config), origin="search-pilot")
-    result = manager.start(f"search-index-pilot-{'export' if args.mode == 'export' else 'build'}",
+    kind = {"export": "search-index-pilot-export", "publish": "search-index-publish"}.get(
+        args.mode, "search-index-pilot-build")
+    result = manager.start(kind,
                            f"Search index pilot {args.mode}", vars(args))
     job_id = result["job_id"]
     print(job_id, flush=True)

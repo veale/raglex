@@ -192,6 +192,42 @@ directory, separate from the production index.
    For an additional comparison on the exact production PostgreSQL image,
    run `reference` there and then use `merge --reference`.
 
-A production import would need to recheck the current eligible document,
-payload, text, headings and segment projection before applying a compiled
-row. Source readiness still comes from the existing backfill reconciliation.
+### Publishing an outstanding-work export
+
+Use a new directory per wave and a dedicated `pilot.sqlite` job catalogue.
+The exporter uses RagLex's document-search eligibility and freshness checks on
+bounded keyset pages. An optional `--after` JSON object uses source keys and
+stable IDs to start in a separate range from the live serial worker.
+
+```bash
+python -m raglex.fulltext.hpc_pilot export corpus --outstanding \
+    --sources '{"de-openlegaldata":12000}' --shard-size 96
+```
+
+Transfer and submit the manifest as above, using the matching Bookworm
+runtime for a PostgreSQL 16.14 Bookworm catalogue. Pull completed `rows-*.csv.gz`
+and `shard-*.json` pairs into `corpus/myriad/` with rsync partial files kept in
+a separate directory. Start the local publisher with the catalogue DSN and
+text-store path supplied through the same environment variables as the exporter.
+
+Myriad can also schedule several workers in each job. This example gives each
+of eight jobs 16 CPUs and one shared node-local PostgreSQL instance. The
+worker stride remains 128 on retries, even when submitting a subset of jobs.
+
+```bash
+sbatch --qos=highcpu48h --array=1-8%8 --cpus-per-task=16 --mem=64G \
+    --gres=tmpfs:24G --export=ALL,RAGLEX_PILOT_GROUP_WIDTH=16,RAGLEX_PILOT_STRIDE=128 \
+    myriad-search-pilot.sh
+```
+
+```bash
+python -m raglex.fulltext.hpc_pilot publish corpus --limit-shards 1
+python -m raglex.fulltext.hpc_pilot publish corpus --wait-seconds 3600
+```
+
+Each committed shard gets a receipt in `corpus/published/`. A retry can reuse
+the input manifest and receipts. The publisher checks the stream checksum,
+binds each row to its exported document, and rechecks the live text and
+segment projection under the regular writer's locks. It publishes only
+still-outstanding rows. The backfill's normal coverage reconciliation handles
+rows changed during transport and certifies sources.
