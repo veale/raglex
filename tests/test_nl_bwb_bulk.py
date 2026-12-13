@@ -82,3 +82,25 @@ def test_extract_raises_without_tooling(tmp_path, monkeypatch):
     except RuntimeError as e:
         raised = "7z" in str(e)
     assert raised
+
+
+def test_bulk_does_not_use_a_nested_reference_as_the_work_id():
+    xml = (
+        b'<toestand bwb-id="BWBW7972" inwerkingtreding="2006-12-06">'
+        b'<wetgeving><extref doc="BWBR0001840"/></wetgeving></toestand>'
+    )
+    assert nl._bulk_identity(xml, "BWBR0001840_2006-12-06.xml") is None
+
+
+def test_sru_discovery_uses_the_official_current_version_location(monkeypatch):
+    adapter = NLLegislationAdapter(ids=["BWBR0001840"])
+    current = "https://repository.officiele-overheidspublicaties.nl/bwb/BWBR0001840/2023-02-22_0/xml/BWBR0001840_2023-02-22_0.xml"
+    monkeypatch.setattr(adapter, "_sru_query", lambda *args, **kwargs: ([
+        {"identifier": "BWBR0001840", "geldigheidsdatum": "2023-02-22",
+         "modified": "2025-07-18", "locatie_toestand": current},
+        {"identifier": "BWBR0001840", "geldigheidsdatum": "2002-03-21", "modified": "2026-01-01"},
+        {"identifier": "BWBR0001840", "geldigheidsdatum": "2999-01-01"},
+    ], None))
+    stub, = adapter.discover(None)
+    assert stub.hints["geldig"] == "2023-02-22"
+    assert stub.hints["xml_url"] == current

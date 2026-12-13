@@ -273,6 +273,7 @@ _SYSTEM_KEYS = frozenset({
     "RAGLEX_SCHEDULE",          # per-task scheduler on/off + cadence overrides (JSON)
     "RAGLEX_STATIC_BUNDLE",     # the static-export set: documents, filenames, notes (JSON)
     "RAGLEX_STATIC_BUNDLE_LAST",  # last bundle run: when, where, what (JSON)
+    "RAGLEX_DOCUMENT_SEARCH_PRIORITY_SOURCES",
 })
 
 

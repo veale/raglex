@@ -225,7 +225,8 @@ def snippet(text: str, at: int | None, *, width: int = 320) -> str:
 # -- searching -----------------------------------------------------------------
 def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = True,
            limit: int = 25, offset: int = 0,
-           budget: int = CANDIDATE_BUDGET) -> SearchResult:
+           budget: int = CANDIDATE_BUDGET, timeout_ms: int = 15_000,
+           cancel_check=None) -> SearchResult:
     """Answer a free-text query over the gated scope.
 
     ``exact`` decides what a quoted string means: the literal characters (verified
@@ -236,7 +237,8 @@ def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = Tr
         from .storage import scope_ready
         if scope_ready(cat, filters):
             return document_search(cat, ts, query, filters=filters, exact=exact,
-                                   limit=limit, offset=offset)
+                                   limit=limit, offset=offset, timeout_ms=timeout_ms,
+                                   seconds=max(25, timeout_ms / 1000), cancel_check=cancel_check)
     t0 = time.perf_counter()
     parsed = parse(query, exact=exact)
     tsq = to_tsquery(parsed, exact=exact)
@@ -257,11 +259,12 @@ def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = Tr
     from ..storage.catalogue import FtsQueryError
 
     try:
-        rows = cat.fts_search(tsq, filters=filters, limit=budget)
+        rows = cat.fts_search(tsq, filters=filters, limit=budget, **({"timeout_ms": timeout_ms} if timeout_ms != 15_000 else {}))
         # Exact results must be verified anyway. A complete candidate set already
         # supplies its count; an extra corpus-wide COUNT only doubles query latency.
         if len(rows) >= budget or not parsed.needs_verification:
-            out.total = cat.fts_total(tsq, filters=filters)
+            out.total = cat.fts_total(tsq, filters=filters,
+                                      **({"timeout_ms": timeout_ms} if timeout_ms != 15_000 else {}))
     except FtsQueryError as exc:
         out.timed_out = "statement timeout" in str(exc).lower()
         out.error = ("Search exceeded its server time budget; narrow the query or add "
@@ -284,6 +287,8 @@ def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = Tr
     # one batched lookup for the whole candidate set, not one query per document
     hashes = _hashes_for(cat, list({r["doc_id"] for r in rows})) if needs_check else {}
     for r in rows:
+        if cancel_check and cancel_check():
+            return SearchResult(error="Search cancelled.")
         doc_id = r["doc_id"]
         if doc_id in seen:
             continue

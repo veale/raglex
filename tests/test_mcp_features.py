@@ -444,3 +444,65 @@ def _check_schema(name: str, value: dict) -> None:
 def test_task_wire_shapes_match_the_published_schema(ext, status, result):
     _job(ext.facade, status, result=result)
     _check_schema("GetTaskResult", _get(ext, _tid(ext)))
+
+
+def test_slow_reader_search_returns_native_task_with_original_result(server, monkeypatch):
+    import threading
+
+    ready = threading.Event()
+    release = threading.Event()
+    monkeypatch.setattr(tasks, "SEARCH_GRACE_SECONDS", 0.05)
+
+    def search(query, **kwargs):
+        assert kwargs["timeout_ms"] > 15_000
+        ready.set()
+        assert release.wait(5)
+        return {"query": query, "items": [{"id": SID}], "total": 1, "shown": 1}
+
+    from raglex.facade import Facade
+
+    monkeypatch.setattr(Facade, "freetext_for_agent", lambda self, **args: search(**args))
+    log: list[dict] = []
+
+    async def go(client):
+        async def unblock():
+            while not log:
+                await asyncio.sleep(0.02)
+            release.set()
+
+        unblock_task = asyncio.create_task(unblock())
+        try:
+            return await client.call_tool("search_text", {"query": "duty of care"})
+        finally:
+            unblock_task.cancel()
+
+    result = run(_with_client(server, go, extensions=[_tasks_client_extension(log)]))
+    assert ready.is_set()
+    _check_schema("CreateTaskResult", log[0])
+    _check_schema("GetTaskResult", log[-1])
+    assert result.structured_content["total"] == 1
+    assert any(getattr(item, "uri", None) for item in result.content)
+
+
+def test_background_search_can_be_polled_by_legacy_client(server, monkeypatch):
+    from raglex.facade import Facade
+
+    monkeypatch.setattr(Facade, "freetext_for_agent",
+                        lambda self, query, **kw: {"query": query, "total": 0, "shown": 0,
+                                            "offset": kw["offset"], "year_to": kw["year_to"]})
+
+    async def go(client):
+        args = {"query": "anything", "offset": 3, "year_to": 2025}
+        inline = await client.call_tool("search_text", args)
+        kickoff = await client.call_tool("search_text", {**args, "background": True})
+        task_id = kickoff.structured_content["task_id"]
+        assert kickoff.structured_content["complete"] is False
+        for _ in range(100):
+            result = await client.call_tool("search_result", {"task_id": task_id})
+            if result.structured_content.get("status") != "working":
+                assert inline.structured_content == result.structured_content
+                return
+            await asyncio.sleep(0.02)
+        pytest.fail("Search never completed")
+
+    run(_with_client(server, go))

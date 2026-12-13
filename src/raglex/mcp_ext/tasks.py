@@ -57,6 +57,9 @@ import hmac
 import json
 import secrets
 import time
+from contextvars import ContextVar
+
+import anyio
 from datetime import datetime, timezone
 from typing import Any
 
@@ -65,13 +68,16 @@ from mcp.server.mcpserver import require_client_extension
 from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS, CallToolResult, RequestParams
 
-from . import contract
+from . import contract, resources
 
 TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
 # Versions are dates, so they compare as strings. An older session cannot carry a
 # flat ``resultType: "task"`` result, so it always gets the synchronous answer.
 TASKS_PROTOCOL_VERSION = "2026-07-28"
-TASK_TOOLS = frozenset({"maintenance"})
+SEARCH_TOOLS = frozenset({"search", "search_text"})
+TASK_TOOLS = SEARCH_TOOLS | {"maintenance"}
+_search_as_task = ContextVar("search_as_task", default=False)
+SEARCH_GRACE_SECONDS = 1.5
 
 # A task is readable for a week. Long backfills run for days; a shorter TTL would
 # make a client lose sight of a job that is still running. The job table is pruned to
@@ -249,38 +255,101 @@ class TasksExtension(Extension):
     async def intercept_tool_call(self, params, ctx, call_next):
         if params.name not in TASK_TOOLS or not declares_tasks(ctx):
             return await call_next(ctx)
+        if params.name in SEARCH_TOOLS:
+            token = _search_as_task.set(True)
+            try:
+                result = await call_next(ctx)
+            finally:
+                _search_as_task.reset(token)
+            body = getattr(result, "structured_content", None) or {}
+            task_id = body.get("task_id")
+            if not task_id:
+                return result
+            claims, row = await anyio.to_thread.run_sync(self._owned_row, task_id)
+            with anyio.move_on_after(SEARCH_GRACE_SECONDS):
+                while row["status"] in ("queued", "running"):
+                    await anyio.sleep(0.2)
+                    claims, row = await anyio.to_thread.run_sync(self._owned_row, task_id)
+            if row["status"] not in ("queued", "running"):
+                return self._search_reply(row)
+            return {"resultType": "task", **self._view(task_id, claims["c"], row)}
+
         result = await call_next(ctx)
-        # Only a call that STARTED a job becomes a task. Everything else — help, a
-        # quick op, an error, a confirmation question (InputRequiredResult) — is
-        # already its own answer, and a synchronous answer is valid to a Tasks client.
         job_id = _job_id_of(result)
         if job_id is None:
             return result
-        row = self._row(job_id)
+        row = await anyio.to_thread.run_sync(self._row, job_id)
         if row is None:
-            return result  # vanished at once: nothing durable to point a task at
+            return result
         root = (row.get("resume") or {}).get("root_job_id") or job_id
-        now = self._clock()
-        task_id = seal(self._key, {"j": root, "o": _caller(), "c": int(now),
-                                   "t": self._ttl_ms, "n": _b64(secrets.token_bytes(6))})
-        return {"resultType": "task", **self._view(task_id, int(now), row)}
+        task_id, now = self._issue(root)
+        return {"resultType": "task", **self._view(task_id, now, row)}
+
+    def _issue(self, job_id):
+        now = int(self._clock())
+        return seal(self._key, {"j": job_id, "o": _caller(), "c": now,
+                                "t": self._ttl_ms, "n": _b64(secrets.token_bytes(6))}), now
+
+    def start_search(self, tool, args, *, background):
+        """Called after the tool SDK validates and normalizes arguments."""
+        if not (background or _search_as_task.get()):
+            return None
+        from ..jobs import JobManager
+
+        job = JobManager(self.facade, origin="mcp").start(
+            "mcp-search", tool, {"tool": tool, "args": args})
+        if not job.get("job_id"):
+            return contract.finish(tool, {"error": "Could not queue the search."}, {})
+        task_id, _ = self._issue(job["job_id"])
+        return contract.finish(tool, {
+            "query": args["query"], "task_id": task_id, "complete": False,
+            "status": "working", "hint": "Call search_result with this task_id to get the result.",
+        }, {})
+
+    def search_result(self, task_id):
+        try:
+            _, row = self._owned_row(task_id)
+        except MCPError:
+            return contract.finish("search_result", {"error": "Unknown or expired search task."}, {})
+        if row["kind"] != "mcp-search":
+            return contract.finish("search_result", {"error": "Unknown or expired search task."}, {})
+        if row["status"] in ("queued", "running"):
+            return contract.finish("search_result", {
+                "status": "working", "status_message": _progress_message(row),
+                "task_id": task_id, "complete": False,
+            }, {})
+        return self._search_reply(row)
+
+    def _search_reply(self, row):
+        payload = row.get("result") or {}
+        result = payload.get("search_result")
+        if row["status"] != "done" or not isinstance(result, dict):
+            result = {"error": {
+                "cancelled": "Search cancelled.",
+                "interrupted": "Search interrupted by a service restart. Submit the same search again.",
+            }.get(row["status"], "Search could not finish. Submit the search again.")}
+        tool = payload.get("tool") or "search_result"
+        reply = contract.finish(tool, result, {"k": payload.get("k", 10)},
+                                resources.links_for(tool, result, {}, self.facade))
+        reply.is_error = bool(result.get("error"))
+        return reply
 
     # -- tasks/* --------------------------------------------------------------
     async def _tasks_get(self, ctx, params: TaskIdParams):
-        claims, row = self._lookup(ctx, params.task_id)
+        claims, row = await anyio.to_thread.run_sync(self._lookup, ctx, params.task_id)
         return {"resultType": "complete", **self._view(params.task_id, claims["c"], row)}
 
     async def _tasks_cancel(self, ctx, params: TaskIdParams):
         """Cancel the job if it has not finished; a finished one is left as it is.
         Both get the acknowledgement, as the spec asks."""
-        _claims, row = self._lookup(ctx, params.task_id)
+        _claims, row = await anyio.to_thread.run_sync(self._lookup, ctx, params.task_id)
         if row.get("status") in ("queued", "running"):
             from ..jobs import JobManager
-            JobManager(self.facade, origin="mcp").cancel(row["id"])
+            await anyio.to_thread.run_sync(JobManager(self.facade, origin="mcp").cancel, row["id"])
         return {"resultType": "complete"}
 
     async def _tasks_update(self, ctx, params: TaskUpdateParams):
-        self._lookup(ctx, params.task_id)
+        await anyio.to_thread.run_sync(self._lookup, ctx, params.task_id)
         return {"resultType": "complete"}
 
     # -- internals -------------------------------------------------------------
@@ -299,6 +368,9 @@ class TasksExtension(Extension):
 
     def _lookup(self, ctx, task_id: str) -> tuple[dict, dict]:
         require_client_extension(ctx, TASKS_EXTENSION)
+        return self._owned_row(task_id)
+
+    def _owned_row(self, task_id: str) -> tuple[dict, dict]:
         claims = unseal(self._key, task_id)
         # One message for forged, foreign, expired and pruned: the spec asks for
         # -32602 on an unknown task, and saying WHICH would confirm to a stranger
@@ -327,6 +399,11 @@ class TasksExtension(Extension):
                         pollIntervalMs=POLL_INTERVAL_MS)
         elif status == "cancelled":
             task.update(status="cancelled", statusMessage=f"{row.get('label') or 'job'}: cancelled")
+        elif row.get("kind") == "mcp-search":
+            result = self._search_reply(row).model_dump(by_alias=True, mode="json", exclude_none=True)
+            result.pop("resultType", None)
+            result.pop("_meta", None)
+            task.update(status="completed", result=result)
         elif status == "done":
             err = (row.get("result") or {}).get("error") if isinstance(row.get("result"), dict) else None
             task.update(status="completed", result=_job_reply(

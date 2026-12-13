@@ -25,6 +25,7 @@ point-in-time edges resolve; the newest becomes the bare Work node.
 
 from __future__ import annotations
 
+import io
 import re
 import shutil
 import subprocess
@@ -43,9 +44,11 @@ from ..citations.dutch import law_name_alias
 from ..formats import parse
 
 BASE_URL = "https://wetten.overheid.nl"
+REPOSITORY_URL = "https://repository.officiele-overheidspublicaties.nl/bwb"
 SRU_URL = "https://zoekservice.overheid.nl/sru/Search"  # KOOP SRU (x-connection=BWB)
 
 DEFAULT_IDS = (
+    "BWBR0001840",  # Grondwet
     "BWBR0040940",  # Uitvoeringswet AVG (GDPR implementation)
     "BWBR0045754",  # Wet open overheid (Woo) — NL FOI act
 )
@@ -60,20 +63,32 @@ def _date(value: str | None) -> date | None:
         return None
 
 
+def _toestand_attributes(data: bytes) -> dict:
+    try:
+        _, root = next(ET.iterparse(io.BytesIO(data), events=("start",)))
+    except (ET.ParseError, StopIteration):
+        return {}
+    return root.attrib if localname(root.tag) == "toestand" else {}
+
+
 def _bulk_identity(data: bytes, name: str = "") -> tuple[str, str] | None:
-    """Read the BWB work id and validity date from an official bulk XML member."""
-    sample = data[:300_000].decode("utf-8", "ignore")
-    bwb = re.search(r"\b(BWB[RV]\d{7})\b", name + " " + sample, re.I)
+    """Read the work's own ID. A nested Juriconnect link can name another work."""
+    attrs = _toestand_attributes(data)
+    bwb = (attrs.get("bwb-id") or "").upper()
     if not bwb:
+        # Older exports can identify the work in a metadata header or its filename.
+        header = re.search(rb"<meta>\s*<identifier>\s*(BWB[RV]\d{7})\s*</identifier>", data[:8192], re.I)
+        filename = re.fullmatch(r"(BWB[RV]\d{7})[_-]\d{4}-\d{2}-\d{2}(?:_\d+)?\.xml",
+                                Path(name).name, re.I)
+        bwb = (header[1].decode() if header else filename[1] if filename else "").upper()
+    if not re.fullmatch(r"BWB[RV]\d{7}", bwb):
         return None
-    # KOOP dumps vary by generation; accept the standard element/attribute names and
-    # finally a date carried in the member name.
-    dm = re.search(
-        r"(?:geldigheidsdatum|geldig-van|geldig_van|inwerkingtreding)[^>0-9]{0,80}"
-        r"(?:>|[=\"'])\s*(\d{4}-\d{2}-\d{2})", sample, re.I)
-    if not dm:
-        dm = re.search(r"(\d{4}-\d{2}-\d{2})", name)
-    return (bwb.group(1).upper(), dm.group(1) if dm else "0001-01-01")
+    date = attrs.get("geldigheidsdatum") or attrs.get("inwerkingtreding")
+    if not date:
+        element = re.search(rb"<geldigheidsdatum>\s*(\d{4}-\d{2}-\d{2})", data[:8192])
+        match = re.search(r"\d{4}-\d{2}-\d{2}", name)
+        date = element[1].decode() if element else match[0] if match else "0001-01-01"
+    return bwb, date
 
 
 def _path_identity(name: str) -> tuple[str, str] | None:
@@ -186,8 +201,15 @@ class NLLegislationAdapter(BaseAdapter):
             while True:
                 records, next_record = self._sru_query(cql, start_record=start)
                 for rec in records:
+                    valid = rec.get("geldigheidsdatum") or ""
+                    if self.version_date:
+                        if valid and valid != self.version_date:
+                            continue
+                    elif valid > date.today().isoformat():
+                        continue
                     cur = latest.get(rec["identifier"])
-                    if cur is None or (rec.get("modified") or "") >= (cur.get("modified") or ""):
+                    key = (valid, rec.get("modified") or "")
+                    if cur is None or key >= (cur.get("geldigheidsdatum") or "", cur.get("modified") or ""):
                         latest[rec["identifier"]] = rec
                 pages += 1
                 if not next_record or not records or (max_pages is not None and pages >= max_pages):
@@ -195,14 +217,15 @@ class NLLegislationAdapter(BaseAdapter):
                 start = next_record
             if latest:
                 for rec in latest.values():
-                    date = self.version_date or rec.get("geldigheidsdatum")
+                    valid = self.version_date or rec.get("geldigheidsdatum")
                     sid = f"{rec['identifier']}@{self.version_date}" if self.version_date else rec["identifier"]
                     yield Stub(
                         stable_id=sid,
                         landing_url=f"{BASE_URL}/{rec['identifier']}",
                         title=rec.get("title"),
                         hint_date=_date(rec.get("modified")),  # watermark on modified
-                        hints={"geldig": date, "bwbid": rec["identifier"]},
+                        hints={"geldig": valid, "bwbid": rec["identifier"],
+                               "xml_url": rec.get("locatie_toestand")},
                     )
                 return
         # 2) Fallback: the configured id list, date resolved at fetch.
@@ -328,10 +351,19 @@ class NLLegislationAdapter(BaseAdapter):
             return None
         if raw is None:
             try:
-                resp = self._client.get(f"{BASE_URL}/{bwbid}/{date}/0/xml")
+                url = stub.hints.get("xml_url") or ""
+                # The XML lives on KOOP's public repository. wetten.overheid.nl
+                # can answer the equivalent route with a browser challenge (HTTP 200).
+                prefix = f"{REPOSITORY_URL}/{bwbid}/{date}_"
+                if not url.startswith(prefix):
+                    url = f"{BASE_URL}/{bwbid}/{date}/0/xml"
+                resp = self._client.get(url)
             except FetchError:
                 return None
             raw = resp.content
+        actual = _toestand_attributes(raw).get("bwb-id")
+        if actual and actual.upper() != bwbid.upper():
+            raise FetchError(f"{self.source}: requested {bwbid}, publisher XML identifies {actual}")
         parsed = parse("bwb", raw)
         if not parsed.text:
             return None
@@ -383,7 +415,9 @@ def _parse_sru_page(xml_bytes: bytes) -> tuple[list[dict], int | None]:
         fields: dict[str, str] = {}
         for el in record.iter():
             name = localname(el.tag)
-            if name in ("identifier", "title", "modified", "geldigheidsdatum"):
+            if name == "geldigheidsperiode_startdatum":
+                name = "geldigheidsdatum"
+            if name in ("identifier", "title", "modified", "geldigheidsdatum", "locatie_toestand"):
                 val = " ".join(element_text(el).split())
                 if val and name not in fields:
                     fields[name] = val

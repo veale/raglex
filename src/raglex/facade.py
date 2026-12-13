@@ -1016,7 +1016,7 @@ def _targeted_nl_legislation(candidate: str):
         return None
     from .adapters.registry import get_adapter
     return get_adapter("nl-legislation", ids=m.group(1).upper(),
-                       version_date=m.group(2), use_sru=False)
+                       version_date=m.group(2))
 
 
 def _targeted_fr_conseil_etat(candidate: str):
@@ -3990,6 +3990,53 @@ class Facade:
         return {"pinpointed_citers": row["pinned"] or 0,
                 "unpinpointed_citers": row["unpinned"] or 0}
 
+    @staticmethod
+    def _named_instrument(raw: str) -> str | None:
+        """Complete user-supplied titles whose identity is independent of the alias store."""
+        title = raw.casefold().strip()
+        if title in {"echr", "european convention on human rights",
+                     "convention for the protection of human rights and fundamental freedoms"}:
+            return "echr/convention"
+        if title == "grondwet":
+            return "BWBR0001840"
+        return None
+
+    @staticmethod
+    def _find_instrument_candidate(cat, candidate):
+        if candidate.casefold() in {"bwbr0001840", "nl:law:grondwet"}:
+            # Old KOOP bulk imports indexed an unrelated Benelux act under this
+            # number. Only the work node or an actual Grondwet version may satisfy it.
+            held_id = cat.find_document_id(candidate.upper())
+            hit = cat.get_document(held_id) if held_id else None
+            return held_id if hit and hit["title"].strip().casefold() == "grondwet" else None
+        return cat.find_document_id(candidate)
+
+    def _fr_code_parent(self, raw: str) -> str | None:
+        from .citations.french import code_key
+
+        if code_key(raw):
+            return self._held_instrument_titled(raw, "France")
+        return None
+
+    @staticmethod
+    def _fr_code_article(cat, title, pincite, parent=None):
+        from .citations.french import code_article_alias
+
+        label = pincite[0] if isinstance(pincite, list) and len(pincite) == 1 else pincite
+        if not isinstance(label, str):
+            return None
+        match = re.fullmatch(r"(?:art(?:icle)?\.?\s*)?((?:LO|[LRDA])?\s*\.?\s*\d+(?:-\d+)*[A-Z]?)",
+                             label.strip(), re.IGNORECASE)
+        if not match:
+            return None
+        alias = code_article_alias(title.split(" — Article ", 1)[0], match[1])
+        article = cat.find_document_id(alias) if alias else None
+        if article and parent:
+            row = cat.get_document(article)
+            if not row or _row_meta(row).get("code_cid") != parent:
+                return None
+        return article
+
     def _resolve_held_id(self, raw: str) -> tuple[str | None, str | None]:
         """Resolve a citation string / stable_id to (held_id, candidate_id). Shared by
         lookup() and citing_documents() so both accept the same identifiers: a neutral
@@ -4000,19 +4047,21 @@ class Facade:
         raw = (raw or "").strip()
         if not raw:
             return None, None
-        cand: str | None = None
+        cand = self._named_instrument(raw)
         hits = extract_citations(raw)
-        if hits and hits[0].candidate_id:
+        if not cand and hits and hits[0].candidate_id:
             cand = hits[0].candidate_id
         if not cand:
             fc = first_candidate(raw)
             cand = fc.value if fc else None
         with self._open() as (cat, _rs, _ts):
-            held = cat.find_document_id(cand) if cand else None
-            if held is None:
+            held = self._find_instrument_candidate(cat, cand) if cand else None
+            if held is None and (cand or "").upper() != "BWBR0001840":
                 if cat.get_document(raw) is not None:
                     held, cand = raw, raw
-            return held, cand
+        if held is None and cand is None:
+            held = cand = self._fr_code_parent(raw)
+        return held, cand
 
     # How many citing rows a browsable page carries, and how much snippet text each — kept
     # small so a page of citers is token-cheap; the agent pages/narrows to see more.
@@ -4054,6 +4103,16 @@ class Facade:
                     "note": ("Not held, so there is nothing in the corpus citing it. "
                              "lookup() it first (it will fetch the authority if it can), "
                              "then browse its citers here.")}
+        if held == "echr/convention" and anchor:
+            protocol = re.fullmatch(r"Article\s+(\d+)\s+of\s+Protocol\s+(?:No\.?\s*)?1",
+                                    anchor.strip(), re.IGNORECASE)
+            if protocol:
+                original = held
+                held, _ = self._resolve_held_id("coe/treaty/009")
+                if held is None:
+                    return {"target": original, "held": False,
+                            "error": "Protocol No. 1 is not held."}
+                anchor = f"Article {protocol[1]}"
         read_target = self.canonical_read_target(held)
         held = read_target["stable_id"]
         # Cache per full arg tuple: loading a mega-authority's incoming edges costs seconds
@@ -4316,7 +4375,7 @@ class Facade:
     def find(self, query: str, *, k: int = 10, jurisdiction: str | None = None,
              kind: str | None = None, source: str | None = None,
              doc_type: str | None = None, tag: str | None = None,
-             year_from: str | None = None) -> dict:
+             year_from: str | None = None, timeout_ms: int = 15_000) -> dict:
         """Locate documents by CITATION or TITLE — the reliable, embedding-independent way
         in. Two passes: (1) read the query AS A CITATION with the grammar and, if it
         resolves, hand you straight to that authority (call lookup() on it); (2) match your
@@ -4391,18 +4450,20 @@ class Facade:
             fulltext = self.freetext_search(
                 q, exact=False, limit=k,
                 jurisdictions=[jurisdiction] if jurisdiction else None,
-                doc_type=[kind] if kind else None, with_network=False,
+                doc_type=[kind] if kind else None, with_network=False, timeout_ms=timeout_ms,
             )
-            if not fulltext.get("items"):
+            if not fulltext.get("items") and not fulltext.get("error"):
                 relaxed = self._relaxed_find_query(q)
                 if relaxed:
                     fulltext = self.freetext_search(
                         relaxed, exact=False, limit=k,
                         jurisdictions=[jurisdiction] if jurisdiction else None,
-                        doc_type=[kind] if kind else None, with_network=False,
+                        doc_type=[kind] if kind else None, with_network=False, timeout_ms=timeout_ms,
                     )
                     if fulltext.get("items"):
                         out["relaxed_query"] = relaxed
+            if fulltext.get("error"):
+                out.update(error=fulltext["error"], timed_out=bool(fulltext.get("timed_out")))
             for r in fulltext.get("items", []):
                 results.append({
                     "stable_id": r["stable_id"], "title": r.get("title"),
@@ -4883,9 +4944,12 @@ class Facade:
         # "the Irish Data Protection Act 2018") settles a statute-name collision that no
         # grammar can. Strip it before reading the citation, and hold it to correct the
         # answer if the grammar resolves the name somewhere else.
-        raw, want_bucket = self._jurisdiction_qualifier(raw)
+        cand = self._named_instrument(raw)
+        want_bucket = None
+        if cand is None:
+            raw, want_bucket = self._jurisdiction_qualifier(raw)
+            cand = self._named_instrument(raw)
         # 1. resolve to a candidate id — the citation as written, an ECLI/CELEX, or a slug
-        cand: str | None = None
         cluster = re.fullmatch(
             r"https?://(?:www\.)?courtlistener\.com/opinion/(\d+)(?:/[^?#]*)?(?:[?#].*)?"
             r"|us-case/cl-(\d+)", raw, re.IGNORECASE,
@@ -4906,17 +4970,19 @@ class Facade:
         if not cand:
             fc = first_candidate(raw)
             cand = fc.value if fc else None
+        if cand and cand.casefold() == "nl:law:grondwet":
+            cand = "BWBR0001840"
         with self._open() as (cat, _rs, _ts):
             decision_year = re.search(r"\b(?:19|20)\d{2}\b", raw) if cand and cand.startswith("fr:pourvoi:") else None
             held_id = (cat.find_document_id(cand, decision_year=decision_year[0])
-                       if decision_year else cat.find_document_id(cand) if cand else None)
+                       if decision_year else self._find_instrument_candidate(cat, cand) if cand else None)
             if held_id is None:
                 # Maybe the agent passed a stable_id straight through.  Do not require
                 # slash/colon punctuation: dated consolidated CELEX ids are canonical
                 # stable ids too (for example ``02005L0029-20220528``).  Check even
                 # when a permissive citation grammar proposed another candidate: an
                 # exact held stable id is stronger evidence.
-                if cat.get_document(raw) is not None:
+                if cand != "BWBR0001840" and cat.get_document(raw) is not None:
                     held_id, cand = raw, raw
             if held_id is None:
                 # No candidate id doesn't mean no document. A classic law report
@@ -4926,7 +4992,8 @@ class Facade:
                 # this hop the whole alias table was unreachable from lookup: Donoghue
                 # came back "not held" while the corpus held it twice over.
                 probe = fold_citation(raw)
-                held_id = cat.find_document_id(probe) if probe else None
+                held_id = (self._find_instrument_candidate(cat, probe)
+                           if probe and cand != "BWBR0001840" else None)
         # 1b. the caller named a jurisdiction. Honour it: an Act title is not a global
         # key, and resolving "Data Protection Act 2018 (Ireland)" to the Westminster Act
         # is not a near miss, it is the wrong country's law. A held instrument of that
@@ -4938,6 +5005,19 @@ class Facade:
                     held_id, cand = in_jurisdiction, in_jurisdiction
             elif held_id and self._bucket_of_id(held_id) != want_bucket:
                 held_id = None          # → the not-held answer, with its external links
+        if held_id is None and cand is None and want_bucket in (None, "France"):
+            if pincite and not as_at:
+                with self._open() as (cat, _rs, _ts):
+                    held_id = cand = self._fr_code_article(cat, raw, pincite)
+            if held_id is None:
+                held_id = cand = self._fr_code_parent(raw)
+        if held_id and held_id.startswith("LEGITEXT") and pincite and not as_at:
+            with self._open() as (cat, _rs, _ts):
+                parent = cat.get_document(held_id)
+                if parent and not parent["has_text"]:
+                    article = self._fr_code_article(cat, parent["title"], pincite, held_id)
+                    if article:
+                        held_id = cand = article
         form = adapter = None
         if cand:
             form, _juris, adapter = _classify(cand, "case")
@@ -10470,7 +10550,7 @@ class Facade:
             c = first_candidate(ref)
             cand = c.value if c else ref
         cand = _act_level(cand)  # never fetch a section in isolation — fetch its Act
-        held_id = cat.find_document_id(cand)
+        held_id = self._find_instrument_candidate(cat, cand)
         held = cat.get_document(held_id) if held_id else None
         if held is not None and held["has_text"]:
             return {"candidate": cand, "present": True, "stored": 0, "outcome": "present"}
@@ -13744,7 +13824,7 @@ class Facade:
             # resolve — the same fix as harvest(); a single click shouldn't re-mine everything.
             self._extract_ids(cat, ts, [res["candidate"]])
             resolved = Resolver(cat).run_for_documents([res["candidate"]])
-            now = cat.find_document_id(res["candidate"])
+            now = self._find_instrument_candidate(cat, res["candidate"])
         self._invalidate_caches()
         return {"ref": ref, "candidate": res["candidate"],
                 "adapter": res.get("adapter"), "stored": res.get("stored", 0),
@@ -16463,7 +16543,8 @@ class Facade:
                         court: list[str] | None = None,
                         jurisdictions: list[str] | None = None,
                         year_from: int | None = None,
-                        with_network: bool = True) -> dict:
+                        with_network: bool = True, year_to: int | None = None,
+                        timeout_ms: int = 15_000, cancel_check=None) -> dict:
         """Free-text search over the gated scope, with literal quotation support."""
         import difflib
         import time
@@ -16552,6 +16633,8 @@ class Facade:
             filters["doc_type"] = wanted
         if year_from:
             filters["year_from"] = year_from
+        if year_to:
+            filters["year_to"] = year_to
         if court:
             from .citations.courts import KNOWN_COURTS
 
@@ -16565,7 +16648,8 @@ class Facade:
             filters["court"] = sorted(tokens)
         with self._open() as (cat, _rs, ts):
             res = fts.search(cat, ts, query, filters=filters, exact=exact,
-                             limit=limit, offset=offset)
+                             limit=limit, offset=offset, timeout_ms=timeout_ms,
+                             cancel_check=cancel_check)
             # Facets over the WHOLE result set, never the page. One metadata read
             # for every match, which also lets the client narrow a facet instantly
             # instead of asking the server again.
@@ -16876,7 +16960,8 @@ class Facade:
                            doc_type: list[str] | None = None,
                            court: list[str] | None = None,
                            year_from: int | None = None,
-                           passages: int = 3) -> dict:
+                           passages: int = 3, offset: int = 0, year_to: int | None = None,
+                           timeout_ms: int = 15_000, on_progress=None, cancel_check=None) -> dict:
         """Free-text search shaped for an agent rather than a browser.
 
         The web response carries compact metadata for every match — up to four
@@ -16890,7 +16975,8 @@ class Facade:
         an agent cannot see that from a single snippet."""
         res = self.freetext_search(
             query, exact=exact, limit=limit, sources=sources, doc_type=doc_type,
-            court=court, jurisdictions=jurisdictions, year_from=year_from)
+            court=court, jurisdictions=jurisdictions, year_from=year_from,
+            year_to=year_to, offset=offset, timeout_ms=timeout_ms, cancel_check=cancel_check)
         if res.get("error"):
             # never as an empty result: a rejected filter, or a query the index
             # refused, must not be readable as an answer about the corpus
@@ -16903,6 +16989,10 @@ class Facade:
                 "accepts": res.get("accepts"),
                 "hint": hint,
             }.items() if v}
+        if cancel_check and cancel_check():
+            return {"error": "Search cancelled."}
+        if on_progress:
+            on_progress(stage="reading matching passages", item="search_text")
         ids = [it["stable_id"] for it in res.get("items", [])]
         hydrated = {h["stable_id"]: h
                     for h in self.freetext_hydrate(ids=ids, query=query,
@@ -16935,6 +17025,7 @@ class Facade:
             "total": res.get("verified") if res.get("verified") is not None
                      else res.get("total"),
             "shown": len(items),
+            "offset": offset,
             "items": items,
             "facets": {k: v for k, v in {
                 # keyed by the PARAMETER name — a facet a reader cannot feed back into
@@ -16950,7 +17041,10 @@ class Facade:
                 {"id": c["stable_id"], "title": c.get("title"), "by": c["citing"]}
                 for c in ((res.get("network") or {}).get("cites") or [])[:8]],
         }
+        if items and offset + len(items) < len(res.get("matched") or []):
+            out["next_offset"] = offset + len(items)
         if res.get("truncated"):
+            out["truncated"] = True
             out["note"] = ("more than the candidate budget matched — the total is a "
                            "lower bound; narrow the query for an exact count")
         if res.get("notes"):

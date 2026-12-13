@@ -253,7 +253,7 @@ def scope_ready(cat, filters):
     return bool(sources) and sources <= ready
 
 
-def readiness(cat, filters):
+def readiness(cat, filters, *, timeout_ms=15_000):
     from ..storage.catalogue import _apply_filters, FtsQueryError
 
     if not scope_ready(cat, filters):
@@ -262,19 +262,19 @@ def readiness(cat, filters):
     sql, params = _apply_filters(
         'SELECT x.doc_id FROM doc_search_index x JOIN documents d ON d.stable_id=x.doc_id '
         f'WHERE x.version<>{VERSION} AND d.has_text=1', [], filters)
-    if cat._fts_query(sql+' LIMIT 1', params):
+    if cat._fts_query(sql+' LIMIT 1', params, timeout_ms=timeout_ms):
         raise FtsQueryError('Document search index has changed payloads awaiting refresh in this scope. '
                             'No complete result is available; run build-document-search.')
 
 
-def candidates(cat, parsed, filters, maximum, lexical=None):
+def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000):
     """Compile a safe candidate superset, with independent term evidence columns.
 
     NOT of an uncertain phrase contributes TRUE, never its false-positive set's
     complement. The document evaluator establishes exact truth before subtraction.
     """
     from ..storage.catalogue import _apply_filters, FtsQueryError
-    readiness(cat, filters)
+    readiness(cat, filters, timeout_ms=timeout_ms)
     projection_params = []
     params = []
     leaves = list({term_key(t): t for t in terms(parsed.node)}.values())
@@ -347,7 +347,7 @@ def candidates(cat, parsed, filters, maximum, lexical=None):
     # Projection bind markers precede version and WHERE predicate bind markers.
     params = projection_params+[VERSION]+params
     sql, params = _apply_filters(sql, params, filters)
-    rows = cat._fts_query(sql+' LIMIT ?', params+[maximum+1])
+    rows = cat._fts_query(sql+' LIMIT ?', params+[maximum+1], timeout_ms=timeout_ms)
     if len(rows) > maximum:
         raise FtsQueryError(f'Document verification budget ({maximum:,}) exceeded. '
                             'Narrow the scope; no complete result is available.')

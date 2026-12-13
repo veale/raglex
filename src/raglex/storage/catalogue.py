@@ -826,6 +826,9 @@ def _apply_filters(sql: str, params: list, filters: dict | None) -> tuple[str, l
     if filters.get("year_from"):
         sql += " AND d.decision_date >= ?"
         params.append(f"{filters['year_from']}-01-01")
+    if filters.get("year_to"):
+        sql += " AND d.decision_date < ?"
+        params.append(f"{int(filters['year_to']) + 1}-01-01")
     if filters.get("tag"):
         sql += " AND EXISTS (SELECT 1 FROM document_tags t WHERE t.doc_id = d.stable_id AND t.tag = ?)"
         params.append(filters["tag"])
@@ -5966,7 +5969,7 @@ class Catalogue:
         return [dict(r) for r in rows]
 
     def fts_search(self, tsquery: str, *, filters: dict | None = None,
-                   limit: int = 200) -> list[dict]:
+                   limit: int = 200, timeout_ms: int = 15_000) -> list[dict]:
         """Candidate documents for a compiled tsquery, best-ranked first.
 
         This is *narrowing*, not the answer: for an exact search the caller then
@@ -5990,10 +5993,10 @@ class Catalogue:
             sql, params = self._fts_scoped_sql(
                 "f.doc_id, f.part, f.char_start, f.heading, ts_rank_cd(f.tsv, query) AS rank",
                 tsquery, filters)
-        sql += " ORDER BY rank DESC LIMIT ?"
+        sql += " ORDER BY rank DESC, f.doc_id, f.part, f.char_start, f.heading LIMIT ?"
         params.append(limit)
         try:
-            rows = self._fts_query(sql, params)
+            rows = self._fts_query(sql, params, timeout_ms=timeout_ms)
         except Exception as exc:
             # A malformed tsquery is user input, not a bug — but "no hits" is the wrong
             # way to say so. Zero results is an ANSWER ABOUT THE CORPUS, and a reader
@@ -6002,7 +6005,8 @@ class Catalogue:
             raise FtsQueryError(str(exc)) from exc
         return [dict(r) for r in rows]
 
-    def fts_total(self, tsquery: str, *, filters: dict | None = None) -> int:
+    def fts_total(self, tsquery: str, *, filters: dict | None = None,
+                  timeout_ms: int = 15_000) -> int:
         """How many documents match, ignoring the candidate budget. Legal readers ask
         "how many judgments use this phrase" and expect a real number, so the count is
         computed rather than inferred from a truncated page."""
@@ -6019,7 +6023,7 @@ class Catalogue:
         if self._fts_filter_first(filters):
             sql, params = self._fts_scoped_sql("count(DISTINCT f.doc_id) AS n", tsquery, filters)
         try:
-            return self._fts_query(sql, params)[0]["n"]
+            return self._fts_query(sql, params, timeout_ms=timeout_ms)[0]["n"]
         except Exception as exc:
             raise FtsQueryError(str(exc)) from exc
 
@@ -6028,7 +6032,7 @@ class Catalogue:
         # when counting and ranking both run. SET LOCAL also restores the pool
         # connection's original limit after success or cancellation.
         with self.conn.transaction():
-            self.conn.execute(f"SET LOCAL statement_timeout = '{max(1, min(int(timeout_ms), 15000))}ms'")
+            self.conn.execute(f"SET LOCAL statement_timeout = '{max(1, min(int(timeout_ms), 300_000))}ms'")
             return self.conn.execute(sql, params).fetchall()
 
     @staticmethod
@@ -6905,7 +6909,7 @@ class Catalogue:
             """
             params: list[object] = [query, query, provider, model, model_version]
             sql, params = _apply_filters(sql, params, filters)
-            sql += " ORDER BY rank DESC LIMIT ?"
+            sql += " ORDER BY rank DESC, f.doc_id, f.part, f.char_start, f.heading LIMIT ?"
             params.append(limit)
             try:
                 rows = self.conn.execute(sql, params).fetchall()

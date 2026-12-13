@@ -96,7 +96,8 @@ def prepare(cat, parsed):
 
 
 def search(cat, ts, query, *, filters=None, exact=True, limit=25, offset=0,
-           maximum=doc.MAX_DOCUMENTS, seconds=25, ranking=True):
+           maximum=doc.MAX_DOCUMENTS, seconds=25, ranking=True,
+           timeout_ms=15_000, cancel_check=None):
     from .index import SearchResult, Hit, snippet, highlight_spans, _first_term_at
     from ..storage.catalogue import FtsQueryError
 
@@ -110,12 +111,14 @@ def search(cat, ts, query, *, filters=None, exact=True, limit=25, offset=0,
             parsed, lexical = prepare(cat, parse(query, exact=exact))
             if parsed.node is None:
                 raise FtsQueryError('Query contains no searchable terms; quote a phrase to retain stopwords.')
-            rows, leaves = storage.candidates(cat, parsed, filters, maximum, lexical)
+            rows, leaves = storage.candidates(cat, parsed, filters, maximum, lexical, timeout_ms=timeout_ms)
             out.candidates = len(rows)
             matching = []
             requires_text = doc.needs_text(parsed.node)
             has_positions = doc.positional(parsed.node, exact)
             for row in rows:
+                if cancel_check and cancel_check():
+                    return SearchResult(error="Search cancelled.")
                 if time.monotonic() > deadline:
                     raise FtsQueryError('statement timeout during document verification')
                 headings = json.loads(row['headings_json'])

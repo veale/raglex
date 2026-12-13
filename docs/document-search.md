@@ -64,6 +64,10 @@ a scoped build, or omit it for a global build. The admin endpoint is
 jurisdictions to build those groups first and then the rest. Set `min_free_gib`
 when the app data directory and PostgreSQL share a volume. The job checks that
 volume between batches and preserves its checkpoint if the reserve is reached.
+The deployment setting `RAGLEX_DOCUMENT_SEARCH_PRIORITY_SOURCES` accepts a
+comma-separated list of sources to certify ahead of the current checkpoint on
+the next start or resume. The priority pass preserves its own source/ID cursor
+and the original backfill cursor.
 A supplied positive `limit` is useful for
 bounded validation but cannot certify a partial source. Cancelled or failed jobs
 resume by source and stable ID, advancing only after indexing the document or

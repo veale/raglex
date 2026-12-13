@@ -105,7 +105,8 @@ def _write_document(cat, ts, source, row, *, keep_running):
 
 
 def build(facade, *, sources=None, jurisdictions=None, min_free_gib=None, after_source='', after_stable_id='',
-          limit=None, on_progress=None, cancel_check=None, _resume_run_id=None):
+          limit=None, on_progress=None, cancel_check=None, _resume_run_id=None,
+          priority_sources=(), priority_source='', priority_after_stable_id=''):
     # JobManager supplies a lineage ID to every checkpointed runner. This runner's
     # source/ID checkpoint, rather than a document annotation, is its durable cursor.
     if limit is not None and (not isinstance(limit, int) or limit < 1):
@@ -123,6 +124,7 @@ def build(facade, *, sources=None, jurisdictions=None, min_free_gib=None, after_
     blocked_sources = {}
     attempt_id = uuid4().hex
     phase = ['', 0]
+    prepass = False
 
     def progress(stage, item, checkpoint=None):
         if on_progress:
@@ -131,6 +133,12 @@ def build(facade, *, sources=None, jurisdictions=None, min_free_gib=None, after_
             event = dict(stage=stage, item=item, done=state['examined']-phase[1],
                          examined_total=state['examined'])
             if checkpoint:
+                if prepass:
+                    checkpoint = {
+                        'source': after_source, 'after_stable_id': after_stable_id,
+                        'priority_source': checkpoint['source'],
+                        'priority_after_stable_id': checkpoint['after_stable_id'],
+                    }
                 event['_checkpoint'] = checkpoint
             on_progress(**event)
 
@@ -262,8 +270,19 @@ def build(facade, *, sources=None, jurisdictions=None, min_free_gib=None, after_
             if after_source and after_source not in targets:
                 return dict(state, error='Resume source is absent from the source inventory; start a new walk')
             start = targets.index(after_source) if after_source else 0
+            # A newly urgent jurisdiction can be certified ahead of the current
+            # source without resetting the original backfill cursor.
+            ready = {row['source'] for row in cat.conn.execute(
+                'SELECT source FROM doc_search_sources WHERE version=?', [VERSION]).fetchall()} if priority_sources else set()
+            first = [source for source in dict.fromkeys(priority_sources)
+                     if source in targets and source not in ready and source != after_source]
+            prepass = True
+            for source in first:
+                walk(cat, ts, source, priority_after_stable_id if source == priority_source else '')
+            prepass = False
             for source in targets[start:]:
-                walk(cat, ts, source, after_stable_id if source == after_source else '')
+                if source not in first:
+                    walk(cat, ts, source, after_stable_id if source == after_source else '')
             if sources:
                 # A scoped resume can start after a source which left failures.
                 for source in targets[:start]:

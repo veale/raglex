@@ -160,7 +160,16 @@ Tasks extension at protocol 2026-07-28 or later. The client then calls:
 - `tasks/get`, which reads the job;
 - `tasks/cancel`, which stops it.
 
-Every other call, and every other client, gets the synchronous reply with `job_id`.
+A Tasks-capable client's `search` or `search_text` runs as a reader-authorized
+job. If it finishes within 1.5 seconds the call returns its ordinary search
+reply. Otherwise it returns a task and `tasks/get` delivers the same search
+reply when the job finishes. Clients without the extension can pass
+`background=true` and poll `search_result(task_id)`. Synchronous searches keep
+their short database budget. Background search statements can run for up to
+300 seconds and two reader searches can run alongside maintenance jobs.
+A search interrupted by a restart reports that it needs to be submitted again.
+
+Other maintenance clients receive the original synchronous reply with `job_id`.
 
 **The server stores no tasks.** The task id is an HMAC-signed token. It holds:
 

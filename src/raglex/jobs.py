@@ -95,7 +95,7 @@ DEDUP_KINDS = frozenset({
 # harvest. These checks have their own two-worker bound below so browser tabs cannot
 # create an unlimited set of publisher requests and database connections.
 QUEUE_EXEMPT_KINDS = frozenset({
-    "static-export", "static-bundle", "sync-eu-consolidations",
+    "static-export", "static-bundle", "sync-eu-consolidations", "mcp-search",
 })
 
 # Resume is an explicit contract, not a blanket promise that "idempotent" means no
@@ -462,7 +462,32 @@ def _queue_fulltext_builds(facade, params, progress, cancel):
             **({"error": "some full-text source jobs could not be queued"} if errors else {})}
 
 
+def _build_document_search(facade, params, progress, cancel):
+    from .fulltext.build_documents import build
+
+    value = facade.settings.resolve("RAGLEX_DOCUMENT_SEARCH_PRIORITY_SOURCES") or ""
+    priority = [source.strip() for source in value.split(",") if source.strip()]
+    return build(facade, **params, priority_sources=priority,
+                 on_progress=progress, cancel_check=cancel)
+
+
+def _mcp_search(facade, params, progress, cancel):
+    tool = params["tool"]
+    args = params["args"]
+    if cancel():
+        return {}
+    progress(stage="searching the corpus", item=tool)
+    if tool == "search_text":
+        result = facade.freetext_for_agent(**args, timeout_ms=300_000,
+                                           on_progress=progress, cancel_check=cancel)
+    else:
+        result = facade.find(**args, timeout_ms=300_000)
+    # Tool errors belong to the caller, not the corpus maintenance feedback queue.
+    return {"search_result": result, "tool": tool, "k": args.get("k", 10)}
+
+
 RUNNERS: dict[str, Callable] = {
+    "mcp-search": _mcp_search,
     "repair-courtlistener-metadata": lambda f, p, cb, cancel: __import__(
         "raglex.adapters.courtlistener_metadata", fromlist=["repair"]).repair(
             f, **p, on_progress=cb, cancel_check=cancel),
@@ -470,9 +495,7 @@ RUNNERS: dict[str, Callable] = {
     "benchmark-document-search": lambda f, p, cb, cancel: __import__(
         'raglex.fulltext.benchmark', fromlist=['run']).run(
             f, **p, on_progress=cb, cancel_check=cancel),
-    "build-document-search": lambda f, p, cb, cancel: __import__(
-        'raglex.fulltext.build_documents', fromlist=['build']).build(
-            f, **p, on_progress=cb, cancel_check=cancel),
+    "build-document-search": _build_document_search,
     "queue-fulltext": _queue_fulltext_builds,
     "measure-fts-coverage": _measure_fts_coverage,
     "purge-invalid-shorthands": lambda f,p,cb,cancel: f.purge_shorthands(
@@ -790,7 +813,7 @@ class JobManager:
                            or (kind == "build-fts" and any(j["kind"] == "build-fts" for j in running))
                            # Reader-triggered checks bypass long harvests, but opening
                            # many acts must not create an unbounded set of DB/network workers.
-                           or (kind == "sync-eu-consolidations"
+                           or (kind in {"sync-eu-consolidations", "mcp-search"}
                                and sum(j["kind"] == kind for j in running) >= 2))
             status = "queued" if (queue or at_capacity or not job_window_open(kind, params, cat)) else "running"
             cat.create_job(job_id, kind, label, params, origin=self.origin,
@@ -823,7 +846,7 @@ class JobManager:
             for q in cat.queued_jobs():
                 if self._slots_used(running) >= cap and q["kind"] not in QUEUE_EXEMPT_KINDS:
                     continue
-                if (q["kind"] == "sync-eu-consolidations"
+                if (q["kind"] in {"sync-eu-consolidations", "mcp-search"}
                         and sum(j["kind"] == q["kind"] for j in running) >= 2):
                     continue
                 p = json.loads(q["params_json"] or "{}")
@@ -955,7 +978,7 @@ class JobManager:
             # into tens of seconds. Bounded, so backlog work still drains under sustained
             # use; falls back to the plain tiny GIL-yield when nobody is active.
             from . import interactive
-            if not interactive.throttle_for_interactive(cancel_check) and self.yield_s:
+            if kind != "mcp-search" and not interactive.throttle_for_interactive(cancel_check) and self.yield_s:
                 time.sleep(self.yield_s)
 
         def pulse() -> None:
@@ -974,6 +997,9 @@ class JobManager:
             on_progress(stage=f"starting {kind}", done=0)
             result = RUNNERS[kind](self.facade, {k: v for k, v in params.items()
                                                 if k != "_acquisition_window"}, on_progress, cancel_check)
+            if kind == "mcp-search":
+                state["last_poll"] = 0.0
+                cancel_check()
             error = _result_error(result)
             status = "cancelled" if state["cancel"] else "error" if error else "done"
             if error and not state["cancel"]:
@@ -1289,6 +1315,11 @@ class JobManager:
                 params['after_source'] = checkpoint['source']
             if 'after_stable_id' in checkpoint:
                 params['after_stable_id'] = checkpoint['after_stable_id']
+            for key in ('priority_source', 'priority_after_stable_id'):
+                if key in checkpoint:
+                    params[key] = checkpoint[key]
+                else:
+                    params.pop(key, None)
         # A whole-source reparse / re-anchor continues from the last stable_id it committed.
         if (row.get("kind") in ("reparse-source", "reanchor-citations", "repair-eu-annexes", "repair-eu-case-copies")
                 and checkpoint.get("after_stable_id")

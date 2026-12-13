@@ -79,12 +79,16 @@ class ListReply(Reply):
 
 
 class SearchReply(Reply):
+    task_id: str | None = _opt("Handle for search_result when the search runs in the background.")
     query: str | None = _opt("The query as received.")
     results: list[dict] | None = _opt("Matching documents, best first.")
     total_shown: int | None = _opt("How many rows are in `results`.")
 
 
 class SearchTextReply(Reply):
+    task_id: str | None = _opt("Handle for search_result when the search runs in the background.")
+    offset: int | None = _opt("Offset of this page in the ranked results.")
+    next_offset: int | None = _opt("Offset to request for the next page, when available.")
     query: str | None = _opt("The query as received.")
     exact: bool | None = _opt("Whether quoted phrases were matched literally.")
     total: int | None = _opt("Documents matching. A LOWER BOUND when `truncated` is true.")

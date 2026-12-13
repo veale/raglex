@@ -615,3 +615,36 @@ def test_staged_rollout_resumes_in_jurisdiction_order(indexed):
     resumed = build(facade, jurisdictions=priority, after_source='z-uk', after_stable_id='b')
     assert resumed['complete'] and resumed['sources_complete'] == ['z-uk', 'a-eu']
     assert scope_ready(cat, None)
+
+
+def test_priority_pass_resumes_without_losing_primary_cursor(indexed):
+    from raglex.fulltext.build_documents import build
+
+    cat, ts, add = indexed
+    add('a', 'primary first', source='de')
+    add('b', 'primary next', source='de')
+    add('c', 'priority first', source='echr')
+    add('d', 'priority next', source='echr')
+    cat.conn.execute("DELETE FROM doc_search_index WHERE doc_id <> 'a'")
+    cat.conn.execute('DELETE FROM doc_search_sources')
+
+    @contextmanager
+    def opened():
+        yield cat, None, ts
+
+    facade = SimpleNamespace(_open=opened)
+    checkpoints = []
+
+    def progress(**event):
+        if event.get('_checkpoint'):
+            checkpoints.append(event['_checkpoint'])
+
+    first = build(facade, after_source='de', after_stable_id='a', priority_sources=['echr'],
+                  limit=1, on_progress=progress)
+    assert not first['complete']
+    assert checkpoints[-1] == {'source': 'de', 'after_stable_id': 'a',
+                               'priority_source': 'echr', 'priority_after_stable_id': 'c'}
+    resumed = build(facade, after_source='de', after_stable_id='a', priority_sources=['echr'],
+                    priority_source='echr', priority_after_stable_id='c')
+    assert resumed['complete'] and resumed['sources_complete'] == ['echr', 'de']
+    assert resumed['indexed'] == 2 and resumed['skipped'] == 0

@@ -35,7 +35,7 @@ from .mcp_ext import contract, elicit, resources, web
 from .mcp_ext.contract import (
     BodyReply, CitatorReply, CitingReply, DocumentReply, FeedbackReply, GraphReply,
     HoldingsReply, ListReply, LookupManyReply, LookupReply, MaintenanceReply,
-    PreparatoryReply, ProvisionReply, RelatedReply, SearchReply, SearchTextReply,
+    PreparatoryReply, ProvisionReply, RelatedReply, Reply, SearchReply, SearchTextReply,
     StatusReply, WithinDocumentReply,
 )
 
@@ -201,10 +201,12 @@ def build_server(config: Config | None = None) -> MCPServer:
     if _auth is not None:
         from .web.auth import session_secret
         secret = session_secret(facade)
+    extensions = _extensions(facade, secret)
+    search_tasks = extensions[-1]
     common = dict(
         instructions=_INSTRUCTIONS + web.instructions_line(base),
         website_url=base,
-        extensions=_extensions(facade, secret),
+        extensions=extensions,
     )
     if _auth is not None:
         _provider = build_provider(facade)
@@ -267,7 +269,8 @@ def build_server(config: Config | None = None) -> MCPServer:
     def search(query: str, k: int = 10, jurisdiction: Optional[str] = None,
                kind: Optional[str] = None, source: Optional[str] = None,
                doc_type: Optional[str] = None, tag: Optional[str] = None,
-               year_from: Optional[str] = None) -> Annotated[CallToolResult, SearchReply]:
+               year_from: Optional[str] = None,
+               background: bool = False) -> Annotated[CallToolResult, SearchReply]:
         """Find documents by CITATION or by TITLE / party / act name — the reliable way in.
         It reads the query as a citation first (and hands you to lookup() if it resolves),
         then matches your words against document TITLES and ids.
@@ -279,17 +282,26 @@ def build_server(config: Config | None = None) -> MCPServer:
         embedding index is empty, so a natural-language question matches nothing. For a specific provision and who cites it, use lookup(citation,
         pincite=…) → citing_documents(). Scope with ``jurisdiction`` (ISO code like "fr"
         or a name), ``kind`` ("cases" | "administrative" | "legislation" | "guidance"),
-        or source/doc_type/tag/year_from."""
-        return respond("search", facade.find(
-            query, k=k, jurisdiction=jurisdiction, kind=kind, source=source,
-            doc_type=doc_type, tag=tag, year_from=year_from), {"k": k})
+        or source/doc_type/tag/year_from. Use background=True and poll search_result
+        on clients without native Tasks when a search needs more time."""
+        args = dict(query=query, k=max(1, min(k, 50)), jurisdiction=jurisdiction,
+                    kind=kind, source=source, doc_type=doc_type, tag=tag, year_from=year_from)
+        pending = search_tasks.start_search("search", args, background=background)
+        if pending is not None:
+            return pending
+        result = facade.find(**args)
+        if result.get("timed_out"):
+            result["hint"] = "Repeat with background=True, then poll search_result with the task_id."
+        return respond("search", result, {"k": args["k"]})
 
     @mcp.tool(annotations=_READ_ONLY)
     def search_text(query: str, limit: int = 10, exact: bool = True,
                     jurisdiction: Optional[str] = None, source: Optional[str] = None,
                     doc_type: Optional[str] = None, court: Optional[str] = None,
                     year_from: Optional[int] = None,
-                    passages: int = 3) -> Annotated[CallToolResult, SearchTextReply]:
+                    passages: int = 3, offset: Annotated[int, Field(ge=0)] = 0,
+                    year_to: Optional[int] = None,
+                    background: bool = False) -> Annotated[CallToolResult, SearchTextReply]:
         """Search the FULL TEXT of the corpus — where something is said, rather than
         which document it is.
 
@@ -312,13 +324,29 @@ def build_server(config: Config | None = None) -> MCPServer:
         returned ``facets`` are keyed by these same parameter names, so a facet can be
         fed straight back as a filter. Call search_coverage() for what is indexed: a
         jurisdiction that is not indexed returns nothing, which is not the same as the
-        corpus not holding it."""
+        corpus not holding it. Use year_to for an inclusive upper year and follow
+        next_offset with the same filters to page through matches. On clients without
+        native Tasks, use background=True and poll search_result for slow searches."""
         split = lambda v: [x for x in (v or "").split(",") if x]  # noqa: E731
-        return respond("search_text", facade.freetext_for_agent(
-            query, limit=min(limit, 50), exact=exact,
-            jurisdictions=split(jurisdiction) or None, sources=split(source) or None,
-            doc_type=split(doc_type) or None, court=split(court) or None,
-            year_from=year_from, passages=max(0, min(passages, 10))))
+        args = dict(query=query, limit=max(1, min(limit, 50)), exact=exact,
+                    jurisdictions=split(jurisdiction) or None, sources=split(source) or None,
+                    doc_type=split(doc_type) or None, court=split(court) or None,
+                    year_from=year_from, year_to=year_to, offset=offset,
+                    passages=max(0, min(passages, 10)))
+        pending = search_tasks.start_search("search_text", args, background=background)
+        if pending is not None:
+            return pending
+        result = facade.freetext_for_agent(**args)
+        if result.get("timed_out"):
+            result["hint"] = "Repeat with background=True, then poll search_result with the task_id."
+        return respond("search_text", result)
+
+    @mcp.tool(annotations=_READ_ONLY)
+    def search_result(task_id: str) -> Annotated[CallToolResult, Reply]:
+        """Poll a background search from search() or search_text(). A working status
+        means the search is still in progress. A finished call returns the original
+        search's results, counts and links, or its error."""
+        return search_tasks.search_result(task_id)
 
     @mcp.tool(annotations=_READ_ONLY)
     def search_within_document(stable_id: str, query: str, limit: int = 20,
