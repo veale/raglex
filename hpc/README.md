@@ -237,3 +237,5 @@ rows changed during transport and certifies sources.
 `--gin-pending-mib` changes the pending-list threshold for the publishing
 transaction only. Start with the default and check live search latency when
 testing a larger threshold.
+`--background-gin-cleanup` lets a separate connection merge the body phrase
+index's pending entries while publication continues.

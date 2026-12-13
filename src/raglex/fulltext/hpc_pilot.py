@@ -403,6 +403,7 @@ def main():
     parser.add_argument("--wait-seconds", type=int, default=0)
     parser.add_argument("--limit-shards", type=int)
     parser.add_argument("--gin-pending-mib", type=int, default=16)
+    parser.add_argument("--background-gin-cleanup", action="store_true")
     args = parser.parse_args()
     if args.mode == "myriad":
         # Slurm owns the worker lifecycle. Its published shard marker is the

@@ -5,6 +5,8 @@ import gzip
 import hashlib
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 import time
 
@@ -135,6 +137,14 @@ def _publish_shard(db, textstore, directory, shard, number, cancel_check, *, gin
             "input_sha256": shard["sha256"]}
 
 
+def _clean_body_keys(db):
+    from psycopg.rows import tuple_row
+
+    with db.cursor(row_factory=tuple_row) as cursor:
+        cursor.execute("SELECT gin_clean_pending_list('doc_search_body_keys_idx'::regclass)")
+        return cursor.fetchone()[0]
+
+
 def publish(_facade, params, on_progress, cancel_check):
     import psycopg
     from psycopg.rows import dict_row
@@ -152,17 +162,54 @@ def publish(_facade, params, on_progress, cancel_check):
     gin_pending_mib = params.get("gin_pending_mib", 16)
     if not 4 <= gin_pending_mib <= 64:
         raise ValueError("The session GIN pending list limit must be between 4 and 64 MiB")
+    dsn = os.environ["RAGLEX_PILOT_SOURCE_DSN"]
     deadline = time.monotonic() + params.get("wait_seconds", 0)
-    with psycopg.connect(os.environ["RAGLEX_PILOT_SOURCE_DSN"], autocommit=True,
-                         row_factory=dict_row, options="-c application_name=raglex-myriad-publisher") as db:
+    cleaner_connection = (psycopg.connect(dsn, autocommit=True,
+                                           options="-c application_name=raglex-myriad-gin-cleanup "
+                                           "-c statement_timeout=600000")
+                          if params.get("background_gin_cleanup") else nullcontext())
+    with (
+        cleaner_connection as cleaner,
+        ThreadPoolExecutor(max_workers=1) as maintenance,
+        psycopg.connect(dsn, autocommit=True, row_factory=dict_row,
+                        options="-c application_name=raglex-myriad-publisher") as db,
+    ):
         if _environment(db) != manifest["environment"]:
             raise ValueError("Publication database differs from the export environment")
+        cleanup = None
+        last_cleanup = -20
+
+        def cancelled():
+            if not cancel_check():
+                return False
+            if cleanup is not None and not cleanup.done():
+                cleaner.cancel()
+            return True
+
+        def record_cleanup():
+            try:
+                pages = cleanup.result(timeout=3)
+            except psycopg.Error:
+                result["gin_cleanup_failures"] = result.get("gin_cleanup_failures", 0) + 1
+            else:
+                result["gin_pages_cleaned"] = result.get("gin_pages_cleaned", 0) + pages
+
+        def schedule_cleanup():
+            nonlocal cleanup, last_cleanup
+            if (cleaner is None or imported_now - last_cleanup < 20
+                    or cleanup is not None and not cleanup.done()):
+                return
+            if cleanup is not None:
+                record_cleanup()
+            cleanup = maintenance.submit(_clean_body_keys, cleaner)
+            last_cleanup = imported_now
+
         while pending:
-            if cancel_check():
+            if cancelled():
                 return result
             advanced = False
             for number, shard in list(pending.items()):
-                if cancel_check():
+                if cancelled():
                     return result
                 name = f"shard-{number:04d}.json"
                 marker = markers / name
@@ -172,20 +219,21 @@ def publish(_facade, params, on_progress, cancel_check):
                         raise ValueError(f"Publication checkpoint differs from source manifest: {name}")
                 elif ((directory / "myriad" / name).exists()
                       and (directory / "myriad" / f"rows-{number:04d}.csv.gz").exists()):
+                    schedule_cleanup()
                     _progress(on_progress, "publishing compiled search rows", name, result["shards"],
                               len(manifest["shards"]))
                     for attempt in range(4):
                         try:
-                            outcome = _publish_shard(db, textstore, directory, shard, number, cancel_check,
+                            outcome = _publish_shard(db, textstore, directory, shard, number, cancelled,
                                                      gin_pending_mib=gin_pending_mib)
                             break
                         except (psycopg.errors.DeadlockDetected, psycopg.errors.LockNotAvailable,
                                 psycopg.errors.SerializationFailure):
-                            if attempt == 3 or cancel_check():
+                            if attempt == 3 or cancelled():
                                 raise
                             time.sleep(attempt + 1)
                         except psycopg.errors.QueryCanceled as exc:
-                            if (attempt == 3 or cancel_check()
+                            if (attempt == 3 or cancelled()
                                     or "statement timeout" not in (exc.diag.message_primary or "")):
                                 raise
                             _progress(on_progress, "retrying a timed-out publication", name,
@@ -206,4 +254,13 @@ def publish(_facade, params, on_progress, cancel_check):
                     return {**result, "error": f"{len(pending)} Myriad shards are still missing"}
                 _progress(on_progress, "waiting for returned shards", "", result["shards"], len(manifest["shards"]))
                 time.sleep(3)
+        if cleanup is not None:
+            _progress(on_progress, "finishing background GIN cleanup", "document phrase keys",
+                      result["shards"], len(manifest["shards"]))
+            while not cancelled():
+                try:
+                    record_cleanup()
+                    break
+                except TimeoutError:
+                    continue
     return result

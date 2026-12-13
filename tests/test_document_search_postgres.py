@@ -680,7 +680,7 @@ def test_myriad_publish_preserves_current_rows_and_rejects_changed_text(indexed,
     import json
 
     from raglex.fulltext.hpc_pilot import _COLUMNS, _file_record
-    from raglex.fulltext.hpc_publish import _publish_shard
+    from raglex.fulltext.hpc_publish import _clean_body_keys, _publish_shard
     from raglex.fulltext.storage import put
     from raglex.storage.textstore import segment_digest
 
@@ -727,3 +727,4 @@ def test_myriad_publish_preserves_current_rows_and_rejects_changed_text(indexed,
     assert [row["doc_id"] for row in ready] == ["current", "good"]
     retry = _publish_shard(raw, ts, tmp_path, shard, 1, lambda: False)
     assert retry["published"] == 0 and retry["skipped"] == 4
+    assert _clean_body_keys(raw) >= 0
