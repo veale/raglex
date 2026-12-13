@@ -16699,6 +16699,7 @@ class Facade:
             "items": items, "total": res.total, "verified": res.verified,
             **({"error": res.error} if res.error else {}),
             **({"timed_out": True} if res.timed_out else {}),
+            **({"search_route": res.route} if res.route else {}),
             "candidates": res.candidates, "truncated": res.truncated,
             "notes": [*notes, *res.notes], "exact": exact,
             "tsquery": res.tsquery, "scope": allowed,
@@ -17041,6 +17042,9 @@ class Facade:
                 {"id": c["stable_id"], "title": c.get("title"), "by": c["citing"]}
                 for c in ((res.get("network") or {}).get("cites") or [])[:8]],
         }
+        if res.get("search_route") == "scoped_text_scan":
+            out["search_route"] = res["search_route"]
+            out["order"] = "stable document ID"
         if items and offset + len(items) < len(res.get("matched") or []):
             out["next_offset"] = offset + len(items)
         if res.get("truncated"):

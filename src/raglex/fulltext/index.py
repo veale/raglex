@@ -66,6 +66,7 @@ class SearchResult:
     #: set when the database REFUSED the query. Distinct from "no documents match",
     #: which is what an empty result set would otherwise be taken to mean.
     error: str | None = None
+    route: str | None = None
 
 
 # -- literal verification ------------------------------------------------------
@@ -223,6 +224,76 @@ def snippet(text: str, at: int | None, *, width: int = 320) -> str:
 
 
 # -- searching -----------------------------------------------------------------
+def _scan_scoped_phrase(cat, ts, parsed, filters, *, limit, offset, timeout_ms, cancel_check):
+    """Verify a bounded, explicitly scoped phrase against the stored text.
+
+    The legacy positional GIN index may have to recheck a common phrase across
+    every jurisdiction before it can apply the scope. A modest scope can be read
+    directly while its document-level pair index is still building.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ..storage.catalogue import _apply_filters
+
+    phrase = parsed.node
+    if not parsed.exact or not isinstance(phrase, Phrase) or phrase.distance > 1:
+        return None
+    filters = filters or {}
+    scope = filters.get("source_or_court") or {}
+    if not (filters.get("source") or scope.get("sources")) or (
+            scope.get("courts") and not filters.get("source")):
+        return None
+    maximum = 100_000
+    started = time.monotonic()
+    sql, args = _apply_filters(
+        "SELECT d.stable_id,d.payload_hash,d.title FROM documents d WHERE d.has_text=1",
+        [], filters)
+    try:
+        rows = cat._fts_query(sql + " LIMIT ?", args + [maximum + 1], timeout_ms=min(45_000, timeout_ms))
+    except Exception:
+        # The existing indexed path remains available if a scope cannot be
+        # enumerated cheaply. An unsuccessful probe says nothing about holdings.
+        return None
+    if len(rows) > maximum:
+        return None
+
+    deadline = started + timeout_ms / 1000
+    pattern = _literal_re(phrase)
+
+    def hit(row):
+        sid, payload = row["stable_id"], row["payload_hash"]
+        text = ts.get(payload, preserve_newlines=True)
+        match = pattern.search(text)
+        if match:
+            at, fragment = match.start(), snippet(text, match.start())
+        else:
+            headings = [(row["title"] or "", 0)]
+            headings.extend((segment.label, segment.char_start) for segment in ts.get_segments(payload))
+            heading = next(((label, start) for label, start in headings
+                            if label and pattern.search(label)), None)
+            if heading is None:
+                return None
+            fragment, at = heading
+        return Hit(sid, 0.0, at, fragment, highlight_spans(fragment, parsed))
+
+    matches = []
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        for start in range(0, len(rows), 128):
+            if cancel_check():
+                return SearchResult(error="Search cancelled.")
+            if time.monotonic() >= deadline:
+                return SearchResult(timed_out=True, error="Scoped phrase verification exceeded its time budget.")
+            try:
+                matches.extend(found for found in workers.map(hit, rows[start:start + 128])
+                               if found is not None)
+            except (OSError, TypeError, ValueError):
+                return SearchResult(error="A document in scope could not be read. No complete result is available.")
+    matches.sort(key=lambda found: found.doc_id)
+    return SearchResult(hits=matches[offset:offset + limit], matched=[found.doc_id for found in matches],
+                        total=len(matches), verified=len(matches), candidates=len(rows),
+                        took_ms=int((time.monotonic() - started) * 1000), route="scoped_text_scan")
+
+
 def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = True,
            limit: int = 25, offset: int = 0,
            budget: int = CANDIDATE_BUDGET, timeout_ms: int = 15_000,
@@ -241,6 +312,11 @@ def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = Tr
                                    seconds=max(25, timeout_ms / 1000), cancel_check=cancel_check)
     t0 = time.perf_counter()
     parsed = parse(query, exact=exact)
+    if getattr(cat, 'backend', None) == 'postgres' and cancel_check and not parsed.notes:
+        scanned = _scan_scoped_phrase(cat, ts, parsed, filters, limit=limit, offset=offset,
+                                      timeout_ms=timeout_ms, cancel_check=cancel_check)
+        if scanned is not None:
+            return scanned
     tsq = to_tsquery(parsed, exact=exact)
     out = SearchResult(notes=list(parsed.notes), tsquery=tsq)
     if getattr(cat, 'backend', None) == 'postgres':

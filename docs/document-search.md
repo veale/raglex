@@ -55,7 +55,10 @@ and is deferred above 5,000 matches. Neither changes counts or facets.
 Deploy writer invalidation and publication hooks before certifying a corpus that
 older writers could otherwise change unnoticed. The dispatcher uses the new
 evaluator when every source in the query scope is certified. During backfill,
-other queries stay on the legacy route and carry a rollout note. A global query
+other queries stay on the legacy route and carry a rollout note. A background
+search for one exact quotation can read up to 100,000 stored bodies and their
+headings directly when the requested sources bound the scope. These results
+page in stable document-ID order and report the search route. A global query
 switches after global certification.
 
 Run the durable `build-document-search` job with `sources` as a nonempty list for

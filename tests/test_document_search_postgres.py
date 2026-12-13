@@ -648,3 +648,18 @@ def test_priority_pass_resumes_without_losing_primary_cursor(indexed):
                     priority_source='echr', priority_after_stable_id='c')
     assert resumed['complete'] and resumed['sources_complete'] == ['echr', 'de']
     assert resumed['indexed'] == 2 and resumed['skipped'] == 0
+
+
+def test_background_literal_scans_uncertified_scope_by_complete_body(indexed):
+    from raglex.fulltext.index import search as dispatch
+
+    cat, ts, add = indexed
+    add('a', 'the right to\neducation', source='echr')
+    add('b', 'an unrelated judgment', source='echr')
+    add('c', 'the right to education', source='other')
+    cat.conn.execute('DELETE FROM doc_search_sources')
+    cat.conn.execute('DELETE FROM doc_fts')
+    result = dispatch(cat, ts, '"right to education"', filters={'source': ['echr']},
+                      timeout_ms=300_000, cancel_check=lambda: False)
+    assert result.route == 'scoped_text_scan'
+    assert result.matched == ['a'] and result.verified == 1 and result.candidates == 2
