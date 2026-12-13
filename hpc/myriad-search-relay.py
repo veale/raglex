@@ -118,6 +118,7 @@ def export_wave(production, directory, source, cursor, size):
     directory.mkdir(exist_ok=True)
     if not (directory / "input.json").exists():
         local_job(production, directory, "export", "--outstanding", "--shard-size", "125",
+                  "--doc-types", '["judgment","decision","opinion"]',
                   "--sources", json.dumps({source: size}), "--after", json.dumps({source: cursor}))
     manifest = json.loads((directory / "input.json").read_text())
     if list(manifest["requested"]) != [source] or manifest["after"].get(source, "") != cursor:

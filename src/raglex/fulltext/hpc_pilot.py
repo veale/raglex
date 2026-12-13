@@ -76,6 +76,9 @@ def export(_facade, params, on_progress, cancel_check):
     sources = params["sources"]
     outstanding = bool(params.get("outstanding"))
     shard_size = params.get("shard_size", 250)
+    doc_types = params.get("doc_types", ["judgment"])
+    if not doc_types or not set(doc_types) <= {"judgment", "decision", "opinion"}:
+        raise ValueError("Select published court records by their stored document types")
     if not 1 <= shard_size <= 250:
         raise ValueError("Shard size must be between 1 and 250")
     if not sources or not all(0 < count <= 50_000 for count in sources.values()):
@@ -86,6 +89,7 @@ def export(_facade, params, on_progress, cancel_check):
         result = json.loads(destination.read_text())
         if (result.get("requested", result["counts"]) != sources or result.get("after", {}) != cursors
                 or result.get("outstanding", False) != outstanding
+                or result.get("doc_types", ["judgment"]) != doc_types
                 or result.get("shard_size", 250) != shard_size):
             raise ValueError("The completed export belongs to a different sample")
         for shard in result["shards"]:
@@ -95,7 +99,7 @@ def export(_facade, params, on_progress, cancel_check):
     started = time.monotonic()
     result = {"shards": [], "unreadable": [], "counts": dict.fromkeys(sources, 0), "after": cursors,
               "requested": sources, "outstanding": outstanding, "shard_size": shard_size,
-              "scanned_through": {}, "exhausted": []}
+              "scanned_through": {}, "exhausted": [], "doc_types": doc_types}
     from .build_documents import _CURRENT, _ELIGIBLE
 
     with psycopg.connect(os.environ["RAGLEX_PILOT_SOURCE_DSN"], row_factory=dict_row,
@@ -107,7 +111,7 @@ def export(_facade, params, on_progress, cancel_check):
             while result["counts"][source] < requested:
                 if cancel_check():
                     return {"cancelled": True}
-                _progress(on_progress, "selecting public judgments", source,
+                _progress(on_progress, "selecting public court records", source,
                           result["counts"][source], requested)
                 # Materialize the next bounded keyset page before probing the full-text
                 # and document-search indexes. An already-indexed prefix can be huge.
@@ -115,12 +119,13 @@ def export(_facade, params, on_progress, cancel_check):
                                if outstanding else "true")
                 rows = db.execute(
                     "WITH page AS MATERIALIZED (SELECT stable_id,payload_hash,title,has_text,search_excluded "
-                    "FROM documents WHERE source=%s AND stable_id>%s AND doc_type='judgment' "
+                    "FROM documents WHERE source=%s AND stable_id>%s AND doc_type=ANY(%s) "
                     "AND search_excluded=0 AND has_text=1 AND payload_hash IS NOT NULL "
                     "AND landing_url LIKE 'https://%%' ORDER BY stable_id LIMIT %s) "
                     f"SELECT stable_id,payload_hash,title,({eligibility}) AS eligible "
                     "FROM page d ORDER BY stable_id",
-                    (source, after, shard_size, VERSION) if outstanding else (source, after, shard_size),
+                    (source, after, doc_types, shard_size, VERSION)
+                    if outstanding else (source, after, doc_types, shard_size),
                 ).fetchall()
                 if not rows:
                     result["exhausted"].append(source)
@@ -133,7 +138,7 @@ def export(_facade, params, on_progress, cancel_check):
                     if not row.pop("eligible"):
                         continue
                     if len(records) % 16 == 0:
-                        _progress(on_progress, "packing public judgment text", after, len(records))
+                        _progress(on_progress, "packing public court text", after, len(records))
                     payload = row["payload_hash"]
                     try:
                         body = ts.get(payload, preserve_newlines=True)
@@ -401,6 +406,7 @@ def main():
     parser.add_argument("--reference", action="store_true",
                         help="Require parity with a separate build on the production PostgreSQL image")
     parser.add_argument("--sources", type=json.loads)
+    parser.add_argument("--doc-types", type=json.loads, default=["judgment"])
     parser.add_argument("--outstanding", action="store_true")
     parser.add_argument("--shard-size", type=int, default=250)
     parser.add_argument("--after", type=json.loads, default={})
