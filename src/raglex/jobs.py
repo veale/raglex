@@ -487,6 +487,11 @@ def _mcp_search(facade, params, progress, cancel):
 
 
 RUNNERS: dict[str, Callable] = {
+    "search-index-pilot-export": lambda f, p, cb, cancel: __import__(
+        "raglex.fulltext.hpc_pilot", fromlist=["export"]).export(f, p, cb, cancel),
+    "search-index-pilot-build": lambda f, p, cb, cancel: __import__(
+        "raglex.fulltext.hpc_pilot", fromlist=["build"]).build(f, p, cb, cancel),
+
     "mcp-search": _mcp_search,
     "repair-courtlistener-metadata": lambda f, p, cb, cancel: __import__(
         "raglex.adapters.courtlistener_metadata", fromlist=["repair"]).repair(

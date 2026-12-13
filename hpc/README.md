@@ -156,3 +156,42 @@ decide whether the recall gain on legislation/defined-terms queries earns it.
 - **Don't** run the export against SQLite dev data and import into production —
   the import validates the family but cannot know the chunks came from a
   different corpus. One export dir per target database.
+
+## Document-search pilot on Myriad-ng
+
+This pilot compares the serial document-index writer and a batched writer on
+the same exported judgments. It loads the Slurm results into a disposable
+PostgreSQL database and checks byte-for-byte row parity and literal query
+membership. The live corpus is accessed through a read-only session during
+export. All fingerprinted inputs and derived rows are kept in the pilot
+directory, separate from the production index.
+
+1. Build the Linux amd64 runtime with `search-pilot.Dockerfile`, save it as
+   `runtime.tar`, and generate `runtime.sha256` with
+   `sha256sum runtime.tar > runtime.sha256`. Transfer both and submit
+   `myriad-search-runtime.sh` from the remote run directory. Wait for its
+   completed state and `runtime.sif`.
+2. With a dedicated `RAGLEX_CATALOGUE` ending in `pilot.sqlite`, run
+   `python -m raglex.fulltext.hpc_pilot export corpus --sources '{"echr":2500,"de-openlegaldata":7500}'`.
+   Supply `RAGLEX_PILOT_SOURCE_DSN` and `RAGLEX_PILOT_TEXT_DIR` locally.
+   Transfer the exported manifest and shards, the RagLex `src/` tree, and
+   `myriad-search-pilot.sh` to the remote run directory.
+3. Submit `sbatch --array=1-40%8 myriad-search-pilot.sh` from that directory
+   for a 40-shard manifest. Substitute the manifest's shard count when it
+   differs. Resubmit failed indices with the same inputs. Each worker uses
+   node-local PostgreSQL and publishes a checksum and row count with its output.
+   To reuse one PostgreSQL instance across several shards per task, set
+   `RAGLEX_PILOT_STRIDE` to the number of array tasks and submit IDs 1 through
+   that number. Retries keep the original stride and task IDs.
+4. Run `serial` and `batch` modes locally against a disposable
+   `raglex_pilot` database using `RAGLEX_PILOT_WORK_DSN` with a Unix socket.
+   Match the PostgreSQL and collation versions, locale and Unicode version
+   in `input.json`.
+   Transfer `corpus/myriad/` back and run `merge` to validate and time the
+   indexed staging load. The load includes GIN updates to a fresh relation.
+   For an additional comparison on the exact production PostgreSQL image,
+   run `reference` there and then use `merge --reference`.
+
+A production import would need to recheck the current eligible document,
+payload, text, headings and segment projection before applying a compiled
+row. Source readiness still comes from the existing backfill reconciliation.
