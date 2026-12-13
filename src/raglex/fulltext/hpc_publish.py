@@ -45,7 +45,7 @@ def _publish_shard(db, textstore, directory, shard, number, cancel_check):
 
     with db.transaction():
         db.execute("SET LOCAL lock_timeout='3s'")
-        db.execute("SET LOCAL statement_timeout='300s'")
+        db.execute("SET LOCAL statement_timeout='600s'")
         # Keep small transactions from repeatedly flushing the large live GIN
         # indexes. This applies only to the publishing transaction.
         db.execute("SET LOCAL gin_pending_list_limit='16MB'")
