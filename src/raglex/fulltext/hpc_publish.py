@@ -21,6 +21,34 @@ _PUBLISH_COLUMNS = _COLUMNS.removesuffix(",indexed_at")
 _UPDATE = ",".join(f"{column}=EXCLUDED.{column}" for column in _COLUMNS.split(",")[1:])
 
 
+def estimate_remaining(_facade, _params, on_progress, cancel_check):
+    """Estimate gaps including documents absent from the document-search table."""
+    import psycopg
+    from psycopg.rows import dict_row
+
+    with psycopg.connect(os.environ["RAGLEX_PILOT_SOURCE_DSN"], autocommit=True, row_factory=dict_row,
+                         options="-c default_transaction_read_only=on -c statement_timeout=180000"
+                                 " -c application_name=raglex-search-inventory") as db:
+        samples = []
+        rate = 0.12
+        for index, seed in enumerate((82703, 60489, 25461)):
+            if cancel_check():
+                return {"samples": samples}
+            _progress(on_progress, "sampling outstanding search work", str(seed), index, 3)
+            samples.append(db.execute(
+                "WITH sample AS MATERIALIZED (SELECT stable_id,source,payload_hash FROM documents "
+                "TABLESAMPLE SYSTEM (%s) REPEATABLE (%s) WHERE has_text=1 AND search_excluded=0) "
+                "SELECT source,count(*) AS eligible,count(*) FILTER (WHERE x.version IS DISTINCT FROM %s "
+                "OR x.payload_hash IS DISTINCT FROM d.payload_hash OR coalesce(x.body_hash,'')='') AS outstanding, "
+                "count(*) FILTER (WHERE x.doc_id IS NULL) AS missing_index_row "
+                "FROM sample d LEFT JOIN LATERAL (SELECT doc_id,version,payload_hash,body_hash "
+                "FROM doc_search_index WHERE doc_id=d.stable_id OFFSET 0) x ON true "
+                "WHERE x.doc_id IS NOT NULL OR EXISTS (SELECT 1 FROM doc_fts WHERE doc_id=d.stable_id) "
+                "GROUP BY source ORDER BY source", (rate, seed, VERSION),
+            ).fetchall())
+        return {"table_sample_percent": rate, "samples": samples}
+
+
 def _inputs(path):
     with gzip.open(path, "rt", encoding="utf-8") as stream:
         for line in stream:

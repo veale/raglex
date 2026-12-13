@@ -94,7 +94,8 @@ def export(_facade, params, on_progress, cancel_check):
     ts = TextStore(os.environ["RAGLEX_PILOT_TEXT_DIR"])
     started = time.monotonic()
     result = {"shards": [], "unreadable": [], "counts": dict.fromkeys(sources, 0), "after": cursors,
-              "requested": sources, "outstanding": outstanding, "shard_size": shard_size}
+              "requested": sources, "outstanding": outstanding, "shard_size": shard_size,
+              "scanned_through": {}, "exhausted": []}
     from .build_documents import _CURRENT, _ELIGIBLE
 
     with psycopg.connect(os.environ["RAGLEX_PILOT_SOURCE_DSN"], row_factory=dict_row,
@@ -122,6 +123,7 @@ def export(_facade, params, on_progress, cancel_check):
                     (source, after, shard_size, VERSION) if outstanding else (source, after, shard_size),
                 ).fetchall()
                 if not rows:
+                    result["exhausted"].append(source)
                     break
                 records, byte_count = [], 0
                 for row in rows:
@@ -161,6 +163,7 @@ def export(_facade, params, on_progress, cancel_check):
                     temporary.replace(path)
                     result["shards"].append({**_file_record(path, len(records)),
                                              "source": source, "input_bytes": byte_count})
+            result["scanned_through"][source] = after
     if result["counts"] != sources and not outstanding:
         return {"error": "A source could not provide its full pilot sample", **result}
     result["documents"] = sum(result["counts"].values())
@@ -390,7 +393,8 @@ def build(_facade, params, on_progress, cancel_check):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("export", "serial", "batch", "reference", "myriad", "merge", "publish"))
+    parser.add_argument("mode", choices=("export", "serial", "batch", "reference", "myriad", "merge", "publish",
+                                         "estimate"))
     parser.add_argument("directory")
     parser.add_argument("--shard", type=int)
     parser.add_argument("--stride", type=int, help="Process every Nth shard from the task index")
@@ -421,7 +425,8 @@ def main():
     if not str(config.catalogue_path).endswith("pilot.sqlite"):
         parser.error("the pilot coordinator requires a dedicated pilot.sqlite catalogue")
     manager = JobManager(Facade(config), origin="search-pilot")
-    kind = {"export": "search-index-pilot-export", "publish": "search-index-publish"}.get(
+    kind = {"export": "search-index-pilot-export", "publish": "search-index-publish",
+            "estimate": "search-index-estimate-remaining"}.get(
         args.mode, "search-index-pilot-build")
     result = manager.start(kind,
                            f"Search index pilot {args.mode}", vars(args))

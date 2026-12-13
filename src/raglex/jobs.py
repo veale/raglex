@@ -493,6 +493,8 @@ RUNNERS: dict[str, Callable] = {
         "raglex.fulltext.hpc_pilot", fromlist=["build"]).build(f, p, cb, cancel),
     "search-index-publish": lambda f, p, cb, cancel: __import__(
         "raglex.fulltext.hpc_publish", fromlist=["publish"]).publish(f, p, cb, cancel),
+    "search-index-estimate-remaining": lambda f, p, cb, cancel: __import__(
+        "raglex.fulltext.hpc_publish", fromlist=["estimate_remaining"]).estimate_remaining(f, p, cb, cancel),
 
     "mcp-search": _mcp_search,
     "repair-courtlistener-metadata": lambda f, p, cb, cancel: __import__(

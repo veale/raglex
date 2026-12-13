@@ -239,3 +239,18 @@ transaction only. Start with the default and check live search latency when
 testing a larger threshold.
 `--background-gin-cleanup` lets a separate connection merge the body phrase
 index's pending entries while publication continues.
+
+`python -m raglex.fulltext.hpc_pilot estimate inventory` samples the live
+catalogue read-only and counts both stale rows and eligible documents without
+a document-search row. The normal document-search backfill handles sources
+outside the exported scope and certifies completion. Use
+`document-search-watch.py JOB_ID` against the live catalogue to monitor that
+backfill's lineage and resume transient failures from its saved checkpoint.
+
+Use `myriad-search-relay.py --spool PATH --ssh-config FILE --ssh-host HOST
+SOURCE ...` for a rolling run of explicitly chosen public sources. Its wave
+checkpoints advance only after every shard has a publication receipt. On a
+restart it reuses existing exports, Slurm job IDs and receipts. Each source
+uses its own keyset cursor. The relay overlaps the next export with compilation
+and publication of the current wave, so the staging volume only needs to
+leave room for two waves in progress in addition to any retained artifacts.
