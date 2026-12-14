@@ -14,6 +14,24 @@ _TRANSIENT = ("statement timeout", "deadlock detected", "could not obtain lock",
               "connection is closed", "server closed the connection")
 
 
+def latest_job(manager, root):
+    # Other jobs can fill the recent-jobs panel during a long index build.
+    with manager.facade._open() as (catalogue, _, _):
+        row = catalogue.conn.execute(
+            "SELECT job_id FROM jobs WHERE root_job_id=? OR job_id=? "
+            "ORDER BY attempt DESC,started_at DESC LIMIT 1", [root, root],
+        ).fetchone()
+    return manager.get(row["job_id"], tail=0)
+
+
+def active_build(manager):
+    with manager.facade._open() as (catalogue, _, _):
+        return catalogue.conn.execute(
+            "SELECT 1 FROM jobs WHERE kind='build-document-search' "
+            "AND status IN ('running','queued') LIMIT 1",
+        ).fetchone() is not None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("seed_job")
@@ -23,16 +41,11 @@ def main():
     if seed.get("kind") != "build-document-search":
         parser.error("seed job must be a document-search backfill")
     root = seed["resume"]["root_job_id"]
-    current = seed
     last_report = None
     failures_at_checkpoint = 0
     checkpoint = None
     while True:
-        jobs = manager.list(limit=120)
-        lineage = [job for job in jobs if job["resume"]["root_job_id"] == root]
-        if lineage:
-            latest = max(lineage, key=lambda job: job["resume"]["attempt"])
-            current = manager.get(latest["id"], tail=0)
+        current = latest_job(manager, root)
         state = current["status"]
         report = (current["id"], state)
         if report != last_report:
@@ -48,8 +61,7 @@ def main():
         error = (current.get("result") or {}).get("error", "")
         if state != "error" or not any(reason in error.lower() for reason in _TRANSIENT):
             return
-        if any(job["kind"] == "build-document-search" and job["status"] in {"running", "queued"}
-               for job in jobs):
+        if active_build(manager):
             time.sleep(30)
             continue
         latest_checkpoint = current["resume"]["checkpoint"]
@@ -62,14 +74,12 @@ def main():
             return
         time.sleep(30 * (failures_at_checkpoint + 1))
         # The service may have restored the lineage while this retry was waiting.
-        if any(job["kind"] == "build-document-search" and job["status"] in {"running", "queued"}
-               for job in manager.list(limit=120)):
+        if active_build(manager) or latest_job(manager, root)["id"] != current["id"]:
             continue
         failures_at_checkpoint += 1
         restarted = manager.restart(current["id"])
         if not restarted.get("job_id"):
             raise RuntimeError(f"Would not restart {current['id']}: {restarted}")
-        current = manager.get(restarted["job_id"], tail=0)
 
 
 if __name__ == "__main__":

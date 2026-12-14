@@ -101,9 +101,19 @@ def compile_wave(directory, manifest, host, ssh_config):
         accounting = subprocess.check_output(
             [*ssh, f"sacct -X -j {jobs[-1]['id']} -n -P -o JobID,State"], text=True,
         )
+        if "|PENDING" in accounting:
+            queue = subprocess.check_output(
+                [*ssh, f"squeue -j {jobs[-1]['id']} -r -h -o '%i|%T|%r'"], text=True,
+            )
+            # Slurm can indefinitely hold a failed launch in PENDING. Retire
+            # those attempts so the normal missing-shard retry can replace them.
+            held = [task for task, state, reason in (line.split("|", 2) for line in queue.splitlines())
+                    if state == "PENDING" and reason == "launch failed requeued held"]
+            if held:
+                subprocess.run([*ssh, "scancel", *held], check=True)
         if download.returncode == 0 and len(accounting.splitlines()) == jobs[-1]["tasks"] and all(
                 state.split("|")[1].split()[0] in {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT",
-                                                   "NODE_FAIL", "OUT_OF_MEMORY", "PREEMPTED"}
+                                                   "NODE_FAIL", "BOOT_FAIL", "OUT_OF_MEMORY", "PREEMPTED"}
                 for state in accounting.splitlines()):
             if len(jobs) == 3:
                 raise RuntimeError(f"Cannot retrieve shards {missing} from {jobs}")
