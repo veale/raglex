@@ -75,15 +75,16 @@ def compile_wave(directory, manifest, host, ssh_config):
                         f"{host}:{remote}/corpus/"], check=True)
         jobs = []
 
-    def submit(indices):
+    def submit(indices, exclude=()):
         array = ",".join(str(i) for i in indices)
         if len(indices) == shard_count:
             array = f"1-{shard_count}"
+        constraint = f"--exclude={','.join(exclude)} " if exclude else ""
         job = subprocess.check_output(
             [*ssh, f"cd {remote} && sbatch --parsable --qos=1cpu72h "
-                   f"--array={array}%128 myriad-search-pilot.sh"], text=True,
+                   f"{constraint}--array={array}%128 myriad-search-pilot.sh"], text=True,
         ).strip()
-        jobs.append({"id": job, "tasks": len(indices)})
+        jobs.append({"id": job, "tasks": len(indices), "excluded_nodes": list(exclude)})
         write_json(history_path, jobs)
         print(f"{directory.name} Myriad job {job} for {len(indices)} shards", flush=True)
 
@@ -99,7 +100,7 @@ def compile_wave(directory, manifest, host, ssh_config):
         if not missing:
             return
         accounting = subprocess.check_output(
-            [*ssh, f"sacct -X -j {jobs[-1]['id']} -n -P -o JobID,State"], text=True,
+            [*ssh, f"sacct -X -j {jobs[-1]['id']} -n -P -o JobID,State,NodeList"], text=True,
         )
         if "|PENDING" in accounting:
             queue = subprocess.check_output(
@@ -115,9 +116,22 @@ def compile_wave(directory, manifest, host, ssh_config):
                 state.split("|")[1].split()[0] in {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT",
                                                    "NODE_FAIL", "BOOT_FAIL", "OUT_OF_MEMORY", "PREEMPTED"}
                 for state in accounting.splitlines()):
-            if len(jobs) == 3:
+            if len(jobs) >= 3:
                 raise RuntimeError(f"Cannot retrieve shards {missing} from {jobs}")
-            submit(missing)
+            failed = {}
+            for task, state, node in (line.split("|", 2) for line in accounting.splitlines()):
+                if (state == "FAILED" and task.replace("_", "").isdigit()
+                        and node.replace("-", "").isalnum()):
+                    failed.setdefault(node, task)
+            excluded = set(jobs[-1].get("excluded_nodes", ()))
+            for node, task in failed.items():
+                result = subprocess.run(
+                    [*ssh, f"grep -qF 'determine user account information' {remote}/search-{task}.log"],
+                    capture_output=True,
+                )
+                if result.returncode == 0:
+                    excluded.add(node)
+            submit(missing, sorted(excluded))
         time.sleep(15)
     raise RuntimeError(f"Myriad jobs {jobs} did not publish every shard before the deadline")
 
