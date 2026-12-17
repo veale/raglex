@@ -73,6 +73,9 @@ def _write_document(cat, ts, source, row, *, keep_running):
             headings.extend((seg.label, seg.char_start) for seg in segments
                             if seg.label and seg.label != row['title'])
             with cat._atomic():
+                # Match bulk publication's local threshold so a backfill write
+                # needn't start a foreground GIN cleanup at the server default.
+                cat.conn.execute("SET LOCAL gin_pending_list_limit='48MB'")
                 if not put(cat, sid, text, headings, expected_hash=row['payload_hash'],
                            expected_segment_hash=segment_digest(segments)):
                     raise _ProjectionChanged('payload or projection changed')
@@ -162,8 +165,15 @@ def build(facade, *, sources=None, jurisdictions=None, min_free_gib=None, after_
         try:
             written = refresh and _write_document(cat, ts, source, row, keep_running=keep_running)
         except Exception as exc:
-            data_error = getattr(exc, 'sqlstate', None) in {'22021', '22P05', '54000'}
-            if not isinstance(exc, (FileNotFoundError, UnicodeError, _ProjectionChanged)) and not data_error:
+            sqlstate = getattr(exc, 'sqlstate', None)
+            data_error = sqlstate in {'22021', '22P05', '54000'}
+            # Resume past a slow document and leave it for reconciliation.
+            # Administrative cancellation must still propagate.
+            write_timeout = (sqlstate == '57014' and
+                             'statement timeout' in (getattr(getattr(exc, 'diag', None),
+                                                            'message_primary', '') or ''))
+            if (not isinstance(exc, (FileNotFoundError, UnicodeError, _ProjectionChanged))
+                    and not data_error and not write_timeout):
                 raise
             sid = row['stable_id']
             error = f'{type(exc).__name__}: {exc}'.replace('\x00', '\\x00')

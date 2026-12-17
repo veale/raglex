@@ -525,6 +525,35 @@ def test_backfill_retries_a_concurrent_projection_change(indexed, monkeypatch):
     assert attempts == ['a', 'a']
 
 
+def test_backfill_reconciles_a_timed_out_write_after_later_documents(indexed, monkeypatch):
+    from raglex.fulltext import build_documents
+
+    cat, ts, add = indexed
+    for sid in ('a', 'b'):
+        add(sid, 'duty of care')
+    cat.conn.execute('DELETE FROM doc_search_index')
+    cat.conn.execute('DELETE FROM doc_search_sources')
+    put = build_documents.put
+    attempts = []
+
+    def timeout_once(cat, sid, *args, **kwargs):
+        attempts.append(sid)
+        if attempts == ['a']:
+            cat.conn.execute("SET LOCAL statement_timeout='10ms'")
+            cat.conn.execute('SELECT pg_sleep(0.1)')
+        return put(cat, sid, *args, **kwargs)
+
+    @contextmanager
+    def opened():
+        yield cat, None, ts
+
+    monkeypatch.setattr(build_documents, 'put', timeout_once)
+    result = build_documents.build(SimpleNamespace(_open=opened), sources=['test'])
+    assert result['complete'] and result['indexed'] == 2
+    assert attempts == ['a', 'b', 'a']
+    assert cat.conn.execute('SELECT count(*) AS n FROM doc_search_build_failures').fetchone()['n'] == 0
+
+
 def test_backfill_and_search_preserve_fingerprinted_line_endings(indexed):
     from raglex.fulltext.build_documents import build
 
