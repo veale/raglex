@@ -73,7 +73,7 @@ def test_eurlex_treaty_articles_are_bounded_by_their_wrappers():
     assert "Vocational training." in parsed.text[parsed.segments[1].char_start:]
 
 
-def test_word_generated_eurlex_proposal_reads_native_article_styles():
+def test_word_generated_eurlex_proposal_reads_native_article_styles(tmp_path):
     from raglex.formats.eurlex_html import parse_eurlex_html
 
     parsed = parse_eurlex_html(b"""<html><title>publisher.docx</title><body>
@@ -81,7 +81,7 @@ def test_word_generated_eurlex_proposal_reads_native_article_styles():
     <p>Explanatory memorandum.</p>
     <p class="Titrearticle">Article 34 - Competences, Supervision and Enforcement</p>
     <p>Article 34 of Regulation 2022/2065 applies.</p>
-    <p>2. Distinct operative provision.</p>
+    <p>1. First numbered paragraph.</p><p>2. Distinct operative provision.</p>
     <p class="Titrearticle">Article 35 - Expedited procedure</p>
     <p>Next provision.</p>
     <p class="Fichefinanciretitre">LEGISLATIVE FINANCIAL STATEMENT</p><p>Financial details.</p>
@@ -93,6 +93,17 @@ def test_word_generated_eurlex_proposal_reads_native_article_styles():
     assert article.label.startswith("Article 34")
     assert "2. Distinct operative provision." in parsed.text[article.char_start:article.char_end]
     assert next_article.label.startswith("Article 35")
+    facade = facade_at(tmp_path)
+    with facade._open() as (cat, _rs, ts):
+        record = Record(source="eu-preparatory", stable_id="52026PC0681",
+                        doc_type=DocType.PREPARATORY, text=parsed.text, raw_bytes=b"proposal")
+        record.ensure_payload_hash()
+        cat.upsert_document(record)
+        ts.put(record.payload_hash, parsed.text)
+        ts.put_segments(record.payload_hash, parsed.segments)
+    result = facade.get_provision(record.stable_id, label="Article 34(2)", context=0)
+    assert result["segments"][0]["text"] == "2. Distinct operative provision."
+    assert result.get("anchor_exact") is not False
 
 
 def test_dutch_numbered_group_is_one_real_paragraph_and_keeps_all_text():

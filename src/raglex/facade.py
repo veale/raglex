@@ -5792,6 +5792,25 @@ class Facade:
                "oscola": _oscola_cite(doc, _row_meta(doc)),
                "segments": out_segs, "path": list(reversed(path))}
         note = _subdivision_note(label, segs[idx], text)
+        if doc["source"] == "eu-preparatory" and segs[idx].kind == "article" and label and not endpoints:
+            from .core.structure import line_structure
+
+            wanted = "".join(f"({part})" for part in _SUBDIVISION_RE.findall(label))
+            if wanted:
+                segment = segs[idx]
+                body = text[segment.char_start:segment.char_end]
+                lines = line_structure(body)
+                starts = [start for start, _, _, path in lines if path == wanted]
+                if len(starts) == 1:
+                    start = starts[0]
+                    end = next((at for at, _, _, path in lines
+                                if at > start and path and not path.startswith(wanted + "(")), len(body))
+                    end = start + len(body[start:end].rstrip())
+                    out_segs[idx - lo].update(label=label, char_start=segment.char_start + start,
+                                             char_end=segment.char_start + end, text=body[start:end])
+                    note = None
+                else:
+                    note = f"{label} could not be located uniquely within {segment.label}."
         if note:
             out["anchor_exact"] = False
             out["anchor_note"] = note

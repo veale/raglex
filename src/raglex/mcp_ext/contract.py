@@ -311,6 +311,8 @@ def _lookup(result: dict, args: dict) -> Iterable[Gap]:
     if result.get("outline_truncated"):
         yield Gap(where="outline", reason="the outline lists only part of the structure",
                   remedy="get_document_body(segments_only=true)")
+    if passage := result.get("passage"):
+        yield from _pinpoint_gap(passage, "passage")
     yield from _passage_gaps(result.get("passages"), "passages")
 
 
@@ -388,7 +390,14 @@ def _body(result: dict, args: dict) -> Iterable[Gap]:
 
 @audits("get_provision")
 def _provision(result: dict, args: dict) -> Iterable[Gap]:
+    yield from _pinpoint_gap(result, "reply")
     yield from _passage_gaps(result.get("passages"), "passages")
+
+
+def _pinpoint_gap(passage: dict, where: str) -> Iterable[Gap]:
+    if passage.get("error") or passage.get("anchor_exact") is False:
+        yield Gap(where=where, reason=passage.get("error") or passage.get("anchor_note")
+                  or "only the parent provision was found", remedy=passage.get("hint"))
 
 
 @audits("legislative_status")
