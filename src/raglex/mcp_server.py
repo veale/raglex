@@ -42,6 +42,10 @@ from .mcp_ext.contract import (
 
 PinpointArg = str | int | list[str | int] | None
 
+_SEARCH_TIMEOUT_HINT = (
+    "Narrow the search by source, date or terms. If your client exposes background "
+    "and search_result, retry with background=True and poll the returned task_id."
+)
 
 
 class LookupRequest(BaseModel):
@@ -291,7 +295,7 @@ def build_server(config: Config | None = None) -> MCPServer:
             return pending
         result = facade.find(**args)
         if result.get("timed_out"):
-            result["hint"] = "Repeat with background=True, then poll search_result with the task_id."
+            result["hint"] = _SEARCH_TIMEOUT_HINT
         return respond("search", result, {"k": args["k"]})
 
     @mcp.tool(annotations=_READ_ONLY)
@@ -338,7 +342,7 @@ def build_server(config: Config | None = None) -> MCPServer:
             return pending
         result = facade.freetext_for_agent(**args)
         if result.get("timed_out"):
-            result["hint"] = "Repeat with background=True, then poll search_result with the task_id."
+            result["hint"] = _SEARCH_TIMEOUT_HINT
         return respond("search_text", result)
 
     @mcp.tool(annotations=_READ_ONLY)
@@ -349,15 +353,22 @@ def build_server(config: Config | None = None) -> MCPServer:
         return search_tasks.search_result(task_id)
 
     @mcp.tool(annotations=_READ_ONLY)
-    def search_within_document(stable_id: str, query: str, limit: int = 20,
+    def search_within_document(stable_id: str | Annotated[list[str], Field(min_length=1, max_length=20)],
+                               query: str, limit: int = 20,
                                offset: int = 0) -> Annotated[CallToolResult, WithinDocumentReply]:
-        """Search one known document's COMPLETE served body directly, bypassing FTS.
+        """Search the COMPLETE served bodies of one or up to 20 known documents, bypassing FTS.
 
-        Pass one literal phrase or term, optionally quoted. Returns every matching
+        Pass one stable_id or a list and one literal phrase or term, optionally quoted.
+        With a list, limit (up to 10) and offset apply to each document. Returns matching
         passage on the requested page with its character offset and paragraph anchor,
         plus explicit index coverage. Use this when a corpus-wide zero result is not
         conclusive or when you already know the authority to inspect.
         """
+        if isinstance(stable_id, list):
+            items = [facade.search_within_document(
+                doc_id, query, limit=min(max(limit, 1), 10), offset=max(offset, 0))
+                for doc_id in dict.fromkeys(stable_id)]
+            return respond("search_within_document", {"items": items})
         return respond("search_within_document", facade.search_within_document(
             stable_id, query, limit=min(max(limit, 1), 100), offset=max(offset, 0)))
 

@@ -113,6 +113,19 @@ def looks_american(text: str) -> bool:
     return bool(text) and _US_HINT_RE.search(text) is not None
 
 
+def case_name_key(text: str) -> str:
+    """Full party-name key, optionally followed by a reporter citation."""
+    cite = _US_CITE_RE.search(text)
+    if cite:
+        text = text[:cite.start()]
+    text = re.sub(r"\s+\(\d{4}\)\s*$", "", text.strip(" ,"))
+    names = re.split(r"\s+v(?:s\.?|ersus|\.)?\s+", text, maxsplit=1, flags=re.I)
+    if len(names) != 2:
+        return ""
+    parties = [" ".join(re.findall(r"[^\W_]+", name.casefold())) for name in names]
+    return " v ".join(parties) if all(parties) else ""
+
+
 def _canonical_reporter(matched: str) -> str:
     """The slug token for a matched reporter, however it was spaced/dotted."""
     key = re.sub(r"\s+", " ", matched).strip()

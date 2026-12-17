@@ -59,6 +59,20 @@ def test_timeout_is_an_error_not_an_empty_search_answer():
     assert not result.hits
 
 
+def test_eurlex_treaty_articles_are_bounded_by_their_wrappers():
+    from raglex.formats.eurlex_html import parse_eurlex_html
+
+    parsed = parse_eurlex_html(b"""<html><body><div class="content">
+    <div id="165"><p class="ti-art">Article 165</p><p>Education cooperation.</p></div>
+    <div id="166"><p class="ti-art">Article 166</p><p>Vocational training.</p></div>
+    <table><tr><td><p>Article 165</p></td></tr></table>
+    </div></body></html>""")
+    assert [s.label for s in parsed.segments] == ["Article 165", "Article 166"]
+    assert parsed.text.count("Education cooperation.") == 1
+    assert "Vocational training." not in parsed.text[:parsed.segments[0].char_end]
+    assert "Vocational training." in parsed.text[parsed.segments[1].char_start:]
+
+
 def test_dutch_numbered_group_is_one_real_paragraph_and_keeps_all_text():
     xml = b'''<root><uitspraak><para>Header</para><section>
     <title><nr>4</nr>Assessment</title><paragroup><nr>4.33.</nr>

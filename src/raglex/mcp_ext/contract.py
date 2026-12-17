@@ -104,6 +104,7 @@ class SearchTextReply(Reply):
 
 class WithinDocumentReply(Reply):
     stable_id: str | None = _opt("The document searched.")
+    items: list[dict] | None = _opt("Individual document replies for a batch of stable IDs.")
     matched: bool | None = _opt("Whether the query occurs in the served body.")
     total: int | None = _opt("Every matching passage in the document.")
     matches: list[dict] | None = _opt("This page of matches, with offsets and anchors.")
@@ -162,6 +163,7 @@ class ProvisionReply(Reply):
     stable_id: str | None = _opt("The document.")
     segments: list[dict] | None = _opt("The provision and its context segments.")
     passages: list[dict] | None = _opt("For a label list: one entry per label with status.")
+    candidates: list[dict] | None = _opt("Offsets and previews for repeated paragraph labels.")
 
 
 class StatusReply(Reply):
@@ -319,6 +321,16 @@ def _lookup_many(result: dict, args: dict) -> Iterable[Gap]:
         inner = (entry or {}).get("result") or {}
         for gap in _passage_gaps(inner.get("passages"), f"results[{i}].passages"):
             yield gap
+
+
+@audits("search_within_document")
+def _within_document(result: dict, args: dict) -> Iterable[Gap]:
+    if result.get("next_offset") is not None:
+        yield Gap(where="matches", reason="more matching passages remain",
+                  remedy="call with the returned next_offset")
+    for index, item in enumerate(result.get("items") or []):
+        for gap in audit("search_within_document", item, args):
+            yield gap.model_copy(update={"where": f"items[{index}].{gap.where}"})
 
 
 @audits("citing_documents")

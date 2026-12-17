@@ -226,7 +226,7 @@ def snippet(text: str, at: int | None, *, width: int = 320) -> str:
 
 # -- searching -----------------------------------------------------------------
 def _scan_scoped_phrase(cat, ts, parsed, filters, *, limit, offset, timeout_ms, cancel_check):
-    """Verify a bounded, explicitly scoped phrase against the stored text.
+    """Verify explicitly scoped literal phrases against the stored text.
 
     The legacy positional GIN index may have to recheck a common phrase across
     every jurisdiction before it can apply the scope. A modest scope can be read
@@ -236,42 +236,43 @@ def _scan_scoped_phrase(cat, ts, parsed, filters, *, limit, offset, timeout_ms, 
 
     from ..storage.catalogue import _apply_filters
 
-    phrase = parsed.node
-    if not parsed.exact or not isinstance(phrase, Phrase) or phrase.distance > 1:
+    from .query import Or
+
+    phrases = parsed.node.children if isinstance(parsed.node, Or) else [parsed.node]
+    if (not parsed.exact or not phrases
+            or not all(isinstance(phrase, Phrase) and phrase.distance <= 1 for phrase in phrases)):
         return None
     filters = filters or {}
     scope = filters.get("source_or_court") or {}
     if not (filters.get("source") or scope.get("sources")) or (
             scope.get("courts") and not filters.get("source")):
         return None
-    maximum = 100_000
+    sources = set(filters.get("source") or scope["sources"])
+    if scope.get("sources") and not scope.get("courts"):
+        sources.intersection_update(scope["sources"])
     started = time.monotonic()
     sql, args = _apply_filters(
         "SELECT d.stable_id,d.payload_hash,d.title FROM documents d WHERE d.has_text=1",
-        [], filters)
-    try:
-        rows = cat._fts_query(sql + " LIMIT ?", args + [maximum + 1], timeout_ms=min(45_000, timeout_ms))
-    except Exception:
-        # The existing indexed path remains available if a scope cannot be
-        # enumerated cheaply. An unsuccessful probe says nothing about holdings.
-        return None
-    if len(rows) > maximum:
-        return None
-
+        [], {k: v for k, v in filters.items() if k != "source"
+             and (k != "source_or_court" or scope.get("courts"))})
     deadline = started + timeout_ms / 1000
-    pattern = _literal_re(phrase)
+    patterns = [_literal_re(phrase) for phrase in phrases]
+
+    def first_match(text):
+        return min((m for pattern in patterns if (m := pattern.search(text))),
+                   key=lambda match: match.start(), default=None)
 
     def hit(row):
         sid, payload = row["stable_id"], row["payload_hash"]
         text = ts.get(payload, preserve_newlines=True)
-        match = pattern.search(text)
+        match = first_match(text)
         if match:
             at, fragment = match.start(), snippet(text, match.start())
         else:
             headings = [(row["title"] or "", 0)]
             headings.extend((segment.label, segment.char_start) for segment in ts.get_segments(payload))
             heading = next(((label, start) for label, start in headings
-                            if label and pattern.search(label)), None)
+                            if label and first_match(label)), None)
             if heading is None:
                 return None
             fragment, at = heading
@@ -286,26 +287,60 @@ def _scan_scoped_phrase(cat, ts, parsed, filters, *, limit, offset, timeout_ms, 
     matches = []
     unreadable = []
     examined = 0
+    known = 0
+    batch_size = 1024
+
+    def pages():
+        for source in sorted(sources):
+            after = ""
+            while (remaining := int((deadline - time.monotonic()) * 1000)) > 0:
+                rows = cat._fts_query(
+                    sql + " AND d.source=? AND d.stable_id>? ORDER BY d.stable_id LIMIT ?",
+                    [*args, source, after, batch_size], timeout_ms=min(15_000, remaining))
+                if rows:
+                    yield rows
+                if len(rows) < batch_size:
+                    break
+                after = rows[-1]["stable_id"]
+            else:
+                return False
+        return True
+
+    exhausted = False
     with ThreadPoolExecutor(max_workers=4) as workers:
-        for start in range(0, len(rows), 128):
-            if cancel_check():
+        batches = pages()
+        while True:
+            if cancel_check and cancel_check():
                 return SearchResult(error="Search cancelled.")
-            if time.monotonic() >= deadline:
+            try:
+                rows = next(batches)
+            except StopIteration as done:
+                exhausted = done.value
                 break
-            for found, missing in workers.map(try_hit, rows[start:start + 128]):
-                examined += 1
-                if found is not None:
-                    matches.append(found)
-                elif missing is not None:
-                    unreadable.append(missing)
+            except Exception:
+                if not known:
+                    return None
+                break
+            known += len(rows)
+            for start in range(0, len(rows), 128):
+                if cancel_check and cancel_check():
+                    return SearchResult(error="Search cancelled.")
+                if time.monotonic() >= deadline:
+                    break
+                for found, missing in workers.map(try_hit, rows[start:start + 128]):
+                    examined += 1
+                    if found is not None:
+                        matches.append(found)
+                    elif missing is not None:
+                        unreadable.append(missing)
     incomplete = None
-    if unreadable or examined < len(rows):
-        incomplete = {"examined": examined, "scope_documents": len(rows),
+    if unreadable or examined < known or not exhausted:
+        incomplete = {"examined": examined, "scope_documents": known if exhausted else None,
                       "unreadable": len(unreadable), "unreadable_examples": unreadable[:10],
-                      "time_budget_reached": examined < len(rows)}
+                      "time_budget_reached": examined < known or not exhausted}
     matches.sort(key=lambda found: found.doc_id)
     return SearchResult(hits=matches[offset:offset + limit], matched=[found.doc_id for found in matches],
-                        total=len(matches), verified=len(matches), candidates=len(rows),
+                        total=len(matches), verified=len(matches), candidates=known,
                         took_ms=int((time.monotonic() - started) * 1000), route="scoped_text_scan",
                         scan_incomplete=incomplete)
 
@@ -323,9 +358,20 @@ def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = Tr
         from .search_documents import search as document_search
         from .storage import scope_ready
         if scope_ready(cat, filters):
-            return document_search(cat, ts, query, filters=filters, exact=exact,
-                                   limit=limit, offset=offset, timeout_ms=timeout_ms,
-                                   seconds=max(25, timeout_ms / 1000), cancel_check=cancel_check)
+            result = document_search(cat, ts, query, filters=filters, exact=exact,
+                                     limit=limit, offset=offset, timeout_ms=timeout_ms,
+                                     seconds=max(25, timeout_ms / 1000), cancel_check=cancel_check)
+            if (result.timed_out or "awaiting refresh" in (result.error or "")
+                    or "verification budget" in (result.error or "")):
+                parsed = parse(query, exact=exact)
+                if not parsed.notes:
+                    scanned = _scan_scoped_phrase(
+                        cat, ts, parsed, filters, limit=limit, offset=offset,
+                        timeout_ms=min(timeout_ms, 45_000) if not cancel_check else timeout_ms,
+                        cancel_check=cancel_check)
+                    if scanned is not None:
+                        return scanned
+            return result
     t0 = time.perf_counter()
     parsed = parse(query, exact=exact)
     if getattr(cat, 'backend', None) == 'postgres' and cancel_check and not parsed.notes:

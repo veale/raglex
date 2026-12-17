@@ -694,6 +694,11 @@ def test_background_literal_scans_uncertified_scope_by_complete_body(indexed):
     assert result.matched == ['a'] and result.verified == 1 and result.candidates == 2
     assert result.scan_incomplete is None
 
+    fallback = dispatch(cat, ts, '"right to education" OR "unrelated judgment"',
+                        filters={'source': ['echr']}, cancel_check=lambda: False)
+    assert fallback.matched == ['a', 'b']
+    assert fallback.route == 'scoped_text_scan'
+
     ts.path_for(missing_hash).unlink()
     partial = dispatch(cat, ts, '"right to education"', filters={'source': ['echr']},
                        timeout_ms=300_000, cancel_check=lambda: False)

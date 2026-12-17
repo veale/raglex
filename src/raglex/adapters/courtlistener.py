@@ -49,7 +49,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Iterator
 
-from ..citations.us_cases import reporter_name, us_candidate_id
+from ..citations.us_cases import case_name_key, reporter_name, us_candidate_id
 from ..core.adapter import BaseAdapter
 from ..core.api_budget import BudgetExhausted, RequestBudget, Window
 from ..core.errors import FetchError, RateLimitException
@@ -218,6 +218,7 @@ class CourtListenerAdapter(BaseAdapter):
         self.ids = _listify(ids)
         self.cluster_ids = _listify(cluster_ids)
         self.ambiguous_candidates: list[dict] = []
+        self.requested_case_name = ""
         self.courts = _listify(courts) or list(FEDERAL_APPELLATE)
         # An opinion carries up to seven text representations; pulling them all would
         # balloon every response. plain_text is what this corpus's consumers want
@@ -322,14 +323,31 @@ class CourtListenerAdapter(BaseAdapter):
         attach the citing edges to the wrong authority — the caller must disambiguate.
         """
         status = item.get("status")
-        if status == 300:
-            clusters = item.get("clusters") or []
+        if status in (200, 300):
+            clusters = list({str(row["id"]): row for row in item.get("clusters") or []
+                             if str(row.get("id", "")).isdigit()}.values())
+            if self.requested_case_name:
+                matching = [row for row in clusters if any(
+                    case_name_key(row.get(field) or "") == self.requested_case_name
+                    for field in ("case_name", "case_name_full")
+                )]
+                if not matching:
+                    return
+                if len(matching) == 1:
+                    clusters, status = matching, 200
+                else:
+                    clusters = matching
+            if len(clusters) > 1:
+                status = 300
             if equivalent_cluster_rows(clusters):
                 stub = _stub_for_cluster(min(clusters, key=lambda cluster: int(cluster["id"])),
                                          cited_as=item.get("citation"))
                 if stub:
                     yield stub
                 return
+        else:
+            return
+        if status == 300:
             for cluster in clusters:
                 stub = _stub_for_cluster(cluster, cited_as=item.get("citation"))
                 if stub:
@@ -337,10 +355,14 @@ class CourtListenerAdapter(BaseAdapter):
                         "cluster_id": stub.hints["cluster_id"], "title": stub.title,
                         "url": stub.landing_url,
                         "lookup_id": f'us-case/cl-{stub.hints["cluster_id"]}',
+                        "court": stub.court,
+                        "decision_date": stub.hint_date.isoformat() if stub.hint_date else None,
+                        "docket_number": cluster.get("docket_number"),
+                        "precedential_status": cluster.get("precedential_status"),
                     })
         if status != 200:
             return
-        for cluster in item.get("clusters") or []:
+        for cluster in clusters:
             stub = _stub_for_cluster(cluster, cited_as=item.get("citation"))
             if stub:
                 yield stub

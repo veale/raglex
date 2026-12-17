@@ -284,6 +284,12 @@ from .settings import SettingsStore
 from .storage import Catalogue, RawStore, TextStore
 
 
+_GDPRHUB_TEXT_NOTE = (
+    "GDPRhub supplies an unofficial English machine translation or editorial summary. "
+    "Verify quotations and authority names against the linked original decision."
+)
+
+
 def _row_meta(row) -> dict:
     """Decode a document row's ``meta_json`` into a dict without an extra query — the row
     (from ``get_document``) already carries the column."""
@@ -3492,6 +3498,9 @@ class Facade:
                 "language": doc["language"],
                 "source_language": doc["source_language"],
                 "language_fallback": meta.get("language_fallback"),
+                **({"text_note": _GDPRHUB_TEXT_NOTE,
+                    "original_sources": meta.get("original_sources") or []}
+                   if doc["source"] == "gdprhub" else {}),
                 "english_oj_notice": (
                     {
                         "celex": meta.get("english_oj_notice_celex"),
@@ -4925,6 +4934,7 @@ class Facade:
         (``similar`` — "cases like this"), each of which the agent can then query in depth."""
         from .citations import extract_citations
         from .citations.snowball import _classify
+        from .citations.us_cases import case_name_key, us_candidate_id
         from .core.text import fold_citation
         from .resolve.matchers import first_candidate
 
@@ -4994,6 +5004,36 @@ class Facade:
                 probe = fold_citation(raw)
                 held_id = (self._find_instrument_candidate(cat, probe)
                            if probe and cand != "BWBR0001840" else None)
+            if held_id is None and not cand and want_bucket in (None, "Council of Europe"):
+                appno = re.fullmatch(r"(?:(.+?)[,\s]+)?(?:no\.?\s*)?(\d{1,7}/\d{2})", raw, re.I)
+                if appno:
+                    match_id = cat.find_document_id(appno[2])
+                    doc = cat.get_document(match_id) if match_id else None
+                    if doc and doc["source"] == "echr":
+                        held_id, cand = match_id, appno[2]
+                    elif want_bucket == "Council of Europe" or re.search(r"\b(?:ECtHR|HUDOC)\b", raw, re.I):
+                        cand = appno[2]
+            if held_id is None and (cand is None or cand.startswith("us/")) and want_bucket in (None, "United States"):
+                name = case_name_key(raw)
+                if name:
+                    pattern = "%" + "%".join(name.split()) + "%"
+                    operator = "ILIKE" if cat.backend == "postgres" else "LIKE"
+                    rows = cat.conn.execute(
+                        f"SELECT stable_id,title,meta_json FROM documents WHERE source='us-caselaw' "
+                        f"AND search_excluded=0 AND title {operator} ? LIMIT 50", [pattern],
+                    ).fetchall()
+                    matching = []
+                    for row in rows:
+                        if case_name_key(row["title"] or "") != name:
+                            continue
+                        if cand and not any(
+                            us_candidate_id(c.get("volume"), c.get("reporter") or "", c.get("first_page")) == cand
+                            for c in _row_meta(row).get("reporter_citations", [])
+                        ):
+                            continue
+                        matching.append(row["stable_id"])
+                    if len(rows) < 50 and len(matching) == 1:
+                        held_id = cand = matching[0]
         # 1b. the caller named a jurisdiction. Honour it: an Act title is not a global
         # key, and resolving "Data Protection Act 2018 (Ireland)" to the Westminster Act
         # is not a near miss, it is the wrong country's law. A held instrument of that
@@ -5099,12 +5139,15 @@ class Facade:
             "jurisdiction": dict(RETRIEVAL_JURISDICTIONS).get(
                 bucket, JURISDICTION_LABELS.get((bucket or "").upper(), bucket)),
             "autofetch_attempted": bool(autofetch and cand and routable),
-            **({"candidates": hr["candidates"], "ambiguous": True}
+            **({"candidates": hr["candidates"], "ambiguous": len(hr["candidates"]) > 1}
                if hr.get("candidates") else {}),
             **({"fetch_error": hr["error"]} if hr.get("error") else {}),
             "external_links": links["links"],
             "note": ("CourtListener returned several records. Choose a candidate and pass "
                      "its lookup_id or opinion URL to lookup()."
+                     if len(hr.get("candidates", [])) > 1 else
+                     "CourtListener did not confirm the reporter citation. Verify the candidate "
+                     "before using its lookup_id or opinion URL."
                      if hr.get("candidates") else
                      "Not held, and could not be fetched automatically — read it at one of "
                      "the external links (a free legal-information institute) and, if useful, "
@@ -5240,6 +5283,9 @@ class Facade:
             out["citation_metadata"] = citation_fields(d, doc.get("meta") or {}, out["court"])
         if not out["text_available"]:
             out["text_note"] = "Metadata held; the document body is unavailable in this corpus."
+        elif d.get("source") == "gdprhub":
+            out["text_note"] = _GDPRHUB_TEXT_NOTE
+            out["original_sources"] = (doc.get("meta") or {}).get("original_sources") or []
         if d.get("source") == "eu-legislation" and re.fullmatch(r"3\d{4}[A-Z]\d{4}", held_id):
             out["currency_warning"] = (
                 "This is the original/base act. Check legislative_status() and its "
@@ -5601,6 +5647,21 @@ class Facade:
             raise ValueError("context must be between 0 and 5")
         if not text.strip():
             return {"stable_id": stable_id, "error": "document body unavailable"}
+        if doc["source"] == "echr" and label:
+            number = re.fullmatch(r"(?:para(?:graph)?\.?\s*)?\[?(\d+)\]?\.?", label.strip(), re.I)
+            if number:
+                # Historical HUDOC judgments restart numbering, often inside a
+                # single stored segment. Use printed source offsets for choices.
+                printed = list(re.finditer(r"(?m)^[ \t]*(\d{1,5})\.[ \t]+(?=\S)", text))
+                matches = [
+                    {"char_start": match.start(), "text_preview": text[match.start():end][:240].rstrip()}
+                    for i, match in enumerate(printed) if match[1] == number[1]
+                    for end in [printed[i + 1].start() if i + 1 < len(printed) else len(text)]
+                ]
+                if len(matches) > 1:
+                    return {"stable_id": stable_id, "error": "ambiguous paragraph number",
+                            "requested": label, "candidates": matches,
+                            "hint": "Choose a passage and read its offset with get_document_body."}
         endpoints = provision_range(label) if label else None
         idx = -1
         if label:
@@ -5622,6 +5683,14 @@ class Facade:
             idx_end = _match_segment(segs, endpoints[1])
             if idx < 0 or idx_end < idx:
                 idx = -1
+        elif idx >= 0 and label:
+            key = _anchor_key(label)
+            if key and re.fullmatch(r"annex:\d+", key) and _anchor_key(segs[idx].label) == key:
+                while idx_end + 1 < len(segs):
+                    child = _anchor_key(segs[idx_end + 1].label)
+                    if not child or not child.startswith(key + ":pt:"):
+                        break
+                    idx_end += 1
         if idx < 0 and label and re.match(r"^\s*recitals?\b", label, re.I):
             if inherited_cache is None:
                 inherited_cache = {}
@@ -10584,6 +10653,10 @@ class Facade:
                 cat.put_alias(cand.casefold(), held, source="celex-ecli")
                 return {"candidate": cand, "present": True, "stored": 0,
                         "outcome": "present", "aliased_to": held}
+        if patient and adapter_key == "us-caselaw":
+            from .citations.us_cases import case_name_key
+
+            adapter.requested_case_name = case_name_key(ref)
         # backfill=False so this one-item fetch never rewrites the source's real
         # watermark; the targeted adapters ignore `since` and yield just our id.
         # record_health=False: a 404 for a single item means "this item isn't available"
@@ -10598,7 +10671,7 @@ class Facade:
         if candidates := getattr(adapter, "ambiguous_candidates", None):
             return {"candidate": cand, "adapter": adapter_key, "stored": 0,
                     "outcome": "ambiguous", "candidates": candidates,
-                    "error": "The reporter citation matches several CourtListener cases"}
+                    "error": "CourtListener did not confirm a unique reporter citation match"}
         # Old House of Lords judgments (ukhl/YYYY/N, 1996–2009) often aren't on Find Case
         # Law — fall back to the publications.parliament.uk scrape for those (§5a).
         if (stats.outcome == "absent" and adapter_key == "uk-caselaw"
@@ -12369,9 +12442,39 @@ class Facade:
 
         slug = (ref or "").strip()
         raw_s = (raw or "").strip() or None
+        from urllib.parse import urlencode
+
+        citation = raw_s or slug
+        if slug == "us/f3d/958/1216":
+            # The provider's reporter lookup returns an unrelated New York
+            # decision. This is the Sixth Circuit's published vacatur order.
+            return {"ref": ref, "links": [{"site": "ca6", "site_name": "US Court of Appeals for the Sixth Circuit",
+                    "url": "https://www.opn.ca6.uscourts.gov/opinions.pdf/20a0157p-06.pdf",
+                    "kind": "official"}]}
+        paper = re.fullmatch(
+            r"Kamerstukken\s+II\s+(?:\d{4}[/-]\d{2,4},?\s+)?"
+            r"(\d{2}\s?\d{3}),?\s+nr\.?\s+(\d+)", citation, re.I,
+        )
+        symbol = re.fullmatch(r"(?:A/HRC/\d+/\d+|E/C\.\d+/\d{4}/\d+|CRC/(?:GC/\d{4}|C/GC)/\d+)", citation, re.I)
+        california = re.fullmatch(
+            r"Cal\.?\s+Bus\.?\s*(?:&|and)\s*Prof\.?\s+Code\s*§\s*(\d+(?:\.\d+)?)", citation, re.I,
+        )
+        if paper:
+            return {"ref": ref, "links": [{"site": "officielebekendmakingen", "site_name": "Officiële bekendmakingen",
+                    "url": f"https://zoek.officielebekendmakingen.nl/kst-{paper[1].replace(' ', '')}-{paper[2]}.html",
+                    "kind": "official"}]}
+        if symbol:
+            return {"ref": ref, "links": [{"site": "un", "site_name": "United Nations Official Document System",
+                    "url": "https://documents.un.org/api/symbol/access?" + urlencode(
+                        {"s": symbol[0].upper(), "l": "en", "t": "pdf"}),
+                    "kind": "official"}]}
+        if california:
+            return {"ref": ref, "links": [{"site": "ca-leginfo", "site_name": "California Legislative Information",
+                    "url": "https://leginfo.legislature.ca.gov/faces/codes_displaySection.xhtml?" + urlencode(
+                        {"lawCode": "BPC", "sectionNum": california[1] + "."}),
+                    "kind": "official"}]}
         from .citations.austrian import ris_source
         if ris_source(slug):
-            from urllib.parse import urlencode
             ident = slug.split(":", 3)[3] if slug.startswith("at:case:") else slug
             query = {"Abfrage": "Gesamtabfrage", "Suchworte": ident}
             return {"ref": ref, "links": [{"site": "ris", "site_name": "RIS",
@@ -16514,6 +16617,8 @@ class Facade:
                 "matched": bool(offsets),
                 "total": len(offsets),
                 "offset": max(0, offset),
+                "next_offset": max(0, offset) + len(page)
+                if max(0, offset) + len(page) < len(offsets) else None,
                 "matches": [{
                     "char_start": at,
                     "anchor": anchor_at(at),
@@ -16696,9 +16801,12 @@ class Facade:
                 })
         if res.scan_incomplete:
             missing = res.scan_incomplete
+            scope_count = missing["scope_documents"]
+            verified_count = missing["examined"] - missing["unreadable"]
+            count = (f"{verified_count:,} of {scope_count:,}" if scope_count is not None
+                     else f"{verified_count:,}")
             notes.append(
-                f"Verified {missing['examined'] - missing['unreadable']:,} of "
-                f"{missing['scope_documents']:,} documents in scope. "
+                f"Verified {count} documents in scope before the scan finished or reached its time budget. "
                 "Counts and facets describe only the documents that could be checked."
             )
         return {

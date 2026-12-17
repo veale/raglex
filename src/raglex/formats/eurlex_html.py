@@ -133,6 +133,7 @@ def parse_eurlex_html(data: bytes) -> ParsedDoc:
     current_kind = "article"
     current: list[str] = []
     want_annex_title = False
+    article_container = None
 
     def flush():
         if current_label and current:
@@ -140,6 +141,14 @@ def parse_eurlex_html(data: bytes) -> ParsedDoc:
 
     paras = soup.find_all(["p", "div"])
     for p in paras:
+        if article_container is not None and not any(parent is article_container for parent in p.parents):
+            flush()
+            current_label, current, article_container = None, [], None
+        if p.name == "div" and p.find(["p", "div"]):
+            # Official article wrappers already contain the paragraphs below.
+            # Reading both levels duplicated text and put the next article in
+            # the current one before its heading was encountered.
+            continue
         classes = " ".join(p.get("class") or [])
         text = p.get_text(" ", strip=True)
         if not text:
@@ -152,7 +161,8 @@ def parse_eurlex_html(data: bytes) -> ParsedDoc:
         # articles had no heading at all, so "Article 267 TFEU" — 2,422 citations —
         # pointed into a document where no such provision existed.
         is_subtitle = "sti-art" in classes
-        is_article = ("ti-art" in classes and not is_subtitle) or _ARTICLE_RE.match(text)
+        is_article = ("ti-art" in classes and not is_subtitle) or (
+            p.find_parent("table") is None and _ARTICLE_RE.match(text))
         is_annex = "ti-annexe" in classes or _ANNEX_RE.match(text)
         if is_annex and len(text) < 40:
             # Without this every annex was swallowed by the LAST ARTICLE: Directive
@@ -166,6 +176,9 @@ def parse_eurlex_html(data: bytes) -> ParsedDoc:
             flush()
             current_label, current_kind, current = text, "article", []
             want_annex_title = False
+            number = re.search(r"\d+", text)
+            if number and p.parent.name == "div" and p.parent.get("id") == number[0]:
+                article_container = p.parent
         elif is_subtitle and current_label and current_kind == "article":
             # The Treaties' sub-title is the old numbering — "(ex Article 234 TEC)" —
             # which is a note ABOUT the article, not part of what it is called, and

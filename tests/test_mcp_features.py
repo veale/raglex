@@ -100,6 +100,18 @@ def test_citers_floor_is_reported_as_a_gap():
     assert any("minimum" in g.reason for g in gaps)
 
 
+def test_search_within_document_accepts_a_bounded_batch(server):
+    result = run(server.call_tool("search_within_document", {
+        "stable_id": [SID, "ewca/civ/2020/5", "missing"],
+        "query": "duty of care",
+    })).structured_content
+    first, second, missing = result["items"]
+    assert first["matches"][0]["anchor"] == "[2]"
+    assert second["total"] == 0
+    assert missing["error"]
+    assert result["gaps"][0]["where"] == "items[2].reply"
+
+
 # -- web links -------------------------------------------------------------------------
 
 def test_reader_url_encodes_the_pinpoint_but_keeps_id_slashes():

@@ -419,6 +419,17 @@ def test_unresolved_and_ambiguous_lookups_import_nothing():
         assert list(adapter.discover(None)) == []
 
 
+def test_reporter_collision_uses_the_requested_caption():
+    from raglex.citations.us_cases import case_name_key
+
+    other = {**_CLUSTER, "id": 42, "case_name": "Smith v. Jones", "case_name_full": ""}
+    adapter = _adapter({})
+    adapter.requested_case_name = case_name_key("Obergefell v. Hodges, 576 U.S. 644 (2015)")
+    (stub,) = list(adapter._stubs_from_lookup({"status": 300, "clusters": [other, _CLUSTER]}))
+    assert stub.hints["cluster_id"] == str(_CLUSTER["id"])
+    assert list(adapter._stubs_from_lookup({"status": 200, "clusters": [other]})) == []
+
+
 def test_a_case_with_no_reporter_citation_gets_a_flagged_surrogate_id():
     cluster = {**_CLUSTER, "citations": []}
     adapter = _adapter({"citation-lookup": [{"citation": "x", "status": 200,

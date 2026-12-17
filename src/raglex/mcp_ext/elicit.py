@@ -96,7 +96,11 @@ def ask(key: str, message: str, schema: dict, remember: dict) -> InputRequiredRe
 def choose_authority(citation: str, candidates: list[dict]) -> InputRequiredResult:
     options = [str(c.get("cluster_id") or c.get("stable_id") or i)
                for i, c in enumerate(candidates)]
-    names = [str(c.get("title") or opt) for c, opt in zip(candidates, options)]
+    names = [" · ".join([str(c.get("title") or opt),
+                        *(str(c[field]) for field in
+                          ("court", "decision_date", "docket_number", "precedential_status") if c.get(field)),
+                        f"CourtListener {c['cluster_id']}" if c.get("cluster_id") else opt])
+             for c, opt in zip(candidates, options)]
     schema = {
         "type": "object",
         "properties": {"authority": {
