@@ -73,6 +73,28 @@ def test_eurlex_treaty_articles_are_bounded_by_their_wrappers():
     assert "Vocational training." in parsed.text[parsed.segments[1].char_start:]
 
 
+def test_word_generated_eurlex_proposal_reads_native_article_styles():
+    from raglex.formats.eurlex_html import parse_eurlex_html
+
+    parsed = parse_eurlex_html(b"""<html><title>publisher.docx</title><body>
+    <p class="Titreobjet">Proposal for a Regulation on online safety</p>
+    <p>Explanatory memorandum.</p>
+    <p class="Titrearticle">Article 34 - Competences, Supervision and Enforcement</p>
+    <p>Article 34 of Regulation 2022/2065 applies.</p>
+    <p>2. Distinct operative provision.</p>
+    <p class="Titrearticle">Article 35 - Expedited procedure</p>
+    <p>Next provision.</p>
+    <p class="Fichefinanciretitre">LEGISLATIVE FINANCIAL STATEMENT</p><p>Financial details.</p>
+    </body></html>""")
+    assert parsed.title == "Proposal for a Regulation on online safety"
+    intro, article, next_article, finances = parsed.segments
+    assert intro.kind == finances.kind == "block"
+    assert "Explanatory memorandum." in parsed.text[intro.char_start:intro.char_end]
+    assert article.label.startswith("Article 34")
+    assert "2. Distinct operative provision." in parsed.text[article.char_start:article.char_end]
+    assert next_article.label.startswith("Article 35")
+
+
 def test_dutch_numbered_group_is_one_real_paragraph_and_keeps_all_text():
     xml = b'''<root><uitspraak><para>Header</para><section>
     <title><nr>4</nr>Assessment</title><paragroup><nr>4.33.</nr>

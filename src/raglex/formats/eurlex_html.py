@@ -120,6 +120,13 @@ def parse_eurlex_html(data: bytes) -> ParsedDoc:
 
     t = soup.find("title")
     title = _clean(t.get_text(strip=True)) if t else None
+    # CELLAR also publishes proposals as Word-derived HTML. Its browser title
+    # is a filename and its native article style can carry long captions.
+    word_articles = bool(soup.find("p", class_="Titrearticle"))
+    if word_articles:
+        subject = soup.find("p", class_="Titreobjet")
+        if subject:
+            title = _clean(subject.get_text(" ", strip=True)) or title
     # A placeholder page <title> — the CELEX banner "EUR-Lex - 31995L0046 - EN", or
     # the OJ's own XML filename — hides a real name elsewhere on the page. ~3,000 EU
     # instruments were being stored under a CELEX-derived stand-in ("Directive
@@ -129,8 +136,8 @@ def parse_eurlex_html(data: bytes) -> ParsedDoc:
 
     # Article-structured pass: EUR-Lex uses class names containing 'ti-art'.
     blocks: list[tuple[str, str, str]] = []  # (label, kind, text)
-    current_label: str | None = None
-    current_kind = "article"
+    current_label: str | None = "Introductory material" if word_articles else None
+    current_kind = "block" if word_articles else "article"
     current: list[str] = []
     want_annex_title = False
     article_container = None
@@ -161,10 +168,14 @@ def parse_eurlex_html(data: bytes) -> ParsedDoc:
         # articles had no heading at all, so "Article 267 TFEU" — 2,422 citations —
         # pointed into a document where no such provision existed.
         is_subtitle = "sti-art" in classes
+        word_heading = "Titrearticle" in (p.get("class") or [])
         is_article = ("ti-art" in classes and not is_subtitle) or (
-            p.find_parent("table") is None and _ARTICLE_RE.match(text))
+            not word_articles and p.find_parent("table") is None and _ARTICLE_RE.match(text))
         is_annex = "ti-annexe" in classes or _ANNEX_RE.match(text)
-        if is_annex and len(text) < 40:
+        if word_articles and "Fichefinanciretitre" in (p.get("class") or []):
+            flush()
+            current_label, current_kind, current = text, "block", []
+        elif is_annex and len(text) < 40:
             # Without this every annex was swallowed by the LAST ARTICLE: Directive
             # 2000/31's "ANNEX — DEROGATIONS FROM ARTICLE 3" ended up inside Article 24's
             # segment, so it could not be anchored, quoted or cited at all, and the
@@ -172,7 +183,7 @@ def parse_eurlex_html(data: bytes) -> ParsedDoc:
             flush()
             current_label, current_kind, current = text.strip(), "annex", []
             want_annex_title = True
-        elif is_article and len(text) < 40:  # an "Article N" heading line
+        elif word_heading or (is_article and len(text) < 40):
             flush()
             current_label, current_kind, current = text, "article", []
             want_annex_title = False
