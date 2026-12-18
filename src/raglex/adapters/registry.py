@@ -2029,7 +2029,8 @@ SOURCE_INFO: dict[str, SourceInfo] = {
         "(\"[2025] IESC 49\" → iesc/2025/49), so held cases resolve pending citations. A "
         "multi-judgment case (one PDF per judge) stores each opinion separately, grouped "
         "by case_citation, with the lead opinion owning the bare slug.",
-        (SourceOption("path", "Saved listing HTML", "a saved /judgments or year-search page/folder"),),
+        (SourceOption("path", "Saved listing HTML", "a saved /judgments or year-search page/folder"),
+         SourceOption("portal_ids", "Targeted Courts Service IDs", "44975,44971")),
         ("neutral citation ([2025] IESC 49)", "iesc/2025/49"),
     ),
     "hk-legislation": SourceInfo(

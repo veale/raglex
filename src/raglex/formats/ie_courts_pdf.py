@@ -82,6 +82,11 @@ def _paragraph_segments(text: str) -> list[Segment]:
     return segments
 
 
+def parse_ie_text(text: str, *, needs_ocr: bool = False) -> ParsedIrishJudgment:
+    text = _coalesce_hanging_numbers(text)
+    return ParsedIrishJudgment(text=text, segments=_paragraph_segments(text), needs_ocr=needs_ocr)
+
+
 def parse_ie_pdf(data: bytes) -> ParsedIrishJudgment:
     """Parse a Courts Service of Ireland judgment PDF → body text + numbered-paragraph
     segments. Text comes from the shared extractor; a document with no recoverable
@@ -89,9 +94,4 @@ def parse_ie_pdf(data: bytes) -> ParsedIrishJudgment:
     from ..extraction import extract_bytes
 
     extracted = extract_bytes(data, ext="pdf", mime="application/pdf")
-    text = _coalesce_hanging_numbers(extracted.text or "")
-    return ParsedIrishJudgment(
-        text=text,
-        segments=_paragraph_segments(text),
-        needs_ocr=extracted.needs_ocr,
-    )
+    return parse_ie_text(extracted.text or "", needs_ocr=extracted.needs_ocr)

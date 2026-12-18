@@ -285,3 +285,34 @@ def test_current_portal_paginates_through_same_day_publications():
     assert stubs[1].hints["watermark"] == "2026-12-17"
     with pytest.raises(FetchError, match="page limit"):
         list(adapter.discover("2026-12-17", max_pages=1))
+
+
+def test_scanned_portal_pdf_keeps_its_original_and_reads_paired_docx(monkeypatch):
+    from raglex.adapters import ie_caselaw
+    from raglex.formats.ie_courts_pdf import ParsedIrishJudgment
+
+    page = """<h1>A v B</h1><div class="courts-metadata__item">
+    <dt>Neutral citation</dt><dd>[2026] IEHC 834</dd></div>
+    <div class="courts-file-links">
+      <a class="courts-file-link" href="/judgments/documents/78788"><span class="courts-file-link__text">PDF</span></a>
+      <a class="courts-file-link" href="/judgments/documents/78789/download"><span class="courts-file-link__text">DOCX</span></a>
+    </div>"""
+    responses = {
+        "/judgments/44975": SimpleNamespace(text=page),
+        "/judgments/documents/78788": SimpleNamespace(content=b"%PDF-original"),
+        "/judgments/documents/78789/download": SimpleNamespace(content=b"PK-publisher-docx"),
+    }
+    client = SimpleNamespace(get=lambda url: responses[url.removeprefix(ie_caselaw.PORTAL_URL)])
+    monkeypatch.setattr(ie_caselaw, "parse_ie_pdf",
+                        lambda raw: ParsedIrishJudgment(text="", needs_ocr=True))
+    monkeypatch.setattr("raglex.extraction.extract_bytes",
+                        lambda content, **kwargs: SimpleNamespace(text="1. The published judgment.\n2. Its reasons."))
+    adapter = IrishCaseLawAdapter(client=client, portal_ids="44975")
+    (stub,) = list(adapter.discover(None))
+    record = adapter.fetch(stub)
+    assert record.stable_id == "iehc/2026/834"
+    assert record.raw_bytes == b"%PDF-original"
+    assert record.text.startswith("1. The published judgment.")
+    assert [segment.label for segment in record.segments] == ["[1]", "[2]"]
+    assert record.extra["text_source_url"].endswith("/78789/download")
+    assert not record.extra.get("needs_ocr")

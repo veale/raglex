@@ -45,7 +45,7 @@ from ..core.adapter import BaseAdapter, option_int, resume_floor
 from ..core.errors import FetchError
 from ..core.http import RateLimitedClient
 from ..core.models import DocType, ExtractedVia, Record, Stub
-from ..formats.ie_courts_pdf import parse_ie_pdf
+from ..formats.ie_courts_pdf import parse_ie_pdf, parse_ie_text
 
 BASE_URL = "https://ww2.courts.ie"
 PORTAL_URL = "https://judgments.courts.ie"
@@ -168,15 +168,22 @@ def parse_detail(html: str) -> dict:
         soup = BeautifulSoup(html, "html.parser")
         meta = {item.dt.get_text(" ", strip=True).casefold(): item.dd.get_text(" ", strip=True)
                 for item in soup.select(".courts-metadata__item") if item.dt and item.dd}
-        pdf = next((link["href"] for link in soup.select("a.courts-file-link[href]")
-                    if link.select_one(".courts-file-link__text")
-                    and link.select_one(".courts-file-link__text").get_text(strip=True) == "PDF"
+        pdf = next((link for link in soup.select("a.courts-file-link[href]")
+                    if _portal_file_format(link) == "PDF"
                     and re.fullmatch(r"/judgments/documents/\d+(?:/download)?", link["href"])), None)
+        # The official word-processing rendition must be in the same document
+        # group as the PDF. Other groups can be separate opinions or attachments.
+        formats = pdf.find_parent(class_="courts-file-links") if pdf else None
+        docx = next((link["href"] for link in formats.select("a.courts-file-link[href]")
+                     if _portal_file_format(link) == "DOCX"
+                     and re.fullmatch(r"/judgments/documents/\d+(?:/download)?", link["href"])),
+                    None) if formats else None
         jurisdiction = meta.get("jurisdiction")
         return {"citation": meta.get("neutral citation"), "court": jurisdiction,
                 "record_number": meta.get(f"{(jurisdiction or '').casefold()} record number"),
                 "judge": meta.get("judgment by"), "date": meta.get("date delivered"),
-                "status": meta.get("status"), "pdf_path": pdf}
+                "status": meta.get("status"), "pdf_path": pdf["href"] if pdf else None,
+                "docx_path": docx, "title": soup.h1.get_text(" ", strip=True) if soup.h1 else None}
     meta = {_text(k).lower(): _text(v) for k, v in _FIELD_RE.findall(html)}
     pdf = re.search(r"href='(/acc/alfresco/[^'#]+)'", html)
     return {
@@ -188,6 +195,11 @@ def parse_detail(html: str) -> dict:
         "status": meta.get("status"),
         "pdf_path": _html.unescape(pdf.group(1)) if pdf else None,
     }
+
+
+def _portal_file_format(link) -> str:
+    label = link.select_one(".courts-file-link__text")
+    return label.get_text(strip=True) if label else ""
 
 
 def _lead_case_uuids(rows: list[dict]) -> dict[str, str]:
@@ -246,16 +258,24 @@ class IrishCaseLawAdapter(BaseAdapter):
     def __init__(self, *, client: RateLimitedClient | None = None,
                  path: str | None = None, courts: tuple[str, ...] = BACKFILL_COURTS,
                  earliest_year: int = _EARLIEST_YEAR,
-                 start_offset: int | str | None = None) -> None:
+                 start_offset: int | str | None = None, portal_ids: str | None = None) -> None:
         self.path = Path(path) if path else None
         self.courts = courts
         self.earliest_year = earliest_year
         self.start_offset = resume_floor(option_int(start_offset, 0), 1)
+        self.portal_ids = list(dict.fromkeys(x.strip() for x in (portal_ids or "").split(",") if x.strip()))
+        if any(not re.fullmatch(r"[1-9]\d*", x) for x in self.portal_ids):
+            raise ValueError("portal_ids must be comma-separated Courts Service judgment IDs")
         self._client = client or RateLimitedClient(
             self.source, min_interval=self.min_interval, timeout=60)
 
     # -- discover ----------------------------------------------------------
     def discover(self, since: str | None, *, max_pages: int | None = None) -> Iterator[Stub]:
+        if self.portal_ids:
+            for portal_id in self.portal_ids:
+                yield Stub(stable_id=f"ie-caselaw/{portal_id}",
+                           landing_url=f"{LANDING_URL}/{portal_id}", hints={"portal_id": portal_id})
+            return
         if self.path is not None:
             yield from self._discover_saved()
             return
@@ -484,10 +504,24 @@ class IrishCaseLawAdapter(BaseAdapter):
         if not raw.startswith(b"%PDF"):
             raise FetchError(f"ie-caselaw: judgment link did not return a PDF for {slug}")
         parsed = parse_ie_pdf(raw)
+        text_source_url = None
+        if parsed.needs_ocr and meta.get("docx_path"):
+            from ..extraction import extract_bytes
+
+            docx_url = urljoin(stub.landing_url, meta["docx_path"])
+            try:
+                alternate = self._client.get(docx_url).content
+            except FetchError:
+                alternate = b""
+            if alternate.startswith(b"PK"):
+                docx = extract_bytes(alternate, ext="docx")
+                if docx.text and len(docx.text.strip()) > len((parsed.text or "").strip()):
+                    parsed = parse_ie_text(docx.text)
+                    text_source_url = docx_url
         if not (parsed.text or "").strip() and not parsed.needs_ocr:
             return None
 
-        title = stub.title or _clean_title(stub.hints.get("listing_title") or "")
+        title = stub.title or _clean_title(meta.get("title") or stub.hints.get("listing_title") or "")
         dec_date = _parse_date(meta.get("date")) or stub.hint_date
 
         return Record(
@@ -518,6 +552,7 @@ class IrishCaseLawAdapter(BaseAdapter):
                 "is_lead_opinion": is_lead,
                 "sibling_opinions": (stub.hints.get("sibling_count") or 1) - 1 or None,
                 "pdf_url": pdf_url,
+                "text_source_url": text_source_url,
                 "needs_ocr": parsed.needs_ocr or None,
             }.items() if v not in (None, "", [])},
         )
