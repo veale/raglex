@@ -173,6 +173,51 @@ def _clean_body_keys(db):
         return cursor.fetchone()[0]
 
 
+def merge_phrase_index(facade, on_progress, cancel_check):
+    """Drain the existing GIN pending list without rebuilding document keys."""
+    from ..storage._postgres import is_postgres_dsn
+
+    dsn = str(facade.config.catalogue_path)
+    if not is_postgres_dsn(dsn):
+        return {"error": "Merging document phrase keys requires PostgreSQL"}
+    result = {"gin_pages_cleaned": 0}
+    if cancel_check():
+        return result
+    import psycopg
+
+    with (
+        psycopg.connect(dsn, autocommit=True,
+                        options="-c application_name=raglex-phrase-index-merge -c statement_timeout=0") as db,
+        ThreadPoolExecutor(max_workers=1) as worker,
+    ):
+        def run(stage, operation):
+            _progress(on_progress, stage, "doc_search_body_keys_idx", 0, None)
+            future = worker.submit(operation, db)
+            while True:
+                try:
+                    return future.result(timeout=2)
+                except TimeoutError:
+                    if future.done():
+                        return future.result()
+                    if cancel_check():
+                        db.cancel()
+                except psycopg.errors.QueryCanceled:
+                    if not cancel_check():
+                        raise
+                    return None
+
+        pages = run("merging pending document phrase keys", _clean_body_keys)
+        if pages is None:
+            return result
+        result["gin_pages_cleaned"] = pages
+        if not cancel_check():
+            stats = run("analyzing document phrase keys",
+                        lambda conn: conn.execute("ANALYZE doc_search_index (body_keys)"))
+            if stats is not None:
+                result["complete"] = True
+    return result
+
+
 def publish(_facade, params, on_progress, cancel_check):
     import psycopg
     from psycopg.rows import dict_row

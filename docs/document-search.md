@@ -131,3 +131,15 @@ average about 179 KB of text. Their average per-document footprint and build
 rate should not be used as full-corpus capacity estimates. A rollout needs a
 representative estimate across sources for disk, WAL and build time, then a
 complete backfill before enabling the new dispatcher for global searches.
+
+## Pending phrase-index entries
+
+Bulk publication can leave the body phrase GIN index with a large pending list. Every
+phrase-index scan also scans that list. A ready source and a valid GIN index can
+therefore still have slow candidate lookups.
+
+The admin endpoint `POST /jobs/merge-document-phrase-index` starts a durable job that
+merges pending body phrase keys into the existing index and refreshes its planner
+statistics. The job reports how many pages it merged. Plan for substantial disk I/O
+when the backlog is large. It can be cancelled and rerun, and keeps the stored
+document projections and search coverage in place.

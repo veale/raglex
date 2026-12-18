@@ -123,6 +123,20 @@ def test_document_boolean_truth_and_mixed_or(indexed):
     assert ids(cat, ts, '"duty of care" OR "duties of care"') == {'b', 'c'}
 
 
+@pytest.mark.parametrize('scope_limit', [2, 3])
+def test_court_scope_probe_does_not_truncate_search(indexed, monkeypatch, scope_limit):
+    from raglex.fulltext import storage
+
+    cat, ts, add = indexed
+    for sid, text in (('a', 'negligently caused damages'), ('b', 'no breach'),
+                      ('c', 'there was a duty of care'), ('outside', 'negligence and damages')):
+        add(sid, text)
+    cat.conn.execute("UPDATE documents SET court='UKSC' WHERE stable_id<>'outside'")
+    monkeypatch.setattr(storage, '_COURT_SCOPE_LIMIT', scope_limit)
+    filters = {'court': ['uksc']}
+    assert ids(cat, ts, '(neglig* AND damages) OR "duty of care"', filters=filters, maximum=2) == {'a', 'c'}
+
+
 def test_candidate_indexes_belong_to_this_schema(indexed):
     cat, ts, add = indexed
     rows = cat.conn.execute("SELECT indexname FROM pg_indexes WHERE schemaname=current_schema() "
@@ -130,6 +144,35 @@ def test_candidate_indexes_belong_to_this_schema(indexed):
     assert {row['indexname'] for row in rows} >= {
         'doc_search_body_terms_idx', 'doc_search_heading_terms_idx',
         'doc_search_body_keys_idx', 'doc_search_heading_keys_idx'}
+
+
+def test_phrase_index_merge_retains_matches_and_can_run_again(indexed, monkeypatch):
+    import psycopg
+    from psycopg import sql
+    from raglex.fulltext.hpc_publish import merge_phrase_index
+
+    cat, ts, add = indexed
+    add('case', 'A duty of care.')
+    dsn = os.environ['RAGLEX_TEST_POSTGRES_DSN']
+    schema = cat.conn.execute('SELECT current_schema() AS name').fetchone()['name']
+    connect = psycopg.connect
+
+    def connect_to_schema(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.execute(sql.SQL('SET search_path TO {},public').format(sql.Identifier(schema)))
+        return db
+
+    monkeypatch.setattr(psycopg, 'connect', connect_to_schema)
+    facade = SimpleNamespace(config=SimpleNamespace(catalogue_path=dsn))
+    stages = []
+    progress = lambda **event: stages.append(event['stage'])
+    result = merge_phrase_index(facade, progress, lambda: False)
+    assert result['complete'] and result['gin_pages_cleaned'] > 0
+    assert stages == ['merging pending document phrase keys', 'analyzing document phrase keys']
+    assert ids(cat, ts, '"duty of care"') == {'case'}
+    assert merge_phrase_index(facade, progress, lambda: False) == {
+        'complete': True, 'gin_pages_cleaned': 0,
+    }
 
 
 def test_phrase_boundaries_false_pairs_stopwords_and_unicode(indexed):

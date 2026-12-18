@@ -115,24 +115,26 @@ def search(cat, ts, query, *, filters=None, exact=True, limit=25, offset=0,
             out.candidates = len(rows)
             matching = []
             requires_text = doc.needs_text(parsed.node)
-            has_positions = doc.positional(parsed.node, exact)
+            needs_lexemes = doc.positional_lexemes(parsed.node, exact)
             for row in rows:
                 if cancel_check and cancel_check():
                     return SearchResult(error="Search cancelled.")
                 if time.monotonic() > deadline:
                     raise FtsQueryError('statement timeout during document verification')
+                if not requires_text:
+                    # SQL has already established every branch of a term-only query.
+                    matching.append((row['doc_id'], row['payload_hash'], None, None, row['body_hash']))
+                    continue
                 headings = json.loads(row['headings_json'])
-                text = ''
-                if requires_text:
-                    try:
-                        text = _verified_text(ts, row['payload_hash'], row['body_hash'])
-                    except (OSError, KeyError) as exc:
-                        raise FtsQueryError('Candidate source text is unavailable; no complete result is available.') from exc
-                    if text is None:
-                        raise FtsQueryError('Source text projection changed; refresh the document search index. '
-                                            'No complete result is available.')
+                try:
+                    text = _verified_text(ts, row['payload_hash'], row['body_hash'])
+                except (OSError, KeyError) as exc:
+                    raise FtsQueryError('Candidate source text is unavailable; no complete result is available.') from exc
+                if text is None:
+                    raise FtsQueryError('Source text projection changed; refresh the document search index. '
+                                        'No complete result is available.')
                 streams = [text]+[label for label, _ in headings]
-                if has_positions:
+                if needs_lexemes:
                     words = {m.group() for stream in streams for m in _WORD_CHARS.finditer(stream)}
                     missing = words-set(lexical)
                     if missing:

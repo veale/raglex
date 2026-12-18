@@ -87,6 +87,21 @@ def positional(node, exact=True):
     return False
 
 
+def positional_lexemes(node, exact, positions=False):
+    """Only stem tokens when a positional operand uses lexical matching."""
+    if isinstance(node, Term):
+        return positions
+    if isinstance(node, Phrase):
+        return not exact
+    if isinstance(node, Near):
+        return positional_lexemes(node.left, exact, True) or positional_lexemes(node.right, exact, True)
+    if isinstance(node, Not):
+        return positional_lexemes(node.child, exact, positions)
+    if isinstance(node, (And, Or)):
+        return any(positional_lexemes(child, exact, positions) for child in node.children)
+    return False
+
+
 def needs_text(node):
     if isinstance(node, (Phrase, Near)):
         return True
@@ -158,14 +173,14 @@ def evaluate(parsed, streams, membership, *, lexemes=None, deadline=None):
         wanted = normalized(term.word)
         found = []
         for stream, text in enumerate(streams):
-            for i, token in enumerate(_WORD_CHARS.finditer(text)):
+            for i, (start, end) in enumerate(zip(starts[stream], ends[stream])):
                 check()
-                got = normalized(token.group())
+                got = normalized(text[start:end])
                 matches = (all(any(g.startswith(w) for g in got) for w in wanted)
                            if term.prefix else wanted <= got)
                 matches = bool(wanted) and matches
                 if matches:
-                    found.append((stream, i, i, token.start()))
+                    found.append((stream, i, i, start))
         return found
 
     def phrase_locations(phrase):
@@ -183,9 +198,9 @@ def evaluate(parsed, streams, membership, *, lexemes=None, deadline=None):
             wanted = [normalized(w) for w in phrase.words]
             for stream, text in enumerate(streams):
                 states = []
-                for i, token in enumerate(_WORD_CHARS.finditer(text)):
+                for i, (start, end) in enumerate(zip(starts[stream], ends[stream])):
                     check()
-                    got = normalized(token.group())
+                    got = normalized(text[start:end])
                     next_states = []
                     if not wanted[0] or wanted[0] <= got:
                         next_states.append((i, i, 1))

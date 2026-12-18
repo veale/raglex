@@ -4,8 +4,10 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
-from .document import VERSION, literal_keys, phrase_keys, term_key, terms
+from .document import VERSION, literal_keys, needs_text, phrase_keys, term_key, terms
 from .query import And, Near, Not, Or, Phrase, Term
+
+_COURT_SCOPE_LIMIT = 2_048
 
 DDL = """
 CREATE TABLE IF NOT EXISTS doc_search_index (
@@ -267,6 +269,22 @@ def readiness(cat, filters, *, timeout_ms=15_000):
                             'No complete result is available; run build-document-search.')
 
 
+def _small_court_scope(cat, filters, timeout_ms):
+    from psycopg.errors import QueryCanceled
+    from ..storage.catalogue import _apply_filters
+
+    if not (filters or {}).get('court'):
+        return None
+    sql, params = _apply_filters(
+        'SELECT d.stable_id,d.payload_hash FROM documents d WHERE d.has_text=1', [], filters)
+    try:
+        rows = cat._fts_query(sql+' LIMIT ?', params+[_COURT_SCOPE_LIMIT+1],
+                              timeout_ms=min(timeout_ms, 250))
+    except QueryCanceled:
+        return None
+    return rows if len(rows) <= _COURT_SCOPE_LIMIT else None
+
+
 def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000):
     """Compile a safe candidate superset, with independent term evidence columns.
 
@@ -277,7 +295,8 @@ def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000
     readiness(cat, filters, timeout_ms=timeout_ms)
     projection_params = []
     params = []
-    leaves = list({term_key(t): t for t in terms(parsed.node)}.values())
+    requires_text = needs_text(parsed.node)
+    leaves = list({term_key(t): t for t in terms(parsed.node)}.values()) if requires_text else []
     projections = []
     def normalized_query(term):
         # These are already-normalized PostgreSQL lexemes, not raw query syntax.
@@ -341,12 +360,29 @@ def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000
 
     predicate = condition(parsed.node)
     projection = ','+','.join(projections) if projections else ''
-    sql = ('SELECT x.doc_id,x.payload_hash,x.body_hash,x.headings_json'+projection+
-           ' FROM doc_search_index x JOIN documents d ON d.stable_id=x.doc_id '
-           'WHERE x.version=? AND d.has_text=1 AND x.payload_hash=d.payload_hash AND ('+predicate+')')
-    # Projection bind markers precede version and WHERE predicate bind markers.
-    params = projection_params+[VERSION]+params
-    sql, params = _apply_filters(sql, params, filters)
+    headings = ',x.headings_json' if requires_text else ''
+    selection = 'SELECT x.doc_id,x.payload_hash,x.body_hash'+headings+projection
+    # stable_id uniquely identifies the index row. Keep the payload check as a
+    # filter so the planner cannot use a second, more expensive join key. A hash
+    # mismatch still excludes the row before the candidate limit.
+    predicate = (' WHERE x.version=? '
+                 'AND CASE WHEN x.payload_hash=d.payload_hash THEN TRUE ELSE FALSE END '
+                 'AND ('+predicate+')')
+    scope = _small_court_scope(cat, filters, timeout_ms)
+    if scope is None:
+        sql = (selection+' FROM doc_search_index x JOIN documents d ON d.stable_id=x.doc_id '
+               +predicate+' AND d.has_text=1')
+        sql, params = _apply_filters(sql, projection_params+[VERSION]+params, filters)
+    elif not scope:
+        return [], leaves
+    else:
+        # A whole-corpus bitmap can take seconds for a common term or prefix.
+        # OFFSET keeps the stable-ID lookup inside the already bounded scope.
+        sql = (selection+' FROM unnest(?::text[],?::text[]) AS d(stable_id,payload_hash) '
+               'CROSS JOIN LATERAL (SELECT * FROM doc_search_index t '
+               'WHERE t.doc_id=d.stable_id OFFSET 0) x'+predicate)
+        params = (projection_params+[[r['stable_id'] for r in scope],
+                                    [r['payload_hash'] for r in scope]]+[VERSION]+params)
     rows = cat._fts_query(sql+' LIMIT ?', params+[maximum+1], timeout_ms=timeout_ms)
     if len(rows) > maximum:
         raise FtsQueryError(f'Document verification budget ({maximum:,}) exceeded. '

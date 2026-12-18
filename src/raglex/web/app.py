@@ -851,6 +851,11 @@ def create_app(config: Config | None = None) -> FastAPI:
         return _start_job('benchmark-document-search', 'Benchmark complete document phrase search',
                           params, queue=bool((payload or {}).get('queue')))
 
+    @app.post('/jobs/merge-document-phrase-index')
+    def job_merge_document_phrase_index_ep(payload: dict = Body(default={})) -> dict:
+        return _start_job('merge-document-phrase-index', 'Merge pending document phrase keys',
+                          queue=bool((payload or {}).get('queue')))
+
     @app.post("/jobs/repair-fts-positions")
     def job_repair_fts_positions_ep(payload: dict = Body(default={})) -> dict:
         """Repartition only legacy FTS parts that exceed PostgreSQL's position limit."""
