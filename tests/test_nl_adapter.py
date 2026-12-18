@@ -89,6 +89,28 @@ def test_incremental_query_preserves_seconds_and_detects_missing_page():
         list(adapter.discover("2026-12-17T04:31:01+00:00"))
 
 
+def test_dated_harvest_does_not_scan_the_entire_extraction_backlog(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from raglex.adapters import registry
+    from raglex.config import Config
+    from raglex.facade import Facade
+    from raglex.storage import Catalogue
+
+    class Client:
+        def get(self, url, **kwargs):
+            return SimpleNamespace(content=INDEX if "zoeken" in url else CONTENT)
+
+    adapter = NLRechtspraakAdapter(client=Client())
+    monkeypatch.setattr(registry, "get_adapter", lambda *args, **kwargs: adapter)
+    monkeypatch.setattr(Catalogue, "text_document_ids",
+                        lambda *args, **kwargs: pytest.fail("dated harvest must use the listed IDs"))
+    monkeypatch.setenv("RAGLEX_DATA_DIR", str(tmp_path))
+    result = Facade(Config.from_env()).harvest(
+        "nl-rechtspraak", backfill=True, since="2021-09-17", max_pages=1, resolve=False)
+    assert result["stored"] == 1
+
+
 def test_parse_content_extracts_metadata_typed_edge_and_body():
     parsed = parse_content(CONTENT)
     assert parsed.ecli == "ECLI:NL:HR:2021:1303"

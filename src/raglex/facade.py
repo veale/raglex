@@ -17872,8 +17872,12 @@ class Facade:
             #   restart would strand the whole stored backlog with no citation graph.
             # ``last_extracted_at`` is stamped even for citation-free documents, so this
             # selects precisely the stored-but-unfinished backlog and converges.
-            if (resume_unfinished or (options or {}).get("start_offset")
-                    or adapter.source in primary_bulk_sources):
+            # Rechtspraak's dated delta already carries forward held-but-unextracted
+            # entries from the listing. A corpus-wide backlog probe on each delta
+            # made even an eight-item run time out after storing its documents.
+            sweep_unfinished = adapter.source in primary_bulk_sources and (
+                adapter.source != "nl-rechtspraak" or (backfill and not since))
+            if resume_unfinished or (options or {}).get("start_offset") or sweep_unfinished:
                 new_ids = list(dict.fromkeys([
                     *cat.text_document_ids(source=adapter.source, only_never_extracted=True),
                     *new_ids,
