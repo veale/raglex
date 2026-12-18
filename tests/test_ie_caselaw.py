@@ -5,6 +5,7 @@ Network-free (fixtures + a fake HTTP client)."""
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -258,3 +259,29 @@ def test_keep_current_stops_at_watermark():
     assert list(ad2._discover_landing(older))
     # watermark at the newest upload date → nothing new, stops immediately
     assert list(ad2._discover_landing(newest)) == []
+
+
+def test_current_portal_paginates_through_same_day_publications():
+    from raglex.adapters.ie_caselaw import LANDING_URL
+    from raglex.core.errors import FetchError
+
+    def page(number, published, next_page=False):
+        return f"""<ul class="courts-result-cards"><li class="card">
+        <a class="card-title" href="/judgments/{number}?returnUrl=%2Fjudgments">A -v- B</a>
+        <span class="courts-result-card__type">Judgment</span>
+        <p class="courts-result-card__meta">
+          <span>Delivered: <time datetime="2026-12-15">15 Dec 2026</time></span>
+          <span>Published: <time datetime="{published}">{published}</time></span>
+          <span><span class="sr-only">Neutral citation:</span> [2026] IEHC {number}</span>
+        </p></li></ul>""" + ('<a href="/judgments?page=2">Next</a>' if next_page else '')
+
+    responses = {LANDING_URL: page(844, "2026-12-17", True),
+                 LANDING_URL + "?page=2": page(862, "2026-12-17")}
+    client = SimpleNamespace(get=lambda url: SimpleNamespace(text=responses[url]))
+    adapter = IrishCaseLawAdapter(client=client)
+    stubs = list(adapter.discover("2026-12-17", max_pages=2))
+    assert [stub.stable_id for stub in stubs] == ["iehc/2026/844", "iehc/2026/862"]
+    assert stubs[0].landing_url.endswith("/judgments/844")
+    assert stubs[1].hints["watermark"] == "2026-12-17"
+    with pytest.raises(FetchError, match="page limit"):
+        list(adapter.discover("2026-12-17", max_pages=1))

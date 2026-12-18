@@ -20,14 +20,15 @@ Rate limit: max 10 req/s (§A) — `min_interval` set accordingly.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Iterator
 import re
 import zipfile
 from xml.etree import ElementTree as ET
+from zoneinfo import ZoneInfo
 
-from ..core.adapter import BaseAdapter
+from ..core.adapter import BaseAdapter, option_flag, option_int, resume_floor
 from ..core.errors import FetchError
 from ..core.http import RateLimitedClient
 from ..core.models import (
@@ -47,6 +48,7 @@ CONTENT_URL = "https://data.rechtspraak.nl/uitspraken/content"
 LIDO_LINKS_URL = "https://linkeddata.overheid.nl/service/get-links"
 
 _ATOM_NS = "{http://www.w3.org/2005/Atom}"
+_AMSTERDAM = ZoneInfo("Europe/Amsterdam")
 
 # FormeleRelaties `gevolg` (outcome) → treatment type (§1A). The relation runs
 # from the citing (later) decision to the earlier instance it reviews; the gevolg
@@ -64,6 +66,25 @@ _GEVOLG_TYPE = {
 class IndexPage:
     stubs: list[Stub]
     count: int  # how many entries this page held (0 → end of pagination)
+    total: int | None = None
+
+
+def _modified_timestamp(value: str | None) -> str | None:
+    """Stable UTC cursor, including the time lost by the old date-only watermark."""
+    if not value:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=_AMSTERDAM)
+    return stamp.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _query_time(stamp: str) -> str:
+    # The Atom dates are UTC but the API accepts local time without an offset.
+    return datetime.fromisoformat(stamp).astimezone(_AMSTERDAM).replace(tzinfo=None).isoformat(timespec="seconds")
 
 
 def _localname(tag: str) -> str:
@@ -91,14 +112,25 @@ def _parse_iso(value: str | None) -> date | None:
 def parse_index(xml_bytes: bytes) -> IndexPage:
     """Parse one `/zoeken` Atom page into stubs (pure). The entry id is the ECLI;
     `<updated>` is the modified-cursor used as the incremental watermark."""
-    root = ET.fromstring(xml_bytes)
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as exc:
+        raise FetchError("nl-rechtspraak: index did not return Atom XML") from exc
+    if root.tag != f"{_ATOM_NS}feed":
+        raise FetchError("nl-rechtspraak: index response is not an Atom feed")
+    subtitle = root.findtext(f"{_ATOM_NS}subtitle") or ""
+    count = re.search(r"Aantal gevonden ECLI's:\s*(\d+)", subtitle)
+    total = int(count[1]) if count else None
     stubs: list[Stub] = []
     for entry in root.findall(f"{_ATOM_NS}entry"):
         ecli = (entry.findtext(f"{_ATOM_NS}id") or "").strip()
         if not ecli.startswith("ECLI:"):
-            continue
+            raise FetchError("nl-rechtspraak: index entry has no ECLI")
         title = (entry.findtext(f"{_ATOM_NS}title") or "").strip() or None
         updated = entry.findtext(f"{_ATOM_NS}updated")
+        watermark = _modified_timestamp(updated)
+        if not watermark:
+            raise FetchError(f"nl-rechtspraak: missing modified timestamp for {ecli}")
         # title shape: "ECLI:..., <Court>, <dd-mm-yyyy>, <case-nos>"
         court = None
         if title:
@@ -113,9 +145,10 @@ def parse_index(xml_bytes: bytes) -> IndexPage:
                 hint_date=_parse_iso(updated),  # modified cursor (watermark)
                 title=title,
                 court=court,
+                hints={"watermark": watermark},
             )
         )
-    return IndexPage(stubs=stubs, count=len(stubs))
+    return IndexPage(stubs=stubs, count=len(stubs), total=total)
 
 
 def _iter_text(elem: ET.Element) -> Iterator[str]:
@@ -284,13 +317,17 @@ class NLRechtspraakAdapter(BaseAdapter):
     requires_proxy = False
 
     def __init__(self, *, per_page: int = 1000, path: str | None = None,
-                 start_offset: int = 0,
+                 start_offset: int | str | None = None,
                  lido_links: bool = False,
+                 modified_until: str | None = None,
                  client: RateLimitedClient | None = None) -> None:
-        self.per_page = per_page
+        self.per_page = max(1, min(1000, option_int(per_page, 1000)))
         self.path = Path(path) if path else None
-        self.start_offset = max(0, int(start_offset))
-        self.lido_links = bool(lido_links)
+        self.start_offset = resume_floor(option_int(start_offset, 0), self.per_page)
+        self.lido_links = option_flag(lido_links, False)
+        self.modified_until = _modified_timestamp(modified_until)
+        if modified_until and not self.modified_until:
+            raise ValueError("modified_until must be an ISO date or timestamp")
         self._client = client or RateLimitedClient(self.source, min_interval=self.min_interval)
 
     def discover(self, since: str | None, *, max_pages: int | None = None) -> Iterator[Stub]:
@@ -311,13 +348,22 @@ class NLRechtspraakAdapter(BaseAdapter):
             return
         offset = self.start_offset
         pages = 0
+        since_timestamp = _modified_timestamp(since)
+        if since and not since_timestamp:
+            raise FetchError(f"nl-rechtspraak: invalid modified watermark {since!r}")
+        if self.modified_until and not since_timestamp:
+            raise FetchError("nl-rechtspraak: modified_until requires a starting watermark")
+        previous = None
         while True:
-            params = {"return": "DOC", "max": self.per_page, "from": offset}
-            if since:
-                params["modified"] = since  # incremental by modified timestamp
+            params = {"return": "DOC", "max": self.per_page, "from": offset, "sort": "ASC"}
+            if since_timestamp:
+                params["modified"] = ([_query_time(since_timestamp), _query_time(self.modified_until)]
+                                      if self.modified_until else _query_time(since_timestamp))
             resp = self._client.get(ZOEKEN_URL, params=params)
             page = parse_index(resp.content)
             if page.count == 0:
+                if page.total is not None and offset < page.total:
+                    raise FetchError(f"nl-rechtspraak: empty page at {offset} of {page.total} entries")
                 return
             # Persist the *next* safe SRU offset on every processed stub. A container
             # restart can then continue near the tail of a million-result backfill
@@ -325,10 +371,16 @@ class NLRechtspraakAdapter(BaseAdapter):
             # in-memory worklist. The cursor is advisory (the live result set can move);
             # the normal modified-date incremental pass catches any shifted arrivals.
             for position, stub in enumerate(page.stubs, 1):
+                modified = stub.hints["watermark"]
+                if previous and modified < previous:
+                    raise FetchError("nl-rechtspraak: index entries are not ordered by modification time")
+                previous = modified
                 stub.hints["resume_offset"] = offset + position
                 yield stub
             offset += page.count
             pages += 1
+            if page.total is not None and offset >= page.total:
+                return
             if max_pages is not None and pages >= max_pages:
                 return
 

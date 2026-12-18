@@ -212,6 +212,32 @@ def test_discover_is_incremental_and_dedups_urls():
     assert later == []
 
 
+def test_judgment_register_fallback_validates_and_fetches_the_original_pdf():
+    from raglex.adapters.nz_caselaw import REGISTER_URL
+    from raglex.core.errors import FetchError
+
+    class RegisterClient(_Client):
+        def get(self, url, **kwargs):
+            if url.endswith("/RSS"):
+                raise FetchError("HTTP 405")
+            if url == REGISTER_URL:
+                return _Resp(b"""
+                <div class="judgment__row"><b class="judgment__label">Case name</b>
+                <div class="judgment__content"><a href="/assets/cases/2026/2026-NZSC-88.pdf">Smith v Attorney-General</a></div></div>
+                <div class="judgment__row"><b class="judgment__label">Case number</b>
+                <div class="judgment__content">[2026] NZSC 88</div></div>
+                <div class="judgment__row"><b class="judgment__label">Date of Judgment</b>
+                <div class="judgment__content">9 July 2026</div></div>""")
+            return super().get(url, **kwargs)
+
+    adapter = NZSupremeCourtAdapter(client=RegisterClient(_make_pdf()))
+    (stub,) = list(adapter.discover("2026-07-09T00:00:00+12:00"))
+    assert stub.stable_id == "nzsc/2026/88"
+    assert adapter.fetch(stub).stable_id == stub.stable_id
+    with pytest.raises(FetchError, match="404"):
+        list(NZSupremeCourtAdapter(client=_Client(b""), rss_url="https://example.org/broken").discover(None))
+
+
 # -- full fetch -------------------------------------------------------------
 def test_fetch_builds_record_keyed_by_pdf_neutral_citation():
     ad = NZSupremeCourtAdapter(client=_Client(_make_pdf()))

@@ -799,6 +799,7 @@ SOURCE_INFO: dict[str, SourceInfo] = {
         "Dutch case law, ECLI-native, with a built-in citation graph. The API indexes "
         "by date/court, so keywords filter the harvested results (Dutch terms work).",
         (SourceOption("path", "Bulk archive path", "OpenDataUitspraken.zip or extracted folder"),
+         SourceOption("modified_until", "Modified range end", "ISO date or time, for bounded catch-up"),
          SourceOption("lido_links", "Import LiDO graph", "true — structured outgoing links")),
         ("ECLI:NL:…",),
     ),
@@ -2001,26 +2002,27 @@ SOURCE_INFO: dict[str, SourceInfo] = {
         ("reporter citation (576 U.S. 644)", "us/us/576/644"),
     ),
     "nz-caselaw": SourceInfo(
-        "nz-caselaw", "New Zealand Supreme Court (Courts of NZ RSS)", "caselaw",
+        "nz-caselaw", "New Zealand Supreme Court (Courts of NZ)", "caselaw",
         "NZ", False,
-        "Every NZ Supreme Court judgment from the Courts of NZ RSS feed (2004–present). "
+        "The Courts of NZ RSS feed and full Supreme Court register (2004–present). "
         "Each case page's judgment PDF is fetched and parsed layout-aware: the neutral "
         "citation printed in the PDF is the identity (\"[2026] NZSC 88\" → nzsc/2026/88), "
         "numbered paragraphs become citable segments, and footnotes are lifted into a "
         "preserved zone so their authorities still resolve. Party names come from the case "
-        "page. Incremental by the RSS pubDate; a backfill walks the whole feed. Polite 10s "
+        "page. The register is used when RSS is unavailable. Polite 10s "
         "floor between requests, widening automatically if the court rate-limits.",
         (SourceOption("rss_url", "RSS feed URL", "defaults to the Supreme Court feed"),
-         SourceOption("rss_path", "Local RSS fallback", "path to a saved feed XML")),
+         SourceOption("rss_path", "Local RSS fallback", "path to a saved feed XML"),
+         SourceOption("ids", "Targeted Supreme Court IDs", "nzsc/2026/194,nzsc/2026/195"),
+         SourceOption("public_interest_only", "Recover public-interest judgments only", "false")),
         ("neutral citation ([2026] NZSC 88)", "nzsc/2026/88"),
     ),
     "ie-caselaw": SourceInfo(
         "ie-caselaw", "Ireland — Supreme Court / Court of Appeal / High Court", "caselaw",
         "IE", False,
-        "Judgments from the Courts Service register (ww2.courts.ie). A keep-current run "
-        "walks the /judgments landing page (newest first) and stops at the first case "
-        "already held; a backfill walks the year-search facet by (court, year) back to "
-        "2001. Each row's /view/ detail page carries the authoritative Neutral Citation, "
+        "Judgments from the Courts Service register (judgments.courts.ie). A keep-current "
+        "run walks the publication date order through the previous publication date; "
+        "a backfill can walk the paginated register. Each detail page carries the Neutral Citation, "
         "Record Number, court, judge and delivery date — identity is taken from there, "
         "never the unreliable PDF filename. The judgment PDF is fetched and its numbered "
         "paragraphs become citable segments. Keyed by the neutral-cite slug "

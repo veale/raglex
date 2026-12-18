@@ -39,14 +39,17 @@ from pathlib import Path
 from typing import Iterator
 from urllib.parse import quote, urljoin, urlsplit
 
-from ..core.adapter import BaseAdapter
+from bs4 import BeautifulSoup
+
+from ..core.adapter import BaseAdapter, option_int, resume_floor
 from ..core.errors import FetchError
 from ..core.http import RateLimitedClient
 from ..core.models import DocType, ExtractedVia, Record, Stub
 from ..formats.ie_courts_pdf import parse_ie_pdf
 
 BASE_URL = "https://ww2.courts.ie"
-LANDING_URL = f"{BASE_URL}/judgments"
+PORTAL_URL = "https://judgments.courts.ie"
+LANDING_URL = f"{PORTAL_URL}/judgments"
 YEAR_SEARCH = f"{BASE_URL}/search/judgments-year/"
 
 # A polite floor for a small government service. The rate-limited client widens this
@@ -161,6 +164,19 @@ def parse_listing(html: str) -> list[dict]:
 
 def parse_detail(html: str) -> dict:
     """A ``/view/judgments/…`` detail page → its authoritative metadata block + PDF link."""
+    if "courts-document-list" in html or "courts-metadata__item" in html:
+        soup = BeautifulSoup(html, "html.parser")
+        meta = {item.dt.get_text(" ", strip=True).casefold(): item.dd.get_text(" ", strip=True)
+                for item in soup.select(".courts-metadata__item") if item.dt and item.dd}
+        pdf = next((link["href"] for link in soup.select("a.courts-file-link[href]")
+                    if link.select_one(".courts-file-link__text")
+                    and link.select_one(".courts-file-link__text").get_text(strip=True) == "PDF"
+                    and re.fullmatch(r"/judgments/documents/\d+(?:/download)?", link["href"])), None)
+        jurisdiction = meta.get("jurisdiction")
+        return {"citation": meta.get("neutral citation"), "court": jurisdiction,
+                "record_number": meta.get(f"{(jurisdiction or '').casefold()} record number"),
+                "judge": meta.get("judgment by"), "date": meta.get("date delivered"),
+                "status": meta.get("status"), "pdf_path": pdf}
     meta = {_text(k).lower(): _text(v) for k, v in _FIELD_RE.findall(html)}
     pdf = re.search(r"href='(/acc/alfresco/[^'#]+)'", html)
     return {
@@ -194,6 +210,11 @@ _MONTHS = {m: i for i, m in enumerate(
 def _parse_date(s: str | None) -> date | None:
     """Both listing ("22/07/2026") and detail ("22 July 2026") date forms → a date."""
     s = (s or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        try:
+            return date.fromisoformat(s)
+        except ValueError:
+            return None
     if m := re.match(r"(\d{1,2})/(\d{1,2})/(\d{4})", s):
         try:
             return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
@@ -224,10 +245,12 @@ class IrishCaseLawAdapter(BaseAdapter):
 
     def __init__(self, *, client: RateLimitedClient | None = None,
                  path: str | None = None, courts: tuple[str, ...] = BACKFILL_COURTS,
-                 earliest_year: int = _EARLIEST_YEAR) -> None:
+                 earliest_year: int = _EARLIEST_YEAR,
+                 start_offset: int | str | None = None) -> None:
         self.path = Path(path) if path else None
         self.courts = courts
         self.earliest_year = earliest_year
+        self.start_offset = resume_floor(option_int(start_offset, 0), 1)
         self._client = client or RateLimitedClient(
             self.source, min_interval=self.min_interval, timeout=60)
 
@@ -236,33 +259,90 @@ class IrishCaseLawAdapter(BaseAdapter):
         if self.path is not None:
             yield from self._discover_saved()
             return
-        if since:
+        first = self._client.get(LANDING_URL).text
+        if "courts-result-cards" in first:
+            yield from self._discover_portal(first, since, max_pages)
+        elif since:
             # Keep-current: the landing page, newest first, stopping at the first row whose
             # case-folder is already held (its UUID <= the stored watermark's).
-            yield from self._discover_landing(since)
+            yield from self._discover_landing(since, first=first)
         else:
             # Backfill: every (court, year) from this year back to the earliest.
+            if not parse_listing(first):
+                raise FetchError("ie-caselaw: unrecognised judgments register")
             yield from self._discover_backfill(max_pages=max_pages)
+
+    def _discover_portal(self, first: str, since: str | None, max_pages: int | None) -> Iterator[Stub]:
+        offset = self.start_offset
+        seen: set[str] = set()
+        previous_date = None
+        while True:
+            page_number = offset + 1
+            html = first if page_number == 1 else self._client.get(f"{LANDING_URL}?page={page_number}").text
+            soup = BeautifulSoup(html, "html.parser")
+            cards = soup.select("ul.courts-result-cards > li.card")
+            if not cards:
+                raise FetchError(f"ie-caselaw: judgments register page {page_number} has no result cards")
+            for card in cards:
+                link = card.select_one("a.card-title[href]")
+                path = urlsplit(link["href"]).path if link else ""
+                meta = card.select_one(".courts-result-card__meta")
+                published = next((node.time.get("datetime") for node in meta.select(":scope > span")
+                                  if node.time and node.get_text(" ", strip=True).startswith("Published:")),
+                                 None) if meta else None
+                if not re.fullmatch(r"/judgments/\d+", path) or not _parse_date(published):
+                    raise FetchError(f"ie-caselaw: incomplete result card on page {page_number}")
+                if previous_date and published > previous_date:
+                    raise FetchError("ie-caselaw: publication dates in the register are out of order")
+                previous_date = published
+                # Revisit the boundary date because another judgment can be posted later that day.
+                if since and published < since[:10]:
+                    return
+                if path in seen:
+                    continue
+                seen.add(path)
+                kind = card.select_one(".courts-result-card__type")
+                if not kind or kind.get_text(strip=True).casefold() != "judgment":
+                    continue
+                citation = next((node.get_text(" ", strip=True) for node in meta.select(":scope > span")
+                                 if node.get_text(" ", strip=True).startswith("Neutral citation:")), "")
+                slug = ie_case_slug(citation)
+                if not slug:
+                    # Some migrated judgments have no neutral citation. Keep the portal's own ID.
+                    slug = f"ie-caselaw/{path.rsplit('/', 1)[-1]}"
+                delivered = next((node.time.get("datetime") for node in meta.select(":scope > span")
+                                  if node.time and node.get_text(" ", strip=True).startswith("Delivered:")),
+                                 None)
+                yield Stub(stable_id=slug, title=_clean_title(link.get_text(" ", strip=True)),
+                           landing_url=urljoin(PORTAL_URL, path), hint_date=_parse_date(delivered),
+                           hints={"watermark": published, "resume_offset": offset + 1,
+                                  "portal_id": path.rsplit("/", 1)[-1]})
+            if not any(a.get_text(strip=True) == "Next" for a in soup.select("a[href*='page=']")):
+                return
+            offset += 1
+            if max_pages is not None and offset - self.start_offset >= max_pages:
+                if since:
+                    raise FetchError("ie-caselaw: page limit reached before the publication watermark")
+                return
 
     # The landing listing is sorted newest-uploaded first and (unlike the year search)
     # capped at a few pages — enough for a routine keep-current pass. We stop the moment we
     # cross the watermark, so a normal run reads a single page and exits.
     _LANDING_MAX_PAGES = 3
 
-    def _discover_landing(self, since: str) -> Iterator[Stub]:
+    def _discover_landing(self, since: str, *, first: str | None = None) -> Iterator[Stub]:
         """Keep-current: walk the landing page (newest-uploaded first) and stop as soon as a
         row's upload date falls at or before the watermark — everything past it is older and
         already held. Normally exits on page 1 without touching the year search at all."""
         seen_docs: set[str] = set()
         for page in range(self._LANDING_MAX_PAGES):
             url = LANDING_URL if page == 0 else f"{LANDING_URL}?page={page}"
-            try:
-                html = self._client.get(url).text
-            except FetchError:
-                return
+            html = first if page == 0 and first is not None else self._client.get(url).text
             rows = parse_listing(html)
             if not rows:
-                return
+                if page > 0:
+                    return
+                raise FetchError("ie-caselaw: unrecognised judgments listing")
             leads = _lead_case_uuids(rows)
             for r in rows:
                 uploaded = _parse_date(r.get("uploaded"))
@@ -377,7 +457,14 @@ class IrishCaseLawAdapter(BaseAdapter):
         meta = parse_detail(page)
         cite = meta.get("citation")
         slug = ie_case_slug(cite)
+        if portal_id := stub.hints.get("portal_id"):
+            if not slug and stub.stable_id.startswith("ie-caselaw/"):
+                slug = f"ie-caselaw/{portal_id}"
+            if slug != stub.stable_id and not stub.stable_id.startswith("ie-caselaw/"):
+                raise FetchError(f"ie-caselaw: detail citation differs from the listing for {stub.stable_id}")
         pdf_path = meta.get("pdf_path") or stub.hints.get("acc_path")
+        if portal_id and (not slug or not pdf_path):
+            raise FetchError(f"ie-caselaw: missing judgment PDF or identity on portal entry {portal_id}")
         if not slug or not pdf_path:
             return None  # a row we can't key or can't reach — a genuine absence
 
@@ -387,13 +474,15 @@ class IrishCaseLawAdapter(BaseAdapter):
         is_lead = stub.hints.get("is_lead", True)
         stable_id = slug if is_lead else f"{slug}/{_judge_slug(meta.get('judge'))}"
 
-        pdf_url = urljoin(BASE_URL, _url_quote(pdf_path))
+        pdf_url = urljoin(stub.landing_url, _url_quote(pdf_path))
         try:
             raw = self._client.get(pdf_url).content
         except FetchError as exc:
             if exc.transient:
                 raise
             return None
+        if not raw.startswith(b"%PDF"):
+            raise FetchError(f"ie-caselaw: judgment link did not return a PDF for {slug}")
         parsed = parse_ie_pdf(raw)
         if not (parsed.text or "").strip() and not parsed.needs_ocr:
             return None

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from datetime import date
 
+import pytest
+
 from raglex.adapters.nl_rechtspraak import NLRechtspraakAdapter, parse_content, parse_index
+from raglex.core.errors import FetchError
 from raglex.core.models import RelationshipType
 from raglex.resolve import Resolver
 
@@ -49,13 +52,11 @@ def test_parse_index_yields_ecli_stubs():
     assert stub.stable_id == "ECLI:NL:HR:2021:1303"
     assert stub.court == "Hoge Raad"
     assert stub.hint_date == date(2021, 9, 17)
+    assert stub.hints["watermark"] == "2021-09-17T10:00:00+00:00"
     assert stub.raw_url.endswith("?id=ECLI:NL:HR:2021:1303")
 
 
 def test_discovery_resume_offset_is_applied_and_advanced():
-    class Response:
-        content = INDEX
-
     class Client:
         def __init__(self):
             self.params = []
@@ -65,14 +66,27 @@ def test_discovery_resume_offset_is_applied_and_advanced():
             # One page followed by the empty terminator.
             if len(self.params) > 1:
                 return type("Empty", (), {"content": b"<feed xmlns='http://www.w3.org/2005/Atom'/>"})()
-            return Response()
+            return type("Page", (), {"content": INDEX.replace(b"936765", b"929001")})()
 
     client = Client()
     stubs = list(NLRechtspraakAdapter(
         start_offset=930_000, client=client,
     ).discover(None))
-    assert client.params[0]["from"] == 930_000
-    assert stubs[0].hints["resume_offset"] == 930_001
+    assert client.params[0]["from"] == 929_000
+    assert stubs[0].hints["resume_offset"] == 929_001
+
+
+def test_incremental_query_preserves_seconds_and_detects_missing_page():
+    class Client:
+        def get(self, _url, *, params):
+            assert params["modified"] == ["2026-12-17T05:31:01", "2026-12-18T00:00:00"]
+            assert params["sort"] == "ASC"
+            raw = INDEX.split(b"  <entry>")[0] + b"</feed>"
+            return type("Response", (), {"content": raw})()
+
+    adapter = NLRechtspraakAdapter(client=Client(), modified_until="2026-12-18")
+    with pytest.raises(FetchError, match="empty page"):
+        list(adapter.discover("2026-12-17T04:31:01+00:00"))
 
 
 def test_parse_content_extracts_metadata_typed_edge_and_body():

@@ -22,8 +22,11 @@ from datetime import datetime
 from email.utils import parsedate_to_datetime
 from typing import Iterator
 from urllib.parse import urlsplit, urljoin
+from zoneinfo import ZoneInfo
 
-from ..core.adapter import BaseAdapter
+from bs4 import BeautifulSoup
+
+from ..core.adapter import BaseAdapter, option_flag
 from ..core.errors import FetchError
 from ..core.http import RateLimitedClient
 from ..core.models import DocType, ExtractedVia, Record, Stub
@@ -31,6 +34,9 @@ from ..formats.nzsc_pdf import file_number_id, parse_nzsc_pdf
 
 BASE_URL = "https://www.courtsofnz.govt.nz"
 RSS_URL = f"{BASE_URL}/the-courts/supreme-court/judgments-supreme/RSS"
+REGISTER_URL = RSS_URL.removesuffix("/RSS")
+PUBLIC_INTEREST_URL = f"{BASE_URL}/judgments/supreme-court"
+_NZ_TZ = ZoneInfo("Pacific/Auckland")
 
 # A polite floor; the court is a small government service. The rate-limited client widens
 # this automatically on a 429/503, so "increase if blocked" is handled for us.
@@ -51,6 +57,48 @@ class _Item:
     title: str
     url: str
     when: datetime | None
+    citation: str | None = None
+
+
+def _register_items(raw: bytes) -> tuple[list[_Item], str | None]:
+    """Read the court's labelled case, citation and date rows."""
+    soup = BeautifulSoup(raw, "html.parser")
+    items = []
+    for row in soup.select(".judgment__row"):
+        label = row.select_one(".judgment__label")
+        value = row.select_one(".judgment__content")
+        if label is None or value is None:
+            continue
+        key = label.get_text(" ", strip=True).casefold()
+        if key == "case name":
+            link = value.find("a", href=True)
+            target = urljoin(BASE_URL, link["href"]) if link else ""
+            if link and urlsplit(target).hostname in {"courtsofnz.govt.nz", "www.courtsofnz.govt.nz"}:
+                items.append(_Item(link.get_text(" ", strip=True), target, None))
+        elif items and key == "case number":
+            number = re.fullmatch(r"\[(\d{4})\]\s+NZSC\s+(\d+)", value.get_text(" ", strip=True))
+            if number:
+                items[-1].citation = f"nzsc/{number[1]}/{int(number[2])}"
+        elif items and key == "date of judgment":
+            try:
+                items[-1].when = datetime.strptime(value.get_text(" ", strip=True), "%d %B %Y").replace(tzinfo=_NZ_TZ)
+            except ValueError as exc:
+                raise FetchError("nz-caselaw: unreadable judgment register date") from exc
+    if not items or any(not item.when for item in items):
+        raise FetchError("nz-caselaw: no complete judgment entries in the register")
+    next_link = next((link for link in soup.select("a[href]")
+                      if "next" in (link.get("rel") or [])
+                      or link.get_text(" ", strip=True).casefold() in {"next", "next page"}), None)
+    next_url = urljoin(REGISTER_URL, next_link["href"]) if next_link else None
+    if next_url and (urlsplit(next_url).netloc != urlsplit(REGISTER_URL).netloc
+                     or urlsplit(next_url).path != urlsplit(REGISTER_URL).path):
+        raise FetchError("nz-caselaw: unrecognised judgment register pagination link")
+    # If navigation changes, an observed page total still proves there are more results.
+    if not next_url:
+        pagination = re.search(r"\bPage\s+(\d+)\s+of\s+(\d+)\b", soup.get_text(" ", strip=True), re.I)
+        if pagination and int(pagination[1]) < int(pagination[2]):
+            next_url = f"{REGISTER_URL}?start={int(pagination[1]) * len(items)}"
+    return items, next_url
 
 
 class NZSupremeCourtAdapter(BaseAdapter):
@@ -61,15 +109,58 @@ class NZSupremeCourtAdapter(BaseAdapter):
     requires_proxy = False
 
     def __init__(self, *, client: RateLimitedClient | None = None,
-                 rss_url: str = RSS_URL, rss_path: str | None = None) -> None:
+                 rss_url: str = RSS_URL, rss_path: str | None = None,
+                 public_interest_only: bool = False, ids: str | None = None) -> None:
         self.rss_url = rss_url
         self.rss_path = rss_path  # optional local fallback (the vendored RSS-2.rss)
+        self.public_interest_only = option_flag(public_interest_only, False)
+        self.ids = list(dict.fromkeys(part.strip().casefold()
+                                     for part in (ids or "").split(",") if part.strip()))
+        if self.ids and (self.public_interest_only
+                         or any(not re.fullmatch(r"nzsc/\d{4}/[1-9]\d*", item) for item in self.ids)):
+            raise ValueError("ids must be comma-separated nzsc/YYYY/N identifiers for a targeted run")
         self._client = client or RateLimitedClient(
             self.source, min_interval=self.min_interval, timeout=60)
 
     # -- discover -----------------------------------------------------------
     def discover(self, since: str | None, *, max_pages: int | None = None) -> Iterator[Stub]:
-        items = self._rss_items()
+        if self.ids:
+            for stable_id in self.ids:
+                _, year, number = stable_id.split("/")
+                url = f"{BASE_URL}/assets/cases/{year}/{year}-NZSC-{number}.pdf"
+                yield Stub(stable_id=stable_id, court=self.court, landing_url=url)
+            return
+        if self.public_interest_only:
+            items, _ = _register_items(self._client.get(PUBLIC_INTEREST_URL).content)
+            yield from self._stubs(items, since)
+            return
+        try:
+            items = self._rss_items()
+        except FetchError:
+            if self.rss_url != RSS_URL or self.rss_path:
+                raise
+            yield from self._discover_register(since, max_pages)
+            return
+        yield from self._stubs(items, since, limit=max_pages)
+
+    def _discover_register(self, since: str | None, max_pages: int | None) -> Iterator[Stub]:
+        url = REGISTER_URL
+        visited = set()
+        while url:
+            if url in visited:
+                raise FetchError("nz-caselaw: judgment register repeated a page")
+            visited.add(url)
+            items, url = _register_items(self._client.get(url).content)
+            yield from self._stubs(items, since, inclusive=True)
+            if since and items[-1].when.date().isoformat() < since[:10]:
+                return
+            if url and max_pages is not None and len(visited) >= max_pages:
+                if since:
+                    raise FetchError("nz-caselaw: register page limit reached before the watermark")
+                return
+
+    def _stubs(self, items: list[_Item], since: str | None, *,
+               limit: int | None = None, inclusive: bool = False) -> Iterator[Stub]:
         seen: set[str] = set()
         yielded = 0
         for it in items:
@@ -79,10 +170,10 @@ class NZSupremeCourtAdapter(BaseAdapter):
             wm = it.when.isoformat() if it.when else None
             # incremental: skip anything at or before the watermark (a strictly-after feed,
             # matching the shared cursor convention). Backfill passes since=None → yield all.
-            if since and wm and wm <= since:
+            if since and wm and (wm[:10] < since[:10] if inclusive else wm <= since):
                 continue
             yield Stub(
-                stable_id=_provisional_id(it.url),   # real id is the PDF's neutral citation
+                stable_id=it.citation or _provisional_id(it.url),
                 title=it.title or None,
                 court=self.court,
                 landing_url=it.url,
@@ -90,7 +181,7 @@ class NZSupremeCourtAdapter(BaseAdapter):
                 hints={"watermark": wm} if wm else {},
             )
             yielded += 1
-            if max_pages is not None and yielded >= max_pages:
+            if limit is not None and yielded >= limit:
                 return
 
     def _rss_items(self) -> list[_Item]:
@@ -99,27 +190,30 @@ class NZSupremeCourtAdapter(BaseAdapter):
         try:
             raw = self._client.get(self.rss_url).content
         except FetchError:
-            raw = None
-        if not raw and self.rss_path:
+            if not self.rss_path:
+                raise
             with open(self.rss_path, "rb") as fh:
                 raw = fh.read()
-        if not raw:
-            return []
-        return _parse_rss(raw)
+        items = _parse_rss(raw)
+        if not items:
+            raise FetchError("nz-caselaw: the RSS response held no judgment entries")
+        return items
 
     # -- fetch --------------------------------------------------------------
     def fetch(self, stub: Stub) -> Record | None:
         # 1. the case page → party-name heading + the judgment PDF link
-        try:
-            page = self._client.get(stub.landing_url).text
-        except FetchError as exc:
-            if exc.transient:
-                raise           # not an absence — retry, don't cool onto the miss list
-            return None
-        pdf_href = _find_pdf_href(page)
-        if not pdf_href:
-            return None         # no judgment PDF on this page — a genuine absence
-        title = _party_title(page) or stub.title
+        pdf_href, title = stub.landing_url, stub.title
+        if not urlsplit(stub.landing_url).path.lower().endswith(".pdf"):
+            try:
+                page = self._client.get(stub.landing_url).text
+            except FetchError as exc:
+                if exc.transient:
+                    raise       # not an absence — retry, don't cool onto the miss list
+                return None
+            pdf_href = _find_pdf_href(page)
+            if not pdf_href:
+                return None
+            title = _party_title(page) or stub.title
 
         # 2. the PDF → text, paragraph/footnote segments, and the neutral citation
         pdf_url = urljoin(BASE_URL, pdf_href)
@@ -129,6 +223,8 @@ class NZSupremeCourtAdapter(BaseAdapter):
             if exc.transient:
                 raise
             return None
+        if not raw.startswith(b"%PDF"):
+            raise FetchError("nz-caselaw: judgment link did not return a PDF")
         parsed = parse_nzsc_pdf(raw)
         if not (parsed.text or "").strip():
             return None
@@ -140,6 +236,8 @@ class NZSupremeCourtAdapter(BaseAdapter):
                      or _filename_citation(pdf_url)
                      or file_number_id(parsed.file_number)
                      or _provisional_id(stub.landing_url))
+        if stub.stable_id.startswith("nzsc/") and stub.stable_id != stable_id:
+            raise FetchError(f"nz-caselaw: PDF citation does not match {stub.stable_id}")
         # The PDF's own "Judgment:" date is the true delivery date — better than the RSS
         # pubDate; fall back to the feed date.
         dec_date = parsed.judgment_date or stub.hint_date
