@@ -1,5 +1,8 @@
 # Document-level free-text search
 
+For agent workflows and ten examples covering Strasbourg, UK courts and EU law,
+see [Exploring large legal searches in MCP](mcp-search-navigation.md).
+
 The unit of Boolean truth is a document: terms can occur in different stored parts
 or in its searchable headings. NOT excludes a document, not a part. Each OR branch
 is established independently. Counts and facets describe verified documents.

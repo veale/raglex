@@ -805,3 +805,50 @@ def test_myriad_publish_preserves_current_rows_and_rejects_changed_text(indexed,
     retry = _publish_shard(raw, ts, tmp_path, shard, 1, lambda: False)
     assert retry["published"] == 0 and retry["skipped"] == 4
     assert _clean_body_keys(raw) >= 0
+
+
+@pytest.mark.parametrize('indexed', ['full'], indirect=True)
+def test_mcp_snapshot_uses_verified_evidence_and_survives_ranking_timeout(indexed, tmp_path, monkeypatch):
+    from raglex.config import Config
+    from raglex.core.models import DocType, Record
+    from raglex.facade import Facade
+    from raglex.fulltext import search_documents
+
+    cat, ts, _ = indexed
+    for sid, title, text in (
+        ('a', 'First judgment', 'The right to privacy was discussed.'),
+        ('b', 'The right to privacy', 'An unrelated holding.'),
+        ('outside', 'Another judgment', 'An unrelated holding.'),
+    ):
+        rec = Record(source='test', stable_id=sid, doc_type=DocType.JUDGMENT,
+                     title=title, raw_bytes=(sid + text).encode(), text=text)
+        rec.ensure_payload_hash()
+        cat.upsert_document(rec, text_path=str(ts.put(rec.payload_hash, text)))
+        cat.put_doc_fts(sid, text, headings=[(title, 0)])
+    cat.conn.execute("UPDATE documents SET court='UKSC', decision_date='2021-01-01' WHERE stable_id='a'")
+    cat.conn.execute("UPDATE documents SET court='EWCA', decision_date='2023-01-01' WHERE stable_id='b'")
+    monkeypatch.setattr(search_documents, 'rank_confirmed', lambda *args, **kw: (
+        {}, 'Positional ranking exceeded its budget or was unavailable.'))
+    facade = Facade(Config(data_dir=tmp_path, catalogue_path=':memory:',
+                           raw_dir=tmp_path/'raw', text_dir=tmp_path/'text',
+                           settings_path=tmp_path/'settings.json',
+                           embed_provider='local-hashing', embed_model=None))
+
+    @contextmanager
+    def open_fixture():
+        yield cat, None, ts
+
+    monkeypatch.setattr(facade, '_open', open_fixture)
+    page = facade.freetext_for_agent('"right to privacy"', limit=1, result_owner='reader')
+    assert page['total'] == 2 and page['match_complete']
+    assert page['ranking_status'] == 'unavailable' and page['order'] == 'newest'
+    assert page['items'][0]['id'] == 'b'
+    assert page['items'][0]['passages'][0]['text'] == 'The right to privacy'
+
+    monkeypatch.setattr(search_documents, 'search', lambda *args, **kwargs: pytest.fail(
+        'Refining a snapshot must not rerun the text search.'))
+    result = facade.refine_text_result_set(
+        page['result_set_id'], owner='reader', filters={'court': 'UKSC'},
+        sort='relevance', offset=0, limit=1, passages=1, facet=None, facet_offset=0)
+    assert result['total'] == 1 and result['items'][0]['id'] == 'a'
+    assert 'right to privacy' in result['items'][0]['passages'][0]['text']

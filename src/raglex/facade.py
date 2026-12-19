@@ -16668,7 +16668,7 @@ class Facade:
                         jurisdictions: list[str] | None = None,
                         year_from: int | None = None,
                         with_network: bool = True, year_to: int | None = None,
-                        timeout_ms: int = 15_000, cancel_check=None) -> dict:
+                        timeout_ms: int = 15_000, cancel_check=None, agent_snapshot=False) -> dict:
         """Free-text search over the gated scope, with literal quotation support."""
         import difflib
         import time
@@ -16773,12 +16773,19 @@ class Facade:
         with self._open() as (cat, _rs, ts):
             res = fts.search(cat, ts, query, filters=filters, exact=exact,
                              limit=limit, offset=offset, timeout_ms=timeout_ms,
-                             cancel_check=cancel_check)
+                             cancel_check=cancel_check,
+                             **({"capture_matches": True} if agent_snapshot else {}))
             # Facets over the WHOLE result set, never the page. One metadata read
             # for every match, which also lets the client narrow a facet instantly
             # instead of asking the server again.
-            meta = cat.documents_meta(res.matched)
+            meta = (cat.documents_meta(res.matched, for_search_snapshot=True)
+                    if agent_snapshot else cat.documents_meta(res.matched))
             facets = self._freetext_facets(meta)
+            agent_rows = []
+            if (agent_snapshot and res.total > limit and len(res.matched) == res.total
+                    and not (res.error or res.truncated or res.scan_incomplete)):
+                from .fulltext.result_sets import build_rows
+                agent_rows = build_rows(self, res.matched, meta, res.match_evidence)
             # Without the citing-id lists: fetching those cost 10.6 seconds of a
             # 12-second search — 60 queries over `relations` with 900-element IN
             # lists — to pre-compute an answer for a facet click that usually never
@@ -16835,6 +16842,8 @@ class Facade:
             **({"timed_out": True} if res.timed_out else {}),
             **({"search_route": res.route} if res.route else {}),
             "candidates": res.candidates, "truncated": res.truncated,
+            "ranking_status": res.ranking_status,
+            **({"_agent_rows": agent_rows} if agent_rows else {}),
             "notes": [*notes, *res.notes], "exact": exact,
             "tsquery": res.tsquery, "scope": allowed,
             "facets": facets, "network": network,
@@ -17008,7 +17017,7 @@ class Facade:
                     "target": target}
 
     def freetext_hydrate(self, *, ids: list[str], query: str,
-                         exact: bool = True) -> dict:
+                         exact: bool = True, snapshot_rows: dict | None = None) -> dict:
         """Full result rows — snippet, highlights, paragraph anchor — for a specific
         page of ids the client has already narrowed to.
 
@@ -17016,32 +17025,48 @@ class Facade:
         building a snippet means reading the document, and reading four thousand to
         show twenty is the cost this split avoids."""
         from .fulltext import index as fts
-        from .fulltext.query import parse
+        from .fulltext.query import Phrase, parse
+        from .fulltext.search_documents import _verified_text
 
         parsed = parse(query or "", exact=exact)
         items: list[dict] = []
         with self._open() as (cat, _rs, ts):
-            # The LIVE count off the resolved graph, which is what lookup() and
+            # A snapshot keeps the signal used to sort it. Ordinary hydration uses
+            # the LIVE count off the resolved graph, which is what lookup() and
             # citator() report. documents_meta reads doc_authority.in_degree — a
             # PageRank-layer roll-up refreshed on its own schedule — so between
             # refreshes one session could see "cited_by 7" in a search row and
             # "cited_by_count 8" on the same document a call later. Cheap here: this
             # page is at most 100 ids and it is one grouped aggregate.
-            cited = cat.cited_by_counts(list(ids[:100]))
+            cited = (cat.cited_by_counts(list(ids[:100])) if snapshot_rows is None else
+                     {sid: snapshot_rows[sid]["cited_by"] for sid in ids[:100]})
             for doc_id in ids[:100]:
                 doc = cat.get_document(doc_id)
                 if not doc or not doc["payload_hash"]:
                     continue
+                saved = snapshot_rows[doc_id] if snapshot_rows is not None else None
+                if saved and (saved["payload_hash"] != doc["payload_hash"] or doc["search_excluded"]):
+                    continue
+                evidence = saved.get("evidence") if saved else None
+                heading = None
                 try:
-                    text = ts.get(doc["payload_hash"])
-                except OSError:
+                    if evidence:
+                        body_hash, at, heading = evidence
+                        text = (_verified_text(ts, doc["payload_hash"], body_hash) if body_hash
+                                else ts.get(doc["payload_hash"]))
+                        if text is None:
+                            continue
+                    else:
+                        text = ts.get(doc["payload_hash"])
+                except (OSError, KeyError, UnicodeError):
                     continue
                 # Hydration locates passages in IDs already selected by the complete
                 # evaluator; it must not pretend to re-prove mixed Boolean truth.
-                literal_offsets = [at for phrase in parsed.literals
-                                   if (at := fts.find_literal(text, phrase)) is not None]
-                at = min(literal_offsets) if literal_offsets else fts._first_term_at(text, parsed)
-                frag = fts.snippet(text, at)
+                if not evidence or at is None:
+                    literal_offsets = [position for phrase in parsed.literals
+                                       if (position := fts.find_literal(text, phrase)) is not None]
+                    at = min(literal_offsets) if literal_offsets else fts._first_term_at(text, parsed)
+                frag = heading or fts.snippet(text, at)
                 # every passage that matches, so a document using the phrase eight
                 # times reads differently from one using it once. Segments are read
                 # once per document and shared across its passages.
@@ -17059,8 +17084,17 @@ class Facade:
                     return None
 
                 passages = []
-                for off in fts.match_offsets(text, parsed):
-                    pfrag = fts.snippet(text, off)
+                if heading:
+                    offsets = [at]
+                elif evidence and not isinstance(parsed.node, Phrase):
+                    offsets = [at] if at is not None else []
+                elif evidence and not exact:
+                    # Relaxed phrases may never occur literally.
+                    offsets = [at] if at is not None else []
+                else:
+                    offsets = fts.match_offsets(text, parsed)
+                for off in offsets:
+                    pfrag = heading or fts.snippet(text, off)
                     passages.append({
                         "char_start": off, "snippet": pfrag,
                         "highlights": [list(sp) for sp
@@ -17086,6 +17120,10 @@ class Facade:
                     "cited_by": cited.get(doc_id, 0),
                     "passages": passages,
                     "passage_count": len(passages),
+                    **({"passage_count_is_lower_bound": True}
+                       if evidence and (heading or not exact or not isinstance(parsed.node, Phrase)
+                                        or len(passages) == 12) else {}),
+                    **({"passage_basis": "term_preview"} if evidence and evidence[1] is None else {}),
                 })
         return {"items": items}
 
@@ -17096,7 +17134,8 @@ class Facade:
                            court: list[str] | None = None,
                            year_from: int | None = None,
                            passages: int = 3, offset: int = 0, year_to: int | None = None,
-                           timeout_ms: int = 15_000, on_progress=None, cancel_check=None) -> dict:
+                           timeout_ms: int = 15_000, on_progress=None, cancel_check=None,
+                           result_owner: str | None = None) -> dict:
         """Free-text search shaped for an agent rather than a browser.
 
         The web response carries compact metadata for every match — up to four
@@ -17111,7 +17150,8 @@ class Facade:
         res = self.freetext_search(
             query, exact=exact, limit=limit, sources=sources, doc_type=doc_type,
             court=court, jurisdictions=jurisdictions, year_from=year_from,
-            year_to=year_to, offset=offset, timeout_ms=timeout_ms, cancel_check=cancel_check)
+            year_to=year_to, offset=offset, timeout_ms=timeout_ms, cancel_check=cancel_check,
+            **({"agent_snapshot": True} if result_owner is not None else {}))
         if res.get("error"):
             # never as an empty result: a rejected filter, or a query the index
             # refused, must not be readable as an answer about the corpus
@@ -17128,6 +17168,19 @@ class Facade:
             return {"error": "Search cancelled."}
         if on_progress:
             on_progress(stage="reading matching passages", item="search_text")
+        if rows := res.get("_agent_rows"):
+            from .fulltext import result_sets
+            warnings = [note for note in res.get("notes") or [] if not note.startswith((
+                "Positional ranking exceeded", "No positive lexical ranking", "Stopword-only quotations",
+            ))]
+            snapshot = {"query": query, "exact": exact, "rows": rows,
+                        "ranking_status": res["ranking_status"], "network": res.get("network"),
+                        "warnings": warnings, "search_route": res.get("search_route")}
+            with self._open() as (cat, _rs, _ts):
+                result_id = result_sets.save(cat, result_owner, snapshot)
+            return self._render_text_result_set(
+                snapshot, rows, result_id=result_id, offset=offset, limit=limit,
+                passages=passages, shortlist=offset == 0)
         ids = [it["stable_id"] for it in res.get("items", [])]
         hydrated = {h["stable_id"]: h
                     for h in self.freetext_hydrate(ids=ids, query=query,
@@ -17162,6 +17215,8 @@ class Facade:
             "shown": len(items),
             "offset": offset,
             "items": items,
+            "match_complete": not (res.get("truncated") or res.get("scan_incomplete")),
+            "ranking_status": res.get("ranking_status", "unavailable"),
             "facets": {k: v for k, v in {
                 # keyed by the PARAMETER name — a facet a reader cannot feed back into
                 # the filter that produced it is a third vocabulary to guess at
@@ -17192,6 +17247,146 @@ class Facade:
                            "lower bound; narrow the query for an exact count")
         if res.get("notes"):
             out["warnings"] = res["notes"]
+        return out
+
+    def refine_text_result_set(self, result_set_id: str, *, owner: str,
+                               filters: dict, sort: str, offset: int, limit: int,
+                               passages: int, facet: str | None, facet_offset: int) -> dict:
+        from .fulltext import result_sets
+
+        if facet and facet not in result_sets.DIMENSIONS:
+            return {"error": f"Unknown facet: {facet}", "accepts": list(result_sets.DIMENSIONS)}
+        if filters.get("cites_pinpoint") and not filters.get("cites"):
+            return {"error": "A citation pinpoint requires a cited authority ID in cites."}
+        if filters.get("year_to", 9999) < filters.get("year_from", 1):
+            return {"error": "year_to must be at least year_from."}
+        filters = dict(filters)
+        if jurisdictions := filters.get("jurisdiction"):
+            values = jurisdictions if isinstance(jurisdictions, list) else [jurisdictions]
+            filters["jurisdiction"] = [self._norm_jurisdiction(value) or value for value in values]
+        if kinds := filters.get("doc_type"):
+            wanted, unknown = self._resolve_doc_types(kinds if isinstance(kinds, list) else [kinds])
+            if unknown:
+                return {"error": "Unknown document type: " + ", ".join(unknown)}
+            filters["doc_type"] = wanted
+        with self._open() as (cat, _rs, _ts):
+            snapshot = result_sets.load(cat, owner, result_set_id)
+            if snapshot is None:
+                return {"error": "Unknown or expired result set. Run search_text for a fresh set."}
+            rows = result_sets.filter_rows(snapshot["rows"], filters)
+            ids = [row["id"] for row in rows]
+            pinpoints = []
+            if target := filters.get("cites"):
+                try:
+                    with cat._maintenance_timeout(3000):
+                        found = cat.documents_citing(ids, target, resolved_only=True,
+                                                     pinpoint=filters.get("cites_pinpoint"))
+                    rows = [row for row in rows if row["id"] in found]
+                except Exception:
+                    return {"error": "Could not complete the citation filter. Narrow the result set first."}
+                if not filters.get("cites_pinpoint") and len(rows) <= 5000:
+                    try:
+                        with cat._maintenance_timeout(2000):
+                            pinpoints = result_sets.citation_pinpoints(cat, sorted(found), target)
+                    except Exception:
+                        pass
+            if filters:
+                try:
+                    if len(rows) > 5000:
+                        network = {"available": False}
+                    else:
+                        with cat._maintenance_timeout(2000):
+                            network = {"cites": cat.cited_by_documents([row["id"] for row in rows], limit=8)}
+                except Exception:
+                    network = {"available": False}
+                snapshot = {**snapshot, "network": network}
+        return self._render_text_result_set(
+            snapshot, rows, result_id=result_set_id, filters=filters, sort=sort,
+            offset=offset, limit=limit, passages=passages, shortlist=offset == 0,
+            facet=facet, facet_offset=facet_offset, pinpoints=pinpoints)
+
+    def _render_text_result_set(self, snapshot, rows, *, result_id, offset, limit, passages,
+                                shortlist, filters=None, sort="relevance", facet=None,
+                                facet_offset=0, pinpoints=()):
+        from .fulltext import result_sets
+
+        filters = filters or {}
+        ranking = snapshot["ranking_status"]
+        ordered, order = result_sets.order_rows(rows, sort, ranking)
+        page = ordered[offset:offset + limit]
+        picks = result_sets.shortlist(rows, ranking) if shortlist else {}
+        by_id = {row["id"]: row for row in page}
+        by_id.update((row["id"], row) for row in rows if row["id"] in picks)
+        hydrated = {h["stable_id"]: h for h in self.freetext_hydrate(
+            ids=list(by_id), query=snapshot["query"], exact=snapshot["exact"],
+            snapshot_rows=by_id)["items"]}
+
+        def item(sid, count):
+            if sid not in hydrated:
+                return {"id": sid, "passage_status": "unavailable"}
+            document = hydrated[sid]
+            citation = document.get("oscola")
+            recorded = by_id[sid]
+            return {k: v for k, v in {
+                "id": sid, "title": document["title"],
+                "court": document.get("court_label") or document.get("court"),
+                "jurisdiction": document.get("jurisdiction"),
+                "source": recorded.get("source"), "doc_type": recorded.get("doc_type"),
+                "language": recorded.get("language"),
+                "date": document.get("decision_date") or recorded.get("date"),
+                "date_provenance": recorded.get("date_provenance"),
+                "citation": citation.get("plain") if isinstance(citation, dict) else None,
+                "cited_by": document.get("cited_by"),
+                "passage_count": document.get("passage_count"),
+                "passage_count_is_lower_bound": document.get("passage_count_is_lower_bound"),
+                "passage_basis": document.get("passage_basis"),
+                "preview": document.get("snippet") if count and not document["passages"] else None,
+                "passages": [{"at": p["anchor"], "text": p["snippet"]}
+                             for p in document["passages"][:count]],
+            }.items() if v not in (None, "", [])}
+
+        out = {
+            "query": snapshot["query"], "exact": snapshot["exact"],
+            "total": len(rows), "match_complete": True, "ranking_status": ranking,
+            "order": order, "offset": offset, "shown": len(page),
+            "items": [item(row["id"], passages) for row in page],
+            "shortlist": [{**item(sid, min(1, passages)), "reasons": reasons}
+                          for sid, reasons in picks.items()],
+            "applied_filters": filters,
+            "commonly_cited": [{"id": r["stable_id"], "title": r.get("title"),
+                                "by": r["citing"], "filters": {"cites": r["stable_id"]}}
+                               for r in ((snapshot.get("network") or {}).get("cites") or [])[:8]],
+            "warnings": snapshot["warnings"],
+            "citation_summary_status": ("unavailable" if (snapshot.get("network") or {}).get("available") is False
+                                        else "available"),
+        }
+        if snapshot.get("search_route"):
+            out["search_route"] = snapshot["search_route"]
+        if result_id:
+            out["result_set_id"] = result_id
+            if "expires_at" not in snapshot:
+                out["result_set_ttl_seconds"] = result_sets.TTL_SECONDS
+        else:
+            out["result_set_status"] = "unavailable"
+        if offset + len(page) < len(rows):
+            out["next_offset"] = offset + len(page)
+        out["breakdowns"] = breakdowns = {}
+        for dimension in result_sets.DIMENSIONS:
+            breakdown = result_sets.breakdown(rows, dimension)
+            if breakdown["values"]:
+                breakdowns[dimension] = breakdown
+        # Keep the existing compact facets for callers that use them.
+        out["facets"] = {key: {entry["label"]: entry["count"] for entry in breakdown["values"]}
+                         for key, breakdown in breakdowns.items()
+                         if key in ("jurisdiction", "doc_type", "court", "decade")}
+        if facet:
+            out["facet_page"] = {"facet": facet, **result_sets.breakdown(rows, facet, limit=25, offset=facet_offset)}
+        if pinpoints:
+            out["cited_provisions"] = [{"label": at, "count": n,
+                                        "filters": {"cites": filters["cites"], "cites_pinpoint": at}}
+                                       for at, n in pinpoints]
+        if len(hydrated) != len(by_id):
+            out["unavailable_passages"] = sorted(by_id.keys() - hydrated.keys())
         return out
 
     def build_freetext_index(self, *, sources: list[str] | None = None,

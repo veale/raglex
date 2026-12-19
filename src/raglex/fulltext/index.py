@@ -18,6 +18,7 @@ verifying a few hundred candidates costs about as much as the ranking did.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import time
@@ -68,6 +69,8 @@ class SearchResult:
     error: str | None = None
     route: str | None = None
     scan_incomplete: dict | None = None
+    ranking_status: str = "unavailable"
+    match_evidence: dict = field(default_factory=dict)
 
 
 # -- literal verification ------------------------------------------------------
@@ -225,7 +228,8 @@ def snippet(text: str, at: int | None, *, width: int = 320) -> str:
 
 
 # -- searching -----------------------------------------------------------------
-def _scan_scoped_phrase(cat, ts, parsed, filters, *, limit, offset, timeout_ms, cancel_check):
+def _scan_scoped_phrase(cat, ts, parsed, filters, *, limit, offset, timeout_ms, cancel_check,
+                        capture_matches=False):
     """Verify explicitly scoped literal phrases against the stored text.
 
     The legacy positional GIN index may have to recheck a common phrase across
@@ -268,6 +272,7 @@ def _scan_scoped_phrase(cat, ts, parsed, filters, *, limit, offset, timeout_ms, 
         match = first_match(text)
         if match:
             at, fragment = match.start(), snippet(text, match.start())
+            label = None
         else:
             headings = [(row["title"] or "", 0)]
             headings.extend((segment.label, segment.char_start) for segment in ts.get_segments(payload))
@@ -276,7 +281,10 @@ def _scan_scoped_phrase(cat, ts, parsed, filters, *, limit, offset, timeout_ms, 
             if heading is None:
                 return None
             fragment, at = heading
-        return Hit(sid, 0.0, at, fragment, highlight_spans(fragment, parsed))
+            label = fragment
+        found = Hit(sid, 0.0, at, fragment, highlight_spans(fragment, parsed))
+        evidence = (payload, hashlib.sha256(text.encode()).hexdigest(), at, label) if capture_matches else None
+        return found, evidence
 
     def try_hit(row):
         try:
@@ -285,6 +293,7 @@ def _scan_scoped_phrase(cat, ts, parsed, filters, *, limit, offset, timeout_ms, 
             return None, row["stable_id"]
 
     matches = []
+    match_evidence = {}
     unreadable = []
     examined = 0
     known = 0
@@ -330,7 +339,10 @@ def _scan_scoped_phrase(cat, ts, parsed, filters, *, limit, offset, timeout_ms, 
                 for found, missing in workers.map(try_hit, rows[start:start + 128]):
                     examined += 1
                     if found is not None:
-                        matches.append(found)
+                        item, evidence = found
+                        matches.append(item)
+                        if evidence:
+                            match_evidence[item.doc_id] = evidence
                     elif missing is not None:
                         unreadable.append(missing)
     incomplete = None
@@ -342,13 +354,13 @@ def _scan_scoped_phrase(cat, ts, parsed, filters, *, limit, offset, timeout_ms, 
     return SearchResult(hits=matches[offset:offset + limit], matched=[found.doc_id for found in matches],
                         total=len(matches), verified=len(matches), candidates=known,
                         took_ms=int((time.monotonic() - started) * 1000), route="scoped_text_scan",
-                        scan_incomplete=incomplete)
+                        scan_incomplete=incomplete, match_evidence=match_evidence)
 
 
 def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = True,
            limit: int = 25, offset: int = 0,
            budget: int = CANDIDATE_BUDGET, timeout_ms: int = 15_000,
-           cancel_check=None) -> SearchResult:
+           cancel_check=None, capture_matches=False) -> SearchResult:
     """Answer a free-text query over the gated scope.
 
     ``exact`` decides what a quoted string means: the literal characters (verified
@@ -360,7 +372,8 @@ def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = Tr
         if scope_ready(cat, filters):
             result = document_search(cat, ts, query, filters=filters, exact=exact,
                                      limit=limit, offset=offset, timeout_ms=timeout_ms,
-                                     seconds=max(25, timeout_ms / 1000), cancel_check=cancel_check)
+                                     seconds=max(25, timeout_ms / 1000), cancel_check=cancel_check,
+                                     capture_matches=capture_matches)
             if (result.timed_out or "awaiting refresh" in (result.error or "")
                     or "verification budget" in (result.error or "")):
                 parsed = parse(query, exact=exact)
@@ -368,7 +381,7 @@ def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = Tr
                     scanned = _scan_scoped_phrase(
                         cat, ts, parsed, filters, limit=limit, offset=offset,
                         timeout_ms=min(timeout_ms, 45_000) if not cancel_check else timeout_ms,
-                        cancel_check=cancel_check)
+                        cancel_check=cancel_check, capture_matches=capture_matches)
                     if scanned is not None:
                         return scanned
             return result
@@ -376,7 +389,8 @@ def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = Tr
     parsed = parse(query, exact=exact)
     if getattr(cat, 'backend', None) == 'postgres' and cancel_check and not parsed.notes:
         scanned = _scan_scoped_phrase(cat, ts, parsed, filters, limit=limit, offset=offset,
-                                      timeout_ms=timeout_ms, cancel_check=cancel_check)
+                                      timeout_ms=timeout_ms, cancel_check=cancel_check,
+                                      capture_matches=capture_matches)
         if scanned is not None:
             return scanned
     tsq = to_tsquery(parsed, exact=exact)
@@ -423,7 +437,8 @@ def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = Tr
     # doc id, rank, source-text offset, optional structural heading that matched
     matched: list[tuple[str, float, int | None, str | None]] = []
     # one batched lookup for the whole candidate set, not one query per document
-    hashes = _hashes_for(cat, list({r["doc_id"] for r in rows})) if needs_check else {}
+    hashes = _hashes_for(cat, list({r["doc_id"] for r in rows})) if needs_check or capture_matches else {}
+    body_hashes = {}
     for r in rows:
         if cancel_check and cancel_check():
             return SearchResult(error="Search cancelled.")
@@ -459,12 +474,18 @@ def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = Tr
             continue
         seen.add(doc_id)
         matched.append((doc_id, float(r.get("rank") or 0), at, None))
+        if capture_matches:
+            body_hashes[doc_id] = hashlib.sha256(text.encode()).hexdigest()
     if needs_check:
         out.verified = len(matched)
         # the honest count is what survived verification; the tsquery total counts
         # the stemmed matches, which for an exact search overstates
         out.total = len(matched) if not out.truncated else max(len(matched), out.total)
     out.matched = [m[0] for m in matched]
+    out.ranking_status = "ranked"
+    if capture_matches:
+        out.match_evidence = {sid: (hashes.get(sid), body_hashes.get(sid), at, heading)
+                              for sid, _, at, heading in matched}
 
     # snippets are built only for the page being shown — the text was read during
     # verification but 4,000 documents is 124 MB, far too much to hold

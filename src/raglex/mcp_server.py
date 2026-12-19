@@ -18,7 +18,7 @@ Backed by the same ``Facade`` as the web API, so the two never drift. Run with
 
 from __future__ import annotations
 
-from typing import Annotated, Optional
+from typing import Annotated, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -36,8 +36,9 @@ from .mcp_ext.contract import (
     BodyReply, CitatorReply, CitingReply, DocumentReply, FeedbackReply, GraphReply,
     HoldingsReply, ListReply, LookupManyReply, LookupReply, MaintenanceReply,
     PreparatoryReply, ProvisionReply, RelatedReply, Reply, SearchReply, SearchTextReply,
-    StatusReply, WithinDocumentReply,
+    SearchTextFilters, StatusReply, WithinDocumentReply,
 )
+from .mcp_ext.tasks import _caller
 
 
 PinpointArg = str | int | list[str | int] | None
@@ -329,14 +330,16 @@ def build_server(config: Config | None = None) -> MCPServer:
         fed straight back as a filter. Call search_coverage() for what is indexed: a
         jurisdiction that is not indexed returns nothing, which is not the same as the
         corpus not holding it. Use year_to for an inclusive upper year and follow
-        next_offset with the same filters to page through matches. On clients without
+        next_offset with the same filters to page through matches. Large complete
+        sets offer a shortlist and a result_set_id for search_text_refine, so
+        the agent can narrow the same matches without another text search. On clients without
         native Tasks, use background=True and poll search_result for slow searches."""
         split = lambda v: [x for x in (v or "").split(",") if x]  # noqa: E731
         args = dict(query=query, limit=max(1, min(limit, 50)), exact=exact,
                     jurisdictions=split(jurisdiction) or None, sources=split(source) or None,
                     doc_type=split(doc_type) or None, court=split(court) or None,
                     year_from=year_from, year_to=year_to, offset=offset,
-                    passages=max(0, min(passages, 10)))
+                    passages=max(0, min(passages, 10)), result_owner=_caller())
         pending = search_tasks.start_search("search_text", args, background=background)
         if pending is not None:
             return pending
@@ -344,6 +347,30 @@ def build_server(config: Config | None = None) -> MCPServer:
         if result.get("timed_out"):
             result["hint"] = _SEARCH_TIMEOUT_HINT
         return respond("search_text", result)
+
+    @mcp.tool(annotations=_READ_ONLY)
+    def search_text_refine(result_set_id: str, filters: SearchTextFilters | None = None,
+                           sort: Literal["relevance", "most_cited", "newest", "oldest"] = "relevance",
+                           limit: int = 10, offset: Annotated[int, Field(ge=0)] = 0,
+                           passages: int = 2, facet: str | None = None,
+                           facet_offset: Annotated[int, Field(ge=0)] = 0
+                           ) -> Annotated[CallToolResult, SearchTextReply]:
+        """Explore the verified matches held under a search_text result_set_id.
+
+        Copy filters from a breakdown row or cited authority. Combine them with
+        the applied filters to narrow further. Values within one list are ORed;
+        distinct filter fields are ANDed. For a citation pinpoint, select
+        cites first and use a filters entry from cited_provisions. HUDOC
+        respondent and provision filters use publisher codes from breakdowns.
+        Use facet and facet_offset to page through more values of a breakdown.
+        Use the same filters and sort with next_offset for more documents.
+        If relevance ranking was unavailable, order reports the actual fallback.
+        An expired result set can be recreated by repeating search_text."""
+        result = facade.refine_text_result_set(
+            result_set_id, owner=_caller(), filters=filters.model_dump(exclude_none=True) if filters else {},
+            sort=sort, limit=max(1, min(limit, 50)), offset=offset,
+            passages=max(0, min(passages, 10)), facet=facet, facet_offset=facet_offset)
+        return respond("search_text_refine", result)
 
     @mcp.tool(annotations=_READ_ONLY)
     def search_result(task_id: str) -> Annotated[CallToolResult, Reply]:

@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterable
-from typing import Any
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -85,9 +85,31 @@ class SearchReply(Reply):
     total_shown: int | None = _opt("How many rows are in `results`.")
 
 
+class SearchFacetValue(BaseModel):
+    label: str
+    count: int
+    filters: dict[str, str | int] = Field(description="Arguments for the refine tool's filters object.")
+
+
+class SearchBreakdown(BaseModel):
+    values: list[SearchFacetValue]
+    missing: int = Field(description="Matching documents without a value for this facet.")
+    next_offset: int | None = Field(description="Next offset for this facet, passed as facet_offset.")
+
+
+class SearchFacetPage(SearchBreakdown):
+    facet: str
+
+
+class SearchShortlistItem(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    id: str
+    reasons: list[Literal["relevance", "most_cited", "recent", "court_example", "matching_example"]]
+
+
 class SearchTextReply(Reply):
     task_id: str | None = _opt("Handle for search_result when the search runs in the background.")
-    offset: int | None = _opt("Offset of this page in the ranked results.")
+    offset: int | None = _opt("Offset of this page in the selected order.")
     next_offset: int | None = _opt("Offset to request for the next page, when available.")
     query: str | None = _opt("The query as received.")
     exact: bool | None = _opt("Whether quoted phrases were matched literally.")
@@ -100,6 +122,55 @@ class SearchTextReply(Reply):
     facets: dict | None = _opt("Counts over the whole result set, keyed by filter name.")
     commonly_cited: list[dict] | None = _opt("Authorities the matching documents cite "
                                              "in common.")
+    match_complete: bool | None = _opt("Whether the match count covers the requested indexed scope.")
+    ranking_status: str | None = _opt("Whether relevance ranking was available for the verified set.")
+    order: str | None = _opt("The order actually used for this page.")
+    shortlist: list[SearchShortlistItem] | None = _opt("Starting points with a passage and a reason for each selection.")
+    result_set_id: str | None = _opt("Temporary handle for search_text_refine over the same matches.")
+    result_set_ttl_seconds: int | None = _opt("How long the handle is valid when first issued.")
+    applied_filters: dict | None = _opt("Filters applied to this result set page.")
+    breakdowns: dict[str, SearchBreakdown] | None = _opt("Counted facets for the current matches.")
+    facet_page: SearchFacetPage | None = _opt("More values of a requested facet, with pagination.")
+    cited_provisions: list[SearchFacetValue] | None = _opt("Stored citation pinpoints for the selected authority.")
+    citation_summary_status: str | None = _opt("Whether citation facets were available for this scope.")
+
+
+FacetChoice = str | Annotated[list[str], Field(min_length=1, max_length=12)]
+
+
+class SearchTextFilters(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    jurisdiction: FacetChoice | None = _opt("RagLex jurisdiction or ISO code.")
+    source: FacetChoice | None = _opt("Exact source keys.")
+    doc_type: FacetChoice | None = _opt("Stored document types, such as judgment, opinion or legislation.")
+    court: FacetChoice | None = _opt("Stored court keys. Pair with source when supplied by the breakdown.")
+    language: FacetChoice | None = _opt("Language code of the stored text.")
+    legal_area: FacetChoice | None = _opt("Publisher's area of law, such as Rechtspraak's rechtsgebied.")
+    court_branch: FacetChoice | None = _opt("Court branch as recorded in the source.")
+    court_level: FacetChoice | None = _opt("Court level as recorded in the source.")
+    court_region: FacetChoice | None = _opt("Region recorded by the source for the court or decision.")
+    formation: FacetChoice | None = _opt("Recorded chamber, panel or decision formation.")
+    decision_form: FacetChoice | None = _opt("Publisher's document or decision form.")
+    outcome: FacetChoice | None = _opt("Publisher's recorded outcome, such as a French solution.")
+    publication: FacetChoice | None = _opt("Recorded publication designation.")
+    case_category: FacetChoice | None = _opt("Category supplied by the case publisher.")
+    collection: FacetChoice | None = _opt("Publisher's named collection or fund.")
+    procedure: FacetChoice | None = _opt("Procedure as recorded by the source.")
+    precedential_weight: FacetChoice | None = _opt("Publisher's recorded precedential designation.")
+    year_from: int | None = Field(default=None, ge=1, le=9999)
+    year_to: int | None = Field(default=None, ge=1, le=9999)
+    cites: str | None = _opt("Stable ID of a resolved cited authority, from lookup or commonly_cited.")
+    cites_pinpoint: str | None = _opt("Stored pinpoint of cites, as returned by cited_provisions.")
+    hudoc_respondent: FacetChoice | None = _opt("HUDOC respondent codes, such as GBR.")
+    hudoc_branch: FacetChoice | None = _opt("HUDOC branches, such as CHAMBER or COMMITTEE.")
+    hudoc_type: FacetChoice | None = _opt("HUDOC document type codes, such as HEJUD or HEDEC.")
+    hudoc_importance: FacetChoice | None = _opt("Publisher's HUDOC importance values.")
+    hudoc_article: FacetChoice | None = _opt("HUDOC Convention provision codes, such as 8 or 6-1.")
+    hudoc_violation: FacetChoice | None = _opt("HUDOC provision codes with a recorded violation.")
+    hudoc_nonviolation: FacetChoice | None = _opt("HUDOC provision codes with a recorded non-violation.")
+    eu_version: Literal["base_act", "consolidation"] | None = _opt("Form of the EU legislative rendition.")
+    eu_referring_court: FacetChoice | None = _opt("Referring court names expressly recorded in the EU source.")
+    eu_advocate_general: FacetChoice | None = _opt("Advocate General names expressly recorded in the EU source.")
 
 
 class WithinDocumentReply(Reply):
@@ -204,7 +275,7 @@ class MaintenanceReply(Reply):
 
 
 MODELS: dict[str, type[Reply]] = {
-    "search": SearchReply, "search_text": SearchTextReply,
+    "search": SearchReply, "search_text": SearchTextReply, "search_text_refine": SearchTextReply,
     "search_within_document": WithinDocumentReply, "search_coverage": HoldingsReply,
     "overview": HoldingsReply, "report_feedback": FeedbackReply,
     "jurisdictions": ListReply, "lookup": LookupReply, "lookup_many": LookupManyReply,
@@ -277,6 +348,7 @@ def _search(result: dict, args: dict) -> Iterable[Gap]:
 
 
 @audits("search_text")
+@audits("search_text_refine")
 def _search_text(result: dict, args: dict) -> Iterable[Gap]:
     if result.get("truncated"):
         yield Gap(where="total", reason="more documents matched than the candidate budget "
@@ -287,8 +359,13 @@ def _search_text(result: dict, args: dict) -> Iterable[Gap]:
         # A parse note means part of the query was not looked up at all — e.g. a phrase
         # made only of words the index does not store. The results then answer a
         # different question from the one asked.
-        if isinstance(warning, str) and warning != result.get("error"):
+        if isinstance(warning, str) and warning != result.get("error") and not warning.startswith((
+            "Positional ranking exceeded", "No positive lexical ranking", "Stopword-only quotations",
+        )):
             yield Gap(where="query", reason=warning)
+    if result.get("unavailable_passages"):
+        yield Gap(where="passages", reason="Some matching documents changed or could not be read.",
+                  remedy="Run search_text again to refresh the snapshot.")
 
 
 @audits("lookup")

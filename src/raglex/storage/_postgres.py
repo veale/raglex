@@ -493,6 +493,13 @@ CREATE INDEX IF NOT EXISTS doc_authority_pr_idx ON doc_authority (pagerank DESC)
 
 -- Background jobs (§8). In-process dicts died with the process, so a deploy erased a
 -- running harvest's history and the scheduler's own work was invisible to the UI.
+CREATE TABLE IF NOT EXISTS mcp_search_result_sets (
+    result_id  TEXT PRIMARY KEY,
+    owner      TEXT NOT NULL,
+    expires_at BIGINT NOT NULL,
+    snapshot   BYTEA NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS jobs (
     job_id        TEXT PRIMARY KEY,
     kind          TEXT NOT NULL,

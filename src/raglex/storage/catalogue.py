@@ -508,6 +508,13 @@ CREATE INDEX IF NOT EXISTS embeddings_family_idx
 
 -- Background jobs (§8). In-process dicts died with the process, so a deploy erased a
 -- running harvest's history and the scheduler's own work was invisible to the UI.
+CREATE TABLE IF NOT EXISTS mcp_search_result_sets (
+    result_id  TEXT PRIMARY KEY,
+    owner      TEXT NOT NULL,
+    expires_at BIGINT NOT NULL,
+    snapshot   BLOB NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS jobs (
     job_id        TEXT PRIMARY KEY,
     kind          TEXT NOT NULL,
@@ -5858,7 +5865,7 @@ class Catalogue:
                 "would_update": filled if dry_run else 0,
                 "by_provenance": by_provenance, "dry_run": dry_run}
 
-    def documents_meta(self, ids: list[str]) -> list[dict]:
+    def documents_meta(self, ids: list[str], *, for_search_snapshot: bool = False) -> list[dict]:
         """Facet-bearing metadata for a set of documents, in one round trip.
 
         The facet counts have to describe the WHOLE result set, not the page being
@@ -5868,6 +5875,14 @@ class Catalogue:
         re-running the query."""
         if not ids:
             return []
+        snapshot = ""
+        sources = []
+        if for_search_snapshot:
+            from ..fulltext.result_sets import METADATA_SOURCES
+            sources = list(METADATA_SOURCES)
+            snapshot = (", d.payload_hash, d.language, "
+                        f"CASE WHEN d.source IN ({','.join('?' * len(sources))}) "
+                        "THEN d.meta_json END AS source_meta ")
         out: list[dict] = []
         for i in range(0, len(ids), 900):
             chunk = ids[i:i + 900]
@@ -5880,24 +5895,39 @@ class Catalogue:
                 "       COALESCE(a.in_degree, (SELECT MAX(cc.occurrences)"
                 "           FROM citation_counts cc"
                 "           WHERE cc.candidate_id IN (d.stable_id, d.ecli)), 0) AS cited_by "
+                + snapshot +
                 "FROM documents d LEFT JOIN doc_authority a ON a.doc_id = d.stable_id "
                 f"WHERE d.stable_id IN ({','.join('?' * len(chunk))})",
-                chunk).fetchall()
+                sources + chunk).fetchall()
             out.extend(dict(r) for r in rows)
         return out
 
-    def documents_citing(self, ids: list[str], dst_id: str) -> set[str]:
+    def documents_citing(self, ids: list[str], dst_id: str, *, resolved_only=False,
+                         pinpoint: str | None = None) -> set[str]:
         """Which of ``ids`` cite ``dst_id``. Used by the "cites …" facet for an
         authority outside the pre-computed top list."""
         if not ids or not dst_id:
             return set()
+        conditions = " AND resolution_status='resolved'" if resolved_only else ""
+        params = [dst_id]
+        if pinpoint:
+            conditions += f" AND {ANCHOR_NORM_SQL}={anchor_norm_sql('?')}"
+            params.append(pinpoint)
+        if self.backend == "postgres" and resolved_only:
+            # A drilldown can cover the full document-search budget. One statement
+            # keeps the caller's timeout bounded even for a very large result set.
+            rows = self.conn.execute(
+                f"SELECT DISTINCT src_id FROM relations WHERE dst_id=?{conditions} "
+                "AND src_id=ANY(?::text[])", [*params, ids],
+            ).fetchall()
+            return {row["src_id"] for row in rows}
         found: set[str] = set()
         for i in range(0, len(ids), 900):
             chunk = ids[i:i + 900]
             rows = self.conn.execute(
                 "SELECT DISTINCT src_id FROM relations "
-                f"WHERE dst_id = ? AND src_id IN ({','.join('?' * len(chunk))})",
-                [dst_id] + chunk).fetchall()
+                f"WHERE dst_id = ?{conditions} AND src_id IN ({','.join('?' * len(chunk))})",
+                params + chunk).fetchall()
             found.update(r["src_id"] for r in rows)
         return found
 

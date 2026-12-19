@@ -64,10 +64,12 @@ Group the authorities by the reading they adopt, not by court.
 
 1. search_coverage() first: a jurisdiction that is held but not indexed returns nothing,
    which is not the same as nobody using the phrase.
-2. search_text(query='"{phrase}"'). Read `passage_count` per document — a judgment
-   that uses the phrase eight times turns on it; one that uses it once mentions it.
-3. Read `facets` for where it is used and `commonly_cited` for the authorities those
-   documents rely on — usually the fastest route to the leading case.
+2. search_text(query='"{phrase}"'). Start at the shortlisted passages and read
+   the surrounding reasoning. Passage counts can be lower bounds.
+3. When there is a `result_set_id`, use search_text_refine with a breakdown's
+   `filters` to compare courts, periods, or documents citing the same authority.
+   `commonly_cited` counts recorded citations from the matches. Use citator to
+   examine how a particular authority is treated.
 4. If `truncated` is true, narrow by jurisdiction or court before quoting any count.
 
 {_COMPLETENESS} {_LINKS}"""

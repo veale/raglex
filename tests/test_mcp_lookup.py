@@ -207,9 +207,8 @@ def test_core_tools_are_first_class_and_maintenance_is_gated():
     for gated in ("harvest", "import_pdf_url", "create_watch", "set_settings",
                   "resolve_reference", "harvest_all_references"):
         assert gated not in names, f"{gated} leaked as a top-level tool"
-    # +1 for open_reader, the MCP App display tool (see test_facade_mcp for why it is
-    # its own tool rather than the UI of lookup), plus search_result for older clients.
-    assert len(names) <= 22, f"core surface too large: {sorted(names)}"
+    assert "search_text_refine" in names
+    assert len(names) <= 23, f"core surface too large: {sorted(names)}"
 
 
 # -- provision-scoped citers: the "who cites Article 15" workflow -------------

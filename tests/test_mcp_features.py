@@ -518,3 +518,144 @@ def test_background_search_can_be_polled_by_legacy_client(server, monkeypatch):
         pytest.fail("Search never completed")
 
     run(_with_client(server, go))
+
+
+def test_large_text_search_can_be_narrowed_by_hudoc_and_eu_metadata(server, monkeypatch):
+    import hashlib
+
+    from raglex.core.models import RelationshipType, ResolutionStatus, TypedRelation
+    from raglex.fulltext import index
+
+    f = server._test_facade
+    documents = [
+        ("echr-a", "echr", "echr", DocType.JUDGMENT, date(2020, 1, 1),
+         {"respondent": "GBR;IRL", "article": "8;8-1", "violation": "8",
+          "doctypebranch": "CHAMBER", "importance": "1"}),
+        ("echr-b", "echr", "echr", DocType.JUDGMENT, date(2021, 1, 1),
+         {"respondent": "FRA", "article": "8", "nonviolation": "8",
+          "doctypebranch": "COMMITTEE"}),
+        ("eu-opinion", "eu-cellar", "Advocate General", DocType.OPINION, date(2022, 1, 1),
+         {"advocate_general": "Example Advocate", "referring_courts": ["Example referring court"]}),
+        ("02016R0679-20160504", "eu-legislation", "EU legislature", DocType.LEGISLATION,
+         date(2023, 1, 1), {}),
+        ("nl-a", "nl-rechtspraak", "HR", DocType.JUDGMENT, date(2018, 1, 1),
+         {"rechtsgebied": "Bestuursrecht; Socialezekerheidsrecht"}),
+        ("de-a", "de-openlegaldata", "BGH", DocType.JUDGMENT, date(2019, 1, 1),
+         {"court_jurisdiction": "Ordentliche Gerichtsbarkeit", "court_level": "Landgericht",
+          "document_type": "Urteil"}),
+        ("fr-a", "fr-judilibre", "Cour de cassation / Chambre sociale", DocType.JUDGMENT,
+         date(2020, 1, 1),
+         {"formation": "Formation restreinte", "solution": "Cassation", "publication": ["Publié"]}),
+        ("se-a", "se-domstol", "Högsta domstolen", DocType.JUDGMENT, date(2021, 1, 1),
+         {"legal_areas": ["Civilrätt"], "precedential_weight": "VÄGLEDANDE"}),
+    ]
+    evidence = {}
+    with f._open() as (cat, _rs, ts):
+        for sid, source, court, kind, day, extra in documents:
+            text = f"The phrase personal data appears in {sid}."
+            rec = Record(source=source, stable_id=sid, doc_type=kind,
+                         title=sid, court=court, decision_date=day,
+                         text=text, raw_bytes=text.encode(), extra=extra)
+            rec.ensure_payload_hash()
+            cat.upsert_document(rec, text_path=str(ts.put(rec.payload_hash, text)))
+            evidence[sid] = (rec.payload_hash, hashlib.sha256(text.encode()).hexdigest(), 11, None)
+        for sid, anchor in [("echr-a", "Art. 6(1)(f)"), ("echr-a", "art 6(1)(f)"),
+                            ("eu-opinion", "Art. 6(1)(f)")]:
+            cat.add_relation(sid, TypedRelation(
+                relationship_type=RelationshipType.MENTIONS,
+                dst_id="02016R0679-20160504", dst_anchor=anchor,
+                resolution_status=ResolutionStatus.RESOLVED))
+        cat.add_relation("echr-b", TypedRelation(
+            relationship_type=RelationshipType.MENTIONS,
+            dst_id="02016R0679-20160504", dst_anchor="Art. 6(1)(f)",
+            resolution_status=ResolutionStatus.PENDING))
+
+    calls = []
+
+    def search(cat, ts, q, **kwargs):
+        calls.append(q)
+        assert kwargs["capture_matches"]
+        return index.SearchResult(
+            matched=list(evidence), match_evidence=evidence, total=len(evidence), verified=len(evidence),
+            notes=["Positional ranking exceeded its budget or was unavailable; "
+                   "complete matches and counts are retained in stable document-ID order."])
+
+    monkeypatch.setattr(index, "search", search)
+
+    async def go(client):
+        async def tool(name, args):
+            result = await client.call_tool(name, args)
+            return result.structured_content
+
+        initial = await tool("search_text", {"query": '"personal data"', "limit": 1})
+        assert initial["match_complete"] and initial["complete"]
+        assert initial["ranking_status"] == "unavailable" and initial["order"] == "newest"
+        assert not any("stable document-ID order" in warning for warning in initial["warnings"])
+        assert initial["items"][0]["id"] == "02016R0679-20160504"
+        assert initial["shortlist"][0]["reasons"] == ["recent"]
+        assert initial["breakdowns"]["hudoc_violation"]["missing"] == 7
+        assert "rows" not in initial and "_agent_rows" not in initial
+        handle = {"result_set_id": initial["result_set_id"]}
+
+        violation = initial["breakdowns"]["hudoc_violation"]["values"][0]
+        narrowed = await tool("search_text_refine", {
+            **handle, "filters": {**violation["filters"], "hudoc_respondent": ["GBR", "FRA"]},
+            "facet": "hudoc_branch"})
+        assert [row["id"] for row in narrowed["items"]] == ["echr-a"]
+        assert narrowed["facet_page"]["values"][0]["label"] == "CHAMBER"
+
+        opinion = await tool("search_text_refine", {
+            **handle, "filters": {"jurisdiction": "eu", "doc_type": "opinion",
+                                  "eu_referring_court": "Example referring court"}})
+        assert opinion["total"] == 1 and opinion["items"][0]["id"] == "eu-opinion"
+
+        for filters, expected in (
+            ({"jurisdiction": "nl", "legal_area": "bestuursrecht"}, "nl-a"),
+            ({"source": "de-openlegaldata", "court_level": "Landgericht", "decision_form": "Urteil"}, "de-a"),
+            ({"jurisdiction": "fr", "formation": "Formation restreinte", "outcome": "Cassation"}, "fr-a"),
+            ({"source": "se-domstol", "precedential_weight": "VÄGLEDANDE"}, "se-a"),
+        ):
+            selected = await tool("search_text_refine", {**handle, "filters": filters})
+            assert [row["id"] for row in selected["items"]] == [expected]
+
+        cited = await tool("search_text_refine", {
+            **handle, "filters": initial["commonly_cited"][0]["filters"], "limit": 1})
+        assert cited["total"] == 2 and cited["next_offset"] == 1
+        pinpoint = cited["cited_provisions"][0]
+        assert pinpoint["count"] == 2
+        pinpointed = await tool("search_text_refine", {
+            **handle, "filters": pinpoint["filters"], "offset": 1, "limit": 1})
+        assert pinpointed["total"] == 2 and pinpointed["items"][0]["id"] == "echr-a"
+
+        kickoff = await tool("search_text", {"query": '"personal data"', "limit": 1, "background": True})
+        for _ in range(100):
+            background = await tool("search_result", {"task_id": kickoff["task_id"]})
+            if background.get("status") != "working":
+                break
+            await asyncio.sleep(.02)
+        else:
+            pytest.fail("The background search never returned its result set.")
+        background_refined = await tool("search_text_refine", {
+            "result_set_id": background["result_set_id"], "filters": violation["filters"]})
+        assert [row["id"] for row in background_refined["items"]] == ["echr-a"]
+
+        # Another façade shares the snapshot through the catalogue. Owner and expiry
+        # still gate lookup, including the background worker path.
+        forbidden = f.refine_text_result_set(
+            initial["result_set_id"], owner="another-client", filters={}, sort="newest",
+            offset=0, limit=1, passages=1, facet=None, facet_offset=0)
+        assert "expired" in forbidden["error"]
+
+        _put(f, "echr-a", "A replacement rendition.", "Replacement")
+        changed = await tool("search_text_refine", {**handle, "filters": violation["filters"]})
+        assert changed["total"] == 1 and changed["match_complete"]
+        assert changed["items"][0]["passage_status"] == "unavailable"
+        assert changed["gaps"][0]["where"] == "passages"
+        with f._open() as (cat, _rs, _ts):
+            cat.conn.execute("UPDATE mcp_search_result_sets SET expires_at=0")
+            cat.commit()
+        expired = await tool("search_text_refine", handle)
+        assert "expired" in expired["error"]
+
+    run(_with_client(server, go))
+    assert calls == ['"personal data"', '"personal data"']

@@ -216,8 +216,10 @@ def links_for(tool: str, body: dict, args: dict, facade: Facade) -> list[Resourc
                                  body.get("title"), "The next window of this text"))
         return out
     rows: list[tuple[str, str | None]] = []
-    if tool == "search_text":
-        rows = [(r.get("id"), r.get("title")) for r in body.get("items") or []]
+    if tool in ("search_text", "search_text_refine"):
+        hits = {r["id"]: r for r in [*(body.get("shortlist") or []), *(body.get("items") or [])]
+                if r.get("id") and r.get("passage_status") != "unavailable"}
+        rows = [(sid, r.get("title")) for sid, r in hits.items()]
     elif tool in ("citing_documents", "search"):
         rows = [(r.get("stable_id"), r.get("title") or r.get("cite"))
                 for r in body.get("results") or []]

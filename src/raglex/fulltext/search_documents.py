@@ -97,7 +97,7 @@ def prepare(cat, parsed):
 
 def search(cat, ts, query, *, filters=None, exact=True, limit=25, offset=0,
            maximum=doc.MAX_DOCUMENTS, seconds=25, ranking=True,
-           timeout_ms=15_000, cancel_check=None):
+           timeout_ms=15_000, cancel_check=None, capture_matches=False):
     from .index import SearchResult, Hit, snippet, highlight_spans, _first_term_at
     from ..storage.catalogue import FtsQueryError
 
@@ -157,6 +157,12 @@ def search(cat, ts, query, *, filters=None, exact=True, limit=25, offset=0,
             out.total = len(matching)
             out.verified = out.total if requires_text else None
             out.matched = [hit[0] for hit in matching]
+            out.ranking_status = "ranked" if ranking and not rank_note else "unavailable"
+            if capture_matches:
+                out.match_evidence = {
+                    sid: (ph, body_hash, at, heading[0] if heading else None)
+                    for sid, ph, at, heading, body_hash in matching
+                }
             if rank_note:
                 out.notes.append(rank_note)
             for sid, ph, at, heading, body_hash in matching[max(0, offset):max(0, offset)+max(0, limit)]:
