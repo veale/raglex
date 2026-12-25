@@ -228,3 +228,25 @@ def test_legislative_range_does_not_report_first_articles_citers_as_whole_range(
     result=f.lookup(citation='GDPR',pincite='Articles 6-8',context=0,cited_by=True,similar=False,autofetch=False)
     assert [s['label'] for s in result['passage']['segments']]==['Article 6','Article 7','Article 8']
     assert result['citing']['not_expanded']
+
+
+@pytest.mark.parametrize('h,i,ii', [('(h)', '(i)', '(ii)'), ('h)', 'i)', 'ii)')])
+def test_eu_subdivision_matches_roman_enumerator_inside_point_h(f, h, i, ii):
+    body = f"1. Scope\n(g) previous\n{h} rule\n{i} first\n{ii} second\n2. Other"
+    seed(f, blocks=[('Article 5', body)])
+    result = f.get_provision('32016R0679', label='Article 5(1)(h)(i)', context=0)
+    assert result['segments'][0]['text'] == f'{i} first'
+    assert result.get('anchor_exact', True)
+    missing = f.get_provision('32016R0679', label='Article 5(1)(h)(iii)', context=0)
+    assert not missing['anchor_exact']
+
+
+def test_omission_marks_are_not_an_exact_quote(f):
+    sid = 'european/regulation/2016/0679'
+    seed(f, sid=sid, blocks=[('Article 22', '. . . . . .')], source='uk-legislation')
+    seed(f)
+    result = f.lookup(citation='UK GDPR', pincite='Article 22', context=0,
+                      cited_by=False, similar=False, autofetch=False)
+    assert result['stable_id'] == sid
+    assert result['passage']['anchor_exact'] is False
+    assert 'omission' in result['passage']['anchor_note']

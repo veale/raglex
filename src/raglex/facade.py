@@ -26,7 +26,7 @@ from typing import Iterator
 
 
 from .citations.snowball import TARGETED_ADAPTERS as _SNOWBALL_TARGETED
-from .core.dates import date_fields, source_date_fields
+from .core.dates import chronological_key, date_fields, source_date_fields
 from .citations.eu_identity import apply_bailii_review_policy, bailii_reader_notice, verified_bailii_fallback
 
 log = logging.getLogger("raglex.facade")
@@ -2244,6 +2244,13 @@ class Facade:
             doc = cat.get_document(stable_id)
             if doc is None:
                 return {"error": "not found", "stable_id": stable_id}
+            if doc["source"] in {"fr-legislation", "fr-dila"}:
+                # Older imports used an end-of-validity sentinel as a decision date.
+                doc = dict(doc)
+                if doc["decision_date"] == "2999-01-01":
+                    doc["decision_date"] = None
+                if doc["landing_url"]:
+                    doc["landing_url"] = doc["landing_url"].replace("/eli//eli/", "/eli/")
             meta = cat.document_meta(stable_id)  # adapter extras (celex, origin_country, …)
             if meta.get("publication_withdrawn"):
                 return {"document": dict(doc), "publication_withdrawn": True,
@@ -2345,8 +2352,13 @@ class Facade:
             import re as _recite
             also_cited: list[str] = []
             own = {stable_id.casefold(), (doc["ecli"] or "").casefold()}
-            for a in cat.aliases_to([stable_id, doc["ecli"]]):
+            from .retrieval.identifiers import conflicting_pages
+            aliases = cat.aliases_to([stable_id, doc["ecli"]])
+            conflicts = conflicting_pages(aliases)
+            for a in aliases:
                 al = a["alias"]
+                if al in conflicts:
+                    continue
                 if al.casefold() in own or not _recite.search(
                         r"[\[(](?:1[6-9]|20)\d{2}[\])]|^\d{1,5}/\d{2}$", al):
                     continue
@@ -3765,16 +3777,12 @@ class Facade:
             # the default order rather than to arbitrary id order
             sort = sort if sort in self.MENTION_SORTS else "pagerank"
 
-            def _year(g) -> int:
-                d = str(g["src_date"] or "")[:4]
-                return int(d) if d.isdigit() else 0
-
             _tie = lambda g: (-g["authority"], -g["count"], g["src_id"])  # noqa: E731
             keys = {
                 "pagerank": lambda g: (-g["pagerank"], *_tie(g)),
                 "cited": lambda g: _tie(g),
-                "newest": lambda g: (-_year(g), *_tie(g)),
-                "oldest": lambda g: (_year(g) or 9999, *_tie(g)),
+                "newest": lambda g: (chronological_key(g.get("src_date"), newest=True), *_tie(g)),
+                "oldest": lambda g: (chronological_key(g.get("src_date"), newest=False), *_tie(g)),
                 "passages": lambda g: (-g["count"], *_tie(g)),
             }
             # Legislative history is useful but qualitatively different from case-law
@@ -4008,6 +4016,11 @@ class Facade:
             return "echr/convention"
         if title == "grondwet":
             return "BWBR0001840"
+        if re.fullmatch(r"san-20\d{2}-\d{3}", title):
+            return title
+        if title in {"uk gdpr", "uk general data protection regulation", "uk data protection regulation"}:
+            from .citations.grammars import UK_GDPR_ID
+            return UK_GDPR_ID
         return None
 
     @staticmethod
@@ -4018,7 +4031,16 @@ class Facade:
             held_id = cat.find_document_id(candidate.upper())
             hit = cat.get_document(held_id) if held_id else None
             return held_id if hit and hit["title"].strip().casefold() == "grondwet" else None
-        return cat.find_document_id(candidate)
+        from .retrieval.identifiers import publication_id
+        return publication_id(cat, candidate)
+
+    def _german_docket(self, raw, *, timeout_ms=15_000):
+        from .retrieval.identifiers import german_docket
+
+        if not re.search(r"\b(?:BvR|ZR)\s+\d+/", raw, re.I):
+            return None
+        with self._open() as (cat, _rs, _ts):
+            return german_docket(cat, raw, timeout_ms=timeout_ms)
 
     def _fr_code_parent(self, raw: str) -> str | None:
         from .citations.french import code_key
@@ -4056,6 +4078,10 @@ class Facade:
         raw = (raw or "").strip()
         if not raw:
             return None, None
+        docket = self._german_docket(raw)
+        if docket is not None:
+            sid = docket[0]["stable_id"] if len(docket) == 1 else None
+            return sid, sid
         cand = self._named_instrument(raw)
         hits = extract_citations(raw)
         if not cand and hits and hits[0].candidate_id:
@@ -4172,9 +4198,9 @@ class Facade:
                 "authority": d.get("pagerank") or 0, "cited_by_count": d.get("cited_by") or 0,
             })
         if sort == "newest":
-            rows.sort(key=lambda r: (r.get("date") or "", r["stable_id"]), reverse=True)
+            rows.sort(key=lambda r: (chronological_key(r.get("date"), newest=True), r["stable_id"]))
         elif sort == "oldest":
-            rows.sort(key=lambda r: (r.get("date") or "9999", r["stable_id"]))
+            rows.sort(key=lambda r: (chronological_key(r.get("date"), newest=False), r["stable_id"]))
         elif sort == "cited":
             rows.sort(key=lambda r: (-r["cited_by_count"], -r["authority"], r["stable_id"]))
         else:
@@ -4412,6 +4438,15 @@ class Facade:
     def _find(self, q, k, jurisdiction, kind, source, doc_type, tag, year_from, timeout_ms):
         out: dict = {"query": q}
         want_j = self._norm_jurisdiction(jurisdiction)
+        if (not tag and want_j in (None, "Germany") and source in (None, "de-rii")
+                and (docket := self._german_docket(q, timeout_ms=timeout_ms))):
+            # A short number such as "I ZR 7/16" contains no selective title
+            # trigrams. Show all orders and judgments sharing the file number.
+            rows = [dict(r, jurisdiction=self._doc_bucket(r["source"], r["court"]),
+                         court_label=self.court_label(r["court"], r["source"])) for r in docket
+                    if (not doc_type or r["doc_type"] == doc_type)
+                    and (not year_from or str(r["decision_date"] or "")[:4] >= str(year_from))]
+            return self._title_results(out, rows, k, want_j, kind)
         scope = self._title_scope(want_j) if want_j else None
         # 1. citation pass — is this actually a citation? then resolution beats title match.
         held, cand = self._resolve_held_id(q)
@@ -4420,7 +4455,8 @@ class Facade:
         # Act — the one document the filter existed to exclude — sitting above the Irish
         # Act in the results below it.
         if want_j:
-            scoped = self._held_instrument_titled(q, want_j, timeout_ms=timeout_ms)
+            scoped = (self._held_instrument_titled(q, want_j, timeout_ms=timeout_ms)
+                      if not cand or not cand.startswith(("edpb:", "eu:commission:")) else None)
             if scoped:
                 held, cand = scoped, scoped
             elif held and self._bucket_of_id(held) != want_j:
@@ -4438,7 +4474,6 @@ class Facade:
                 hit["next"] = f"lookup(citation={q!r}) — it will fetch the authority if it can"
             out["citation_match"] = hit
         # 2. title pass — tokenised title/id match, jurisdiction/kind applied to the pool
-        want_kind = self._KIND_ALIASES.get((kind or "").strip().lower()) if kind else None
         pool = max(k * 6, 60)
         # A collective citation names a body of law, so nothing is titled it — search for
         # what its members ARE titled (see _singularised_collective).
@@ -4448,25 +4483,8 @@ class Facade:
         rows = self.list_documents(query=titled, source=source, doc_type=doc_type, tag=tag,
                                    year_from=year_from, limit=pool, source_or_court=scope,
                                    timeout_ms=timeout_ms)
-        results = []
-        for r in rows:
-            j = r.get("jurisdiction")
-            kd = self._doc_kind(r.get("source", ""), r.get("doc_type", ""), r.get("court"))
-            if want_j and (j or "").lower() != want_j.lower():
-                continue
-            if want_kind and kd != want_kind:
-                continue
-            results.append({
-                "stable_id": r["stable_id"], "title": r.get("title"),
-                "jurisdiction": j, "kind": kd, "court": r.get("court_label"),
-                **date_fields(r),
-                "doc_type": r.get("doc_type"), "source": r.get("source"),
-            })
-            if len(results) >= k:
-                break
-        out["results"] = results
-        out["total_shown"] = len(results)
-        out["title_or_citation_match"] = bool(results or out.get("citation_match"))
+        self._title_results(out, rows, k, want_j, kind)
+        results = out["results"]
         # Civil-law sources often title a judgment only by docket/ECLI. If metadata
         # search has no route in, fall back to the indexed body: GDPRhub's translated
         # Facts/Holding text is where party names such as Uber and Ola live.
@@ -4524,6 +4542,29 @@ class Facade:
                 "authorities can be fetched on demand even when this corpus search is "
                 "empty. Use overview() for held coverage or list_documents(source=…) "
                 "to browse.")
+        return out
+
+    def _title_results(self, out, rows, k, want_j, kind):
+        want_kind = self._KIND_ALIASES.get((kind or "").strip().lower()) if kind else None
+        results = []
+        for r in rows:
+            j = r.get("jurisdiction")
+            kd = self._doc_kind(r.get("source", ""), r.get("doc_type", ""), r.get("court"))
+            if want_j and (j or "").lower() != want_j.lower():
+                continue
+            if want_kind and kd != want_kind:
+                continue
+            results.append({
+                "stable_id": r["stable_id"], "title": r.get("title"),
+                "jurisdiction": j, "kind": kd, "court": r.get("court_label"),
+                **date_fields(r),
+                "doc_type": r.get("doc_type"), "source": r.get("source"),
+            })
+            if len(results) >= k:
+                break
+        out["results"] = results
+        out["total_shown"] = len(results)
+        out["title_or_citation_match"] = bool(results or out.get("citation_match"))
         return out
 
     def list_documents(self, **filters) -> list[dict]:
@@ -4954,7 +4995,7 @@ class Facade:
         from .core.text import fold_citation
         from .resolve.matchers import first_candidate
 
-        from .provision_requests import normalize_pinpoints, validate_budget
+        from .provision_requests import InvalidSelection, normalize_pinpoints, validate_budget
         pincite = normalize_pinpoints(pincite)
         validate_budget(max_chars)
         multiple = isinstance(pincite, list)
@@ -4962,7 +5003,7 @@ class Facade:
         cited_by = not multiple if cited_by is None else cited_by
         similar = not multiple if similar is None else similar
         if isinstance(context, bool) or not isinstance(context, int) or not 0 <= context <= 5:
-            raise ValueError("context must be between 0 and 5")
+            raise InvalidSelection("context must be between 0 and 5")
         raw = (citation or "").strip()
         if not raw:
             return {"error": "empty citation"}
@@ -4970,7 +5011,14 @@ class Facade:
         # "the Irish Data Protection Act 2018") settles a statute-name collision that no
         # grammar can. Strip it before reading the citation, and hold it to correct the
         # answer if the grammar resolves the name somewhere else.
-        cand = self._named_instrument(raw)
+        docket = self._german_docket(raw)
+        if docket is not None and len(docket) != 1:
+            return {"citation": raw, "held": False, "ambiguous": bool(docket),
+                    "candidates": [{k: row[k] for k in ("stable_id", "title", "decision_date", "court")}
+                                   for row in docket],
+                    "note": ("Several decisions share that docket. Supply a date or a stable ID."
+                             if docket else "No matching official docket and date found in de-rii.")}
+        cand = docket[0]["stable_id"] if docket else self._named_instrument(raw)
         want_bucket = None
         if cand is None:
             raw, want_bucket = self._jurisdiction_qualifier(raw)
@@ -5020,6 +5068,29 @@ class Facade:
                 probe = fold_citation(raw)
                 held_id = (self._find_instrument_candidate(cat, probe)
                            if probe and cand != "BWBR0001840" else None)
+                if held_id and probe.startswith(("[", "(")):
+                    from .retrieval.identifiers import conflicting_pages
+                    row = cat.get_document(held_id)
+                    aliases = cat.aliases_to([held_id, row["ecli"]])
+                    if probe in conflicting_pages(aliases):
+                        return {"citation": raw, "held": False, "ambiguous": True,
+                                "candidates": [{"stable_id": held_id, "title": row["title"]}],
+                                "note": "Conflicting first pages in mined report citations. "
+                                        "Check the parties or supply the neutral citation."}
+            if held_id is None and not cand:
+                # Probe the report inside a named citation only when both party
+                # names agree. A mistyped parallel alias can name another case.
+                for hit in hits:
+                    if hit.method not in {"law_report", "neutral_citation"} or hit.candidate_id:
+                        continue
+                    name = case_name_key(raw[:hit.char_start].strip(" ,"))
+                    if not name:
+                        continue
+                    target = cat.find_document_id(fold_citation(hit.raw))
+                    row = cat.get_document(target) if target else None
+                    if row and not row["search_excluded"] and case_name_key(row["title"] or "") == name:
+                        held_id = target
+                        break
             if held_id is None and not cand and want_bucket in (None, "Council of Europe"):
                 appno = re.fullmatch(r"(?:(.+?)[,\s]+)?(?:no\.?\s*)?(\d{1,7}/\d{2})", raw, re.I)
                 if appno:
@@ -5836,14 +5907,15 @@ class Facade:
                "oscola": _oscola_cite(doc, _row_meta(doc)),
                "segments": out_segs, "path": list(reversed(path))}
         note = _subdivision_note(label, segs[idx], text)
-        if doc["source"] == "eu-preparatory" and segs[idx].kind == "article" and label and not endpoints:
+        if (doc["source"] in {"eu-preparatory", "eu-legislation", "eu-cellar"}
+                and segs[idx].kind == "article" and label and not endpoints):
             from .core.structure import line_structure
 
             wanted = "".join(f"({part})" for part in _SUBDIVISION_RE.findall(label))
             if wanted:
                 segment = segs[idx]
                 body = text[segment.char_start:segment.char_end]
-                lines = line_structure(body)
+                lines = line_structure(body, eu_article=True)
                 starts = [start for start, _, _, path in lines if path == wanted]
                 if len(starts) == 1:
                     start = starts[0]
@@ -5855,6 +5927,8 @@ class Facade:
                     note = None
                 else:
                     note = f"{label} could not be located uniquely within {segment.label}."
+        if re.fullmatch(r"[.·…\s]{3,}", text[segs[idx].char_start:segs[idx].char_end].strip()):
+            note = "Only omission marks appear in the held text of this provision. Check its legislative history."
         if note:
             out["anchor_exact"] = False
             out["anchor_note"] = note
@@ -14859,16 +14933,12 @@ class Facade:
         if want_j:
             incoming = [r for r in incoming if r.get("src_jurisdiction") == want_j]
 
-        def _year(row) -> int:
-            d = str(row.get("src_date") or "")[:4]
-            return int(d) if d.isdigit() else 0
-
         tie = lambda r: (-(r.get("src_cited_by") or 0), r["src_id"])  # noqa: E731
         keys = {
             "pagerank": lambda r: (-(r.get("src_authority") or 0.0), *tie(r)),
             "cited": tie,
-            "newest": lambda r: (-_year(r), *tie(r)),
-            "oldest": lambda r: (_year(r) or 9999, *tie(r)),
+            "newest": lambda r: (chronological_key(r.get("src_date"), newest=True), *tie(r)),
+            "oldest": lambda r: (chronological_key(r.get("src_date"), newest=False), *tie(r)),
         }
         sort = sort if sort in keys else "pagerank"
         incoming.sort(key=keys[sort])
@@ -16883,7 +16953,8 @@ class Facade:
 
             # Agent facets expose display labels; the web rail uses stored tokens.
             # Resolve both before counting/ranking/paging, never on the shown page.
-            wanted_courts = {c.casefold() for c in court}
+            from html import unescape
+            wanted_courts = {v.casefold() for c in court for v in (c, unescape(c))}
             tokens = set(wanted_courts)
             for code in {*KNOWN_COURTS, *self._BODY_NAMES}:
                 if self.court_label(code).casefold() in wanted_courts:

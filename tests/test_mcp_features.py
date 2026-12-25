@@ -659,3 +659,31 @@ def test_large_text_search_can_be_narrowed_by_hudoc_and_eu_metadata(server, monk
 
     run(_with_client(server, go))
     assert calls == ['"personal data"', '"personal data"']
+
+
+def test_lookup_validation_is_actionable(server):
+    async def go(c):
+        return await c.call_tool("lookup", {"citation": SID, "max_chars": 1500})
+    body = run(_with_client(server, go)).structured_content
+    assert "max_chars must be between" in body["error"]
+    assert not body["complete"]
+
+
+@pytest.mark.parametrize("prompt", [False, True])
+def test_lookup_does_not_wait_for_a_person_unless_requested(server, monkeypatch, prompt):
+    from raglex.facade import Facade
+
+    def ambiguous(self, **kwargs):
+        return {"ambiguous": True, "held": False,
+                "candidates": [{"stable_id": SID}, {"stable_id": "another-case"}]}
+    monkeypatch.setattr(Facade, "lookup", ambiguous)
+    cb, asked = _elicit_with("accept", {"authority": SID})
+
+    async def go(c):
+        args = {"citation": "Smith"}
+        if prompt:
+            args["ask_to_choose"] = True
+        return await c.call_tool("lookup", args)
+    body = run(_with_client(server, go, elicitation_callback=cb)).structured_content
+    assert bool(asked) == prompt
+    assert len(body["candidates"]) == (1 if prompt else 2)

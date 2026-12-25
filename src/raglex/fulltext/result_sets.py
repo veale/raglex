@@ -183,6 +183,9 @@ def filter_rows(rows, filters):
         else:
             values = value if isinstance(value, list) else [value]
             wanted = {entry.casefold() for entry in values}
+            if key == "court":
+                from html import unescape
+                wanted.update(unescape(entry).casefold() for entry in values)
             rows = [row for row in rows if wanted.intersection(
                 entry.casefold() for entry in _values(row, key))]
     return rows

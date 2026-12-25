@@ -23,6 +23,7 @@ from typing import Annotated, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, InputRequiredResult, ToolAnnotations
 
 from .config import Config
@@ -136,7 +137,7 @@ _INSTRUCTIONS = (
 )
 
 
-class NotPermitted(Exception):
+class NotPermitted(ToolError):
     """A reader token reached an admin-only tool."""
 
 
@@ -469,7 +470,7 @@ def build_server(config: Config | None = None) -> MCPServer:
                full: bool = False, cited_by: Optional[bool] = None, similar: Optional[bool] = None,
                autofetch: bool = True, original: bool = False,
                outline_kind: Optional[str] = None, as_at: Optional[str] = None,
-               max_chars: int = 60000, ctx: Context | None = None,
+               max_chars: int = 60000, ask_to_choose: bool = False, ctx: Context | None = None,
                ) -> Annotated[CallToolResult, LookupReply] | InputRequiredResult:
         """Resolve a CITATION, a statute-by-name, or a stable_id and return one
         self-contained answer. This is the front door — start here.
@@ -525,16 +526,21 @@ def build_server(config: Config | None = None) -> MCPServer:
         can't be fetched do you get an external LII/BAILII URL to read yourself. You rarely
         need to harvest by hand.
 
-        A citation that matches several different cases is put to the PERSON as a choice
-        when the client supports elicitation; otherwise ``candidates`` come back as before."""
-        result = facade.lookup(citation=citation, pincite=pincite, context=context, full=full,
-                               cited_by=cited_by, similar=similar, autofetch=autofetch,
-                               original=original, outline_kind=outline_kind, as_at=as_at,
-                               max_chars=max_chars)
+        Ambiguous citations return candidates immediately. Set ask_to_choose=true
+        to prompt the person for a choice on clients that support elicitation."""
+        from .provision_requests import InvalidSelection
+
+        try:
+            result = facade.lookup(citation=citation, pincite=pincite, context=context, full=full,
+                                   cited_by=cited_by, similar=similar, autofetch=autofetch,
+                                   original=original, outline_kind=outline_kind, as_at=as_at,
+                                   max_chars=max_chars)
+        except InvalidSelection as exc:
+            return respond("lookup", {"error": str(exc)})
         if result.get("ambiguous") and result.get("candidates"):
             if elicit.answer(ctx, elicit.CHOOSE_AUTHORITY) is not None:
                 result = elicit.apply_choice(result, ctx)
-            elif elicit.can_elicit(ctx):
+            elif ask_to_choose and elicit.can_elicit(ctx):
                 return elicit.choose_authority(citation, result["candidates"])
         return respond("lookup", result, {"pincite": pincite},
                        pinpoint=_one_pinpoint(result.get("pincite"), pincite))

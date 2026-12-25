@@ -93,6 +93,10 @@ def _eu_celex(kind: str, a: str, b: str) -> str | None:
     elif _plausible_eu_year(a):
         year, num = a, b
     elif _plausible_eu_year(b):
+        # Recent EU decisions are year/number. "Decision 1/2023" is
+        # commonly an agency or joint committee decision, not 32023D0001.
+        if desc == "D" and int(b) >= 2015:
+            return None
         year, num = b, a
     elif re.fullmatch(r"(19|20)\d{2}", a) and re.fullmatch(r"(19|20)\d{2}", b):
         # Two four-digit groups and neither can be a year. Nothing here is a CELEX;
@@ -285,7 +289,7 @@ _NAME_TO_CELEX = {
 # shape, and neither collides with anything. eIDAS must not swallow the "eIDAS 2"
 # amending Regulation, which is a different act — the full-name route below carries
 # that one, and this pattern stands out of its way.
-_EU_ACRONYMS = (r"GDPR|AVG|DSGVO|RGPD|DMA|DSA|LED|NIS2|NIS1|EMFA|AVMSD|EECC|UCPD"
+_EU_ACRONYMS = (r"GDPR|AVG|DSGVO|RGPD|DMA(?!\.\d)|DSA(?!\.\d)|LED|NIS2|NIS1|EMFA|AVMSD|EECC|UCPD"
                 r"|EUTMR|EUTMD|IPRED|CDSM|eIDAS(?!\s*2\b)|EUCC")
 _EU_FULL_NAMES = "|".join(
     re.escape(k).replace(r"\ ", r"\s+")
@@ -865,6 +869,47 @@ def _eu_prefixed(m: "re.Match[str]") -> bool:
 # instrument cited by NUMBER lost every annex, letter-point and trailing-point pinpoint
 # that the same instrument cited by NAME kept — the citation still resolved, which is
 # what made the loss invisible: it just arrived pinned to nothing in particular.
+# Case numbers and numbered publications have their own namespaces. The
+# issuing body matters: an urgent binding decision and an ordinary one can
+# have the very same number and year.
+register(Grammar(
+    "commission_case", "case",
+    re.compile(r"\b(?:DMA|DSA|AT|SA|M)\.\d{4,7}\b"),
+    lambda m: ("eu:commission:" + m[0].lower(), None, None),
+))
+
+_EDPB_NUMBER = (r"(?P<series>(?:Urgent\s+)?Binding\s+Decision|Guidelines|Opinion)"
+                r"\s+(?:No\.?\s*)?(?P<number>\d{1,3})/(?P<year>20\d{2})\b")
+
+
+def _edpb_alias(m):
+    series = "-".join(m["series"].lower().split())
+    return f"edpb:{series}:{int(m['number'])}/{m['year']}"
+
+
+def edpb_title_alias(title: str) -> str | None:
+    m = re.match(r"(?:EDPB\s+)?" + _EDPB_NUMBER, title.strip(), re.I)
+    return _edpb_alias(m) if m else None
+
+
+for _position, _pattern in (
+    ("prefix", r"\b(?:EDPB|European Data Protection Board)\s+" + _EDPB_NUMBER),
+    ("suffix", r"\b" + _EDPB_NUMBER + r"\s+of\s+(?:the\s+)?(?:EDPB|European Data Protection Board)\b"),
+):
+    register(Grammar("edpb_" + _position, "guidance", re.compile(_pattern, re.I),
+                     lambda m: (_edpb_alias(m), None, None)))
+
+register(Grammar(
+    "wp29_publication", "guidance",
+    re.compile(r"\bWP\s*([1-9]\d{2})\b"),
+    lambda m: ("a29wp/wp" + m[1], None, None),
+))
+register(Grammar(
+    "it_garante_docweb", "decision",
+    re.compile(r"\bdoc\.?\s*web\s+(?:n[.°]?\s*)?(\d{6,9})\b", re.I),
+    lambda m: ("it/garante/docweb/" + m[1], None, None),
+))
+
 register(Grammar(
     "eu_instrument_numeric", "regulation",
     re.compile(

@@ -439,8 +439,12 @@ class EDPBAdapter(BaseAdapter):
             # body so the document is still held, not dropped
             text = extract_bytes(html.encode(), ext="html").text
 
+        from ..citations.grammars import edpb_title_alias
+
         status = (meta["version_status"] or "").lower()
+        alias = edpb_title_alias(meta["title"] or "")
         extra = {
+            **({"aliases": [alias]} if alias and "consultation" not in status else {}),
             "edpb_type": section or (meta["type_label"] or "").lower() or None,
             "url": stub.landing_url,
             "topics": meta["topics"],

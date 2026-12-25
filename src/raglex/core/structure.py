@@ -123,7 +123,7 @@ def line_depths(text: str) -> list[tuple[int, int, int]]:
     return [(a, b, d) for a, b, d, _path in line_structure(text)]
 
 
-def line_structure(text: str) -> list[tuple[int, int, int, str]]:
+def line_structure(text: str, *, eu_article: bool = False) -> list[tuple[int, int, int, str]]:
     """Like :func:`line_depths`, but also returns each enumerated line's **marker
     path** — the accumulated parenthesised enumerators from the provision root down
     to that line: ``"(2)"``, ``"(2)(a)"``, ``"(2)(a)(i)"``. This is the sub-part
@@ -144,13 +144,17 @@ def line_structure(text: str) -> list[tuple[int, int, int, str]]:
         # tokens (the definition-head sentinel) are skipped so "(a)" doesn't become "()(a)"
         return "".join(f"({lv['token']})" for lv in levels[:depth + 1] if lv.get("token"))
 
-    for raw in text.split("\n"):
+    lines = text.split("\n")
+    for index, raw in enumerate(lines):
         start, end = pos, pos + len(raw)
         pos = end + 1                        # step over the newline
         if not raw.strip():
             out.append((start, end, depth, ""))
             continue
         m = _MARKER_RE.match(raw)
+        if not m and eu_article:
+            # French consolidations use "a)" where English uses "(a)".
+            m = re.match(r"^[ \t]*(?P<paren>[a-z]{1,6})\)\s", raw)
         if not m:
             # A non-enumerated line usually continues the provision above it (a
             # wrapped line), so it keeps the current tier. The exception is a new
@@ -170,6 +174,12 @@ def line_structure(text: str) -> list[tuple[int, int, int, str]]:
             continue
         tok = m.group("paren") or m.group("dot")
         cands = _candidates(tok)
+        if eu_article and tok == "i" and levels and levels[-1].get("token") == "h":
+            # In Art 5(1)(h) of the AI Act the next (i) begins a nested
+            # roman list. The following (ii) distinguishes it from point i.
+            following = next((line for line in lines[index + 1:] if line.strip()), "")
+            if re.match(r"^\s*\(?ii\)\s", following):
+                cands = [c for c in cands if c[0] == "roman"]
         if not cands:
             out.append((start, end, depth, ""))
             continue

@@ -365,6 +365,9 @@ class FrLegislationAdapter(BaseAdapter):
             # older JO has no HTML text before June 2004 — flag for the OCR/import worklist
             extra["has_text"] = False
 
+        from .fr_dila import _display_date
+
+        eli = (doc.eli or "").lstrip("/").removeprefix("eli/")
         return Record(
             source=self.source,
             stable_id=stable_id,
@@ -374,12 +377,11 @@ class FrLegislationAdapter(BaseAdapter):
             # A decision's date is its decision date (dateTexte), not the dateDebut of a
             # consolidated version — and for CONSTIT the stub's date, parsed out of the
             # title, is the only one the search gave us.
-            decision_date=(_epoch_ms_date(raw_text.get("dateTexte"))
-                           if doc_type is not DocType.LEGISLATION else None)
-                          or doc.date_debut or stub.hint_date,
+            decision_date=(_display_date(_epoch_ms_date(raw_text.get("dateTexte")))
+                           or _display_date(doc.date_debut) or _display_date(stub.hint_date)),
             language="fr",
             source_language="fr",
-            landing_url=f"https://www.legifrance.gouv.fr/{'eli/' + doc.eli if doc.eli else 'search/all'}",
+            landing_url=f"https://www.legifrance.gouv.fr/{'eli/' + eli if eli else 'search/all'}",
             raw_bytes=json.dumps(body, ensure_ascii=False).encode("utf-8"),
             raw_ext="json",
             text=doc.text,

@@ -132,8 +132,9 @@ def apply_choice(result: dict, ctx: Any) -> dict:
     if chosen:
         result["candidates"] = chosen
         result["chosen_by_person"] = chosen[0]
-        result["note"] = (f"The person chose {chosen[0].get('title') or pick}. It is not "
-                          "held yet: read it at its url, or import it with maintenance.")
+        result["note"] = (f"Call lookup with stable_id {chosen[0]['stable_id']} as the citation."
+                          if chosen[0].get("stable_id") else
+                          f"The person chose {chosen[0].get('title') or pick}. Read it at its URL.")
     return result
 
 

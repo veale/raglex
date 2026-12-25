@@ -454,6 +454,14 @@ def belgian_french_citations(text: str) -> list[Citation]:
 def french_citations(text: str) -> list[Citation]:
     """Expand compact French article lists to canonical, pinpointed graph edges."""
     out: list[Citation] = list(belgian_french_citations(text))
+    for match in _POURVOIS.finditer(text):
+        # Each joined appeal needs a distinct source span for the extractor
+        # and a distinct destination for resolution.
+        for number in _POURVOI_NUMBER.finditer(text, *match.span("numbers")):
+            out.append(Citation(raw=number[0], entity_kind="case",
+                                candidate_id=pourvoi_alias(number[0]), pinpoint=None,
+                                char_start=number.start(), char_end=number.end(),
+                                method="fr_pourvoi", confidence=1.0))
     for rx, host_kind in ((_FR_CODE_LIST, "code"), (_FR_ECHR_LIST, "echr")):
         for m in rx.finditer(text):
             code = code_key(m.group("host")) if host_kind == "code" else None
@@ -513,6 +521,11 @@ def _case_number(m: re.Match[str]) -> Normalised:
 
 
 _DATE = r"\d{1,2}(?:er)?\s+(?:janv(?:ier)?|févr(?:ier)?|fevr(?:ier)?|mars|avr(?:il)?|mai|juin|juil(?:let)?|août|aout|sept(?:embre)?|oct(?:obre)?|nov(?:embre)?|déc(?:embre)?|dec(?:embre)?)\.?\s+\d{4}"
+_POURVOI_NUMBER = re.compile(r"\d{2}[-–—]\d{2}\.\d{3}\b")
+_POURVOIS = re.compile(
+    r"\bpourvois?\s+n(?:o|°|º|ᵒ)s?\.?\s*"
+    rf"(?P<numbers>{_POURVOI_NUMBER.pattern}(?:\s*(?:,|et|ou)\s*(?:n[°oº]\s*)?"
+    rf"{_POURVOI_NUMBER.pattern})*)", re.I)
 _COURT = (r"Cour\s+de\s+cassation|Cass\.(?:\s*(?:civ|com|crim|soc|ass\.\s*plén|ch\.\s*mixte)\.?)?"
           r"|Conseil\s+d['’](?:É|E)tat|Cons\.?\s*(?:É|E)tat|C\.?\s*E\.?|CE"
           r"|Conseil\s+constitutionnel|Cons\.?\s*const\."
