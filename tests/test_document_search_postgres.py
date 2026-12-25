@@ -903,15 +903,18 @@ def test_writers_leave_the_pending_list_to_upkeep(indexed, monkeypatch):
     from raglex.fulltext import upkeep
 
     cat, ts, add = indexed
-    options = cat.conn.execute("SELECT array_to_string(reloptions, ',') AS o FROM pg_class "
-                               "WHERE oid='doc_search_body_keys_idx'::regclass").fetchone()['o']
-    # at the 4 MB default an insert tries to merge the list itself, and on the live
-    # index that outlasted the statement timeout and lost the document
-    assert 'gin_pending_list_limit=2147483647' in options
+    for index in upkeep.GIN_INDEXES:
+        options = cat.conn.execute("SELECT array_to_string(reloptions, ',') AS o FROM pg_class "
+                                   "WHERE oid=?::regclass", [index]).fetchone()['o']
+        assert 'gin_pending_list_limit=2147483647' in options
 
-    add('case', 'A duty of care.')
-    assert upkeep.pending_pages(cat) > 0
-    monkeypatch.setattr(upkeep, 'MERGE_PAGES', 1)
+    add('case', 'A duty of care.', headings=[("Private duties", 0)])
+    assert all(n > 0 for n in upkeep.pending_by_index(cat).values())
+    assert upkeep.due(cat) is None
+    # A term or heading list alone must schedule the job even below the
+    # much larger body-pair threshold.
+    monkeypatch.setattr(upkeep, 'OTHER_MERGE_PAGES', 1)
+    assert upkeep.due(cat)['pending_by_index']['doc_search_body_terms_idx'] > 0
     monkeypatch.setattr(upkeep, 'BLOATED_BYTES', 0)  # both partial indexes count as bloated
     assert upkeep.due(cat)['bloated'] == list(upkeep.PARTIAL_INDEXES)
 
@@ -933,8 +936,11 @@ def test_writers_leave_the_pending_list_to_upkeep(indexed, monkeypatch):
     result = upkeep.run(facade, lambda **event: None, lambda: False)
     assert result['complete'] and result['gin_pages_cleaned'] > 0
     assert result['reindexed'] == list(upkeep.PARTIAL_INDEXES)
-    assert upkeep.pending_pages(cat) == 0
+    assert set(result["cleaned_by_index"]) == set(upkeep.GIN_INDEXES)
+    assert all(n > 0 for n in result["cleaned_by_index"].values())
+    assert not any(upkeep.pending_by_index(cat).values())
     assert ids(cat, ts, '"duty of care"') == {'case'}
+    assert ids(cat, ts, 'private') == {'case'}
 
 
 @pytest.mark.parametrize('indexed', ['full'], indirect=True)

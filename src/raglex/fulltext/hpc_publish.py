@@ -169,12 +169,27 @@ def _publish_shard(db, textstore, directory, shard, number, cancel_check, *, gin
             "input_sha256": shard["sha256"]}
 
 
-def _clean_body_keys(db):
+def _clean_index(db, name):
     from psycopg.rows import tuple_row
 
     with db.cursor(row_factory=tuple_row) as cursor:
-        cursor.execute("SELECT gin_clean_pending_list('doc_search_body_keys_idx'::regclass)")
+        cursor.execute("SELECT gin_clean_pending_list(%s::regclass)", (name,))
         return cursor.fetchone()[0]
+
+
+def _clean_body_keys(db):
+    from .upkeep import BODY_KEYS
+    return _clean_index(db, BODY_KEYS)
+
+
+def _clean_document_indexes(db, cancel_check):
+    from .upkeep import GIN_INDEXES
+    pages = 0
+    for name in GIN_INDEXES:
+        if cancel_check():
+            break
+        pages += _clean_index(db, name)
+    return pages
 
 
 #: a key no word pair hashes to, so a scan for it reads the pending list and returns nothing
@@ -205,7 +220,8 @@ def _keep_pending_cached(dsn, stop):
         log.warning("could not keep the phrase index pending list cached", exc_info=True)
 
 
-def merge_phrase_index(facade, on_progress, cancel_check, *, analyze_min_pages=0):
+def merge_phrase_index(facade, on_progress, cancel_check, *, analyze_min_pages=0,
+                       include_terms_and_headings=False):
     """Drain the existing GIN pending list without rebuilding document keys.
 
     Planner statistics barely move on a small merge and analysing the key arrays reads
@@ -228,8 +244,8 @@ def merge_phrase_index(facade, on_progress, cancel_check, *, analyze_min_pages=0
                                 "-c maintenance_work_mem=256MB -c statement_timeout=0") as db,
         ThreadPoolExecutor(max_workers=1) as worker,
     ):
-        def run(stage, operation, watch=None):
-            _progress(on_progress, stage, "doc_search_body_keys_idx", 0, None)
+        def run(stage, operation, watch=None, *, index="doc_search_body_keys_idx"):
+            _progress(on_progress, stage, index, 0, None)
             future = worker.submit(operation, db)
             reported = time.monotonic()
             while True:
@@ -270,6 +286,21 @@ def merge_phrase_index(facade, on_progress, cancel_check, *, analyze_min_pages=0
         if pages is None:
             return result
         result["gin_pages_cleaned"] = pages
+        if include_terms_and_headings:
+            from .upkeep import BODY_KEYS, OTHER_GIN_INDEXES
+            from ..interactive import throttle_for_interactive
+
+            result["cleaned_by_index"] = {BODY_KEYS: pages}
+            for name in OTHER_GIN_INDEXES:
+                throttle_for_interactive(cancel_check=cancel_check)
+                if cancel_check():
+                    return result
+                cleaned = run("merging document search index",
+                              lambda conn, idx=name: _clean_index(conn, idx), index=name)
+                if cleaned is None:
+                    return result
+                result["cleaned_by_index"][name] = cleaned
+                result["gin_pages_cleaned"] += cleaned
         if pages < analyze_min_pages:
             result["complete"] = True
         elif not cancel_check():
@@ -336,7 +367,7 @@ def publish(_facade, params, on_progress, cancel_check):
                 return
             if cleanup is not None:
                 record_cleanup()
-            cleanup = maintenance.submit(_clean_body_keys, cleaner)
+            cleanup = maintenance.submit(_clean_document_indexes, cleaner, cancel_check)
             last_cleanup = imported_now
 
         while pending:

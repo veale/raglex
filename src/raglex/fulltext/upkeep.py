@@ -3,7 +3,7 @@
 Harvesting leaves two kinds of debris that every search pays for, and neither was being
 cleared by anything else in time:
 
-* **The word-pair index's pending list.** GIN queues new entries in a list that every
+* **Pending lists on the four document GIN indexes.** GIN queues new entries in a list that every
   scan reads in full, and asks writers to merge it once it passes 4 MB. Merging into a
   several-hundred-gigabyte index outlasts any request timeout: each writer that tried was
   killed after 180 s, took its document's whole upsert with it, and left the list longer.
@@ -17,6 +17,13 @@ cleared by anything else in time:
 from __future__ import annotations
 
 from ..storage._postgres import is_postgres_dsn
+
+BODY_KEYS = "doc_search_body_keys_idx"
+OTHER_GIN_INDEXES = ("doc_search_body_terms_idx", "doc_search_heading_terms_idx",
+                     "doc_search_heading_keys_idx")
+GIN_INDEXES = (BODY_KEYS, *OTHER_GIN_INDEXES)
+# Keep the smaller term and heading lists near the old 4 MiB threshold.
+OTHER_MERGE_PAGES = 512
 
 #: 64 MB of pending entries — every phrase search reads all of them
 MERGE_PAGES = 8192
@@ -41,15 +48,17 @@ def pending_pages_on(db) -> int | None:
         return None
 
 
-def pending_pages(cat) -> int | None:
-    """Pages waiting in the word-pair index's pending list (a metapage read), or ``None``
-    where it cannot be measured (not PostgreSQL, or no ``pgstattuple``)."""
+def pending_by_index(cat) -> dict[str, int] | None:
+    """Read the four metapages. Missing pgstattuple triggers hourly fallback upkeep."""
     if cat.backend != "postgres":
         return None
     for attempt in (1, 2):
         try:
             with cat.conn.transaction():
-                return cat.conn.execute(_PENDING).fetchone()["pending_pages"]
+                rows = cat.conn.execute(
+                    "SELECT name, (pgstatginindex(name::regclass)).pending_pages AS pages "
+                    "FROM unnest(?::text[]) AS name", [list(GIN_INDEXES)]).fetchall()
+            return {row["name"]: row["pages"] for row in rows}
         except Exception:  # noqa: BLE001
             if attempt == 2:
                 return None
@@ -59,6 +68,10 @@ def pending_pages(cat) -> int | None:
             except Exception:  # noqa: BLE001 — no privilege: the size stays unknown
                 return None
     return None
+
+
+def pending_pages(cat) -> int | None:
+    return (pending_by_index(cat) or {}).get(BODY_KEYS)
 
 
 def bloated_indexes(cat) -> list[str]:
@@ -78,9 +91,11 @@ def due(cat) -> dict | None:
             "SELECT to_regclass('doc_search_body_keys_idx') IS NOT NULL AS present"
             ).fetchone()["present"]:
         return None
-    pages, bloated = pending_pages(cat), bloated_indexes(cat)
-    if pages is None or pages >= MERGE_PAGES or bloated:
-        return {"pending_pages": pages, "bloated": bloated}
+    lists, bloated = pending_by_index(cat), bloated_indexes(cat)
+    if (lists is None or lists[BODY_KEYS] >= MERGE_PAGES or bloated
+            or any(lists[name] >= OTHER_MERGE_PAGES for name in OTHER_GIN_INDEXES)):
+        return {"pending_pages": (lists or {}).get(BODY_KEYS),
+                "pending_by_index": lists, "bloated": bloated}
     return None
 
 
@@ -89,7 +104,7 @@ def run(facade, on_progress, cancel_check) -> dict:
     from .hpc_publish import merge_phrase_index
 
     result = merge_phrase_index(facade, on_progress, cancel_check,
-                                analyze_min_pages=ANALYZE_PAGES)
+                                analyze_min_pages=ANALYZE_PAGES, include_terms_and_headings=True)
     if result.get("error") or cancel_check():
         return result
     dsn = str(facade.config.catalogue_path)

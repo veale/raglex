@@ -136,13 +136,13 @@ def check_alerts(catalogue: Catalogue, thresholds: AlertThresholds | None = None
                 f"(possible upstream format drift)",
             ))
 
-    pages = upkeep.pending_pages(catalogue)
-    if pages is not None and pages >= upkeep.ALERT_PAGES:
-        alerts.append(Alert(
-            "search_index_backlog", CRITICAL, "doc_search_body_keys_idx",
-            f"{pages * 8 // 1024:,} MB of search-index entries await merging and every phrase "
-            f"search reads all of them; is the merge-document-phrase-index job failing?",
-        ))
+    for index, pages in (upkeep.pending_by_index(catalogue) or {}).items():
+        if pages >= upkeep.ALERT_PAGES:
+            alerts.append(Alert(
+                "search_index_backlog", CRITICAL, index,
+                f"{pages * 8 // 1024:,} MiB await merging on {index}. "
+                "Check the merge-document-phrase-index job.",
+            ))
 
     queues = catalogue.queue_depths(cap=max(1, t.queue_backlog))
     for name, depth in queues.items():
