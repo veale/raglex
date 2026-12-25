@@ -250,3 +250,24 @@ def test_omission_marks_are_not_an_exact_quote(f):
     assert result['stable_id'] == sid
     assert result['passage']['anchor_exact'] is False
     assert 'omission' in result['passage']['anchor_note']
+
+
+def test_scalar_lookup_skips_unused_reverse_citation_panels(f, monkeypatch):
+    from raglex.storage import Catalogue
+
+    seed(f)
+    def panel(*args, **kwargs):
+        pytest.fail("lookup built an unused citation panel")
+    monkeypatch.setattr(Catalogue, 'inherited_mentions_for', panel)
+    monkeypatch.setattr(Catalogue, 'top_citing_edges', panel)
+    monkeypatch.setattr(f, '_treatment_cue_rollup', panel)
+    result = f.lookup(citation='GDPR', similar=False, autofetch=False)
+    assert result['cited_by']['stats']['documents'] == 0
+    assert result['cited_by_count_basis'] == 'direct_and_version_family'
+    pinned = f.lookup(citation='GDPR', pincite='Article 6', similar=False, autofetch=False)
+    assert pinned['citing']['total'] == 0
+    monkeypatch.setattr(f, '_lookup_citer_count', panel)
+    plain = f.lookup(citation='GDPR', pincite='Article 6', cited_by=False,
+                     similar=False, autofetch=False)
+    assert plain['passage']['segments']
+    assert plain.get('cited_by_count') is None

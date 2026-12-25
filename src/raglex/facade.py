@@ -3552,7 +3552,7 @@ class Facade:
                           exact: bool = False, offset: int = 0, limit: int = 40,
                           snippet_docs: int = 40, max_groups: int = 120,
                           sort: str = "pagerank", jurisdiction: str | None = None,
-                          kind: str | None = None) -> dict:
+                          kind: str | None = None, include_by_anchor: bool = True) -> dict:
         """Who mentions this document (and, optionally, one paragraph of it), grouped by the
         citing document and ranked by ``sort`` (default: the citer's own PageRank).
 
@@ -3903,7 +3903,7 @@ class Facade:
 
             # per-paragraph roll-up for the reader's inline "Mentioned by …" line
             by_anchor: dict[str, list] = {}
-            for r in rels if offset == 0 else ():
+            for r in rels if include_by_anchor and offset == 0 else ():
                 lab = r["dst_anchor"]
                 if not lab:
                     continue
@@ -3927,7 +3927,7 @@ class Facade:
             # ``groups``/``total`` half of this reply is the citation record, and
             # citing_documents() reads it.
             mapped_mentions_truncated = False
-            if offset == 0:
+            if include_by_anchor and offset == 0:
                 inherited_srcs: dict[str, object] = {}
                 mapped_preview_limit = 1200
                 mapped_rows = cat.inherited_mentions_for(stable_id, limit=mapped_preview_limit + 1)
@@ -4219,7 +4219,7 @@ class Facade:
                           snippets) -> dict:
         m = self.document_mentions(held, anchor=anchor, sort=sort, offset=offset,
                                    limit=limit, jurisdiction=jurisdiction, kind=kind,
-                                   snippet_docs=limit if snippets else 0)
+                                   snippet_docs=limit if snippets else 0, include_by_anchor=False)
         view = self.get_document(held, reader_only=True)
         doc = view.get("document", {}) or {}
         rows = []
@@ -4922,6 +4922,18 @@ class Facade:
             }
         return out
 
+    @staticmethod
+    def _citation_summary(cat, ids):
+        """The part of the citator a lookup actually displays."""
+        stats = cat.cited_by_stats(ids)
+        citors = cat.top_citors(ids, limit=8)
+        for c in citors:
+            d = cat.get_document(c["id"])
+            c["title"] = d["title"] if d else None
+            c["oscola"] = _oscola_cite(d, _row_meta(d)) if d else None
+            c["date"] = str(d["decision_date"])[:10] if d and d["decision_date"] else None
+        return {"stats": stats, "significant": citors}
+
     def citator(self, stable_id: str) -> dict:
         """The "how does this authority stand" report an agent or the UI asks for
         first: citation volume + recency, network-authority percentile, the most
@@ -4937,17 +4949,11 @@ class Facade:
             if doc is None:
                 return {"error": "not found", "stable_id": stable_id}
             ids = [stable_id] + ([doc["ecli"]] if doc["ecli"] else [])
-            stats = cat.cited_by_stats(ids)
+            summary = self._citation_summary(cat, ids)
             auth = cat.authority_for([stable_id]).get(stable_id)
-            citors = cat.top_citors(ids, limit=8)
-            for c in citors:
-                d = cat.get_document(c["id"])
-                c["title"] = d["title"] if d else None
-                c["oscola"] = _oscola_cite(d, _row_meta(d)) if d else None
-                c["date"] = str(d["decision_date"])[:10] if d and d["decision_date"] else None
             out = {
                 "stable_id": stable_id,
-                "cited_by": stats,
+                "cited_by": summary["stats"],
                 "cited_by_types": cat.cited_by_types(ids),
                 "authority": {
                     "pagerank": auth["pagerank"] if auth else 0.0,
@@ -4955,7 +4961,7 @@ class Facade:
                     "percentile": auth["percentile"] if auth else None,
                     "in_degree": auth["in_degree"] if auth else 0,
                 } if auth else None,
-                "most_significant_citors": citors,
+                "most_significant_citors": summary["significant"],
                 "treatments": None,  # joins when the treatment classifier is trustworthy
                 **cue_rows,
             }
@@ -5333,22 +5339,24 @@ class Facade:
     #: two minutes on the live disk, and lookup showed one number from it.
     _HEAVILY_CITED = 5_000
 
-    def _heavily_cited(self, held_id: str) -> int | None:
-        """The precomputed citer count of a very heavily cited authority, else ``None``."""
+    def _lookup_citer_count(self, held_id):
+        """Count direct and version-family citers without building reader panels."""
         with self._open() as (cat, _rs, _ts):
             ids = cat.document_identity_ids(held_id)
             base = cat.consolidation_base_for(held_id)
             if base:
                 ids += cat.document_identity_ids(base)
             degree = max((row["in_degree"] for row in cat.authority_for(ids).values()), default=0)
-        return degree if degree > self._HEAVILY_CITED else None
+            if degree > self._HEAVILY_CITED:
+                return degree, "authority_rollup"
+            return cat.cited_by_family_count(ids), "direct_and_version_family"
 
     def _lookup_held(self, held_id: str, *, raw: str, pincite: str | list[str] | None, context: int,
                      cited_by: bool, similar: bool, fetched: bool, full: bool = False,
                      pincite_inferred: bool = False,
                      outline_kind: str | None = None, max_chars: int = 60000) -> dict:
         """Assemble the held-document answer for :meth:`lookup`."""
-        heavily_cited = None
+        count_basis = None
         if isinstance(pincite, list) and not cited_by and not similar:
             # Quoting chosen provisions should not build the authority's full
             # citator/graph page. The caller explicitly did not request it.
@@ -5363,11 +5371,13 @@ class Facade:
                        "court_label": self.court_label(row["court"], row["source"]) if row and row["court"] else None,
                        "source_label": self.source_label(row["source"]) if row else None,
                        "original_act": {"stable_id": base, "title": base_row["title"] if base_row else base} if base else None}
-        elif (heavily_cited := self._heavily_cited(held_id)) is not None:
-            doc = self.get_document(held_id, reader_only=True)
-            doc["cited_by_count"] = heavily_cited
         else:
-            doc = self.get_document(held_id)
+            # The reader's inherited-provision panel can join hundreds of thousands
+            # of edges. Lookup uses neither that panel nor its mapped-provision
+            # subtotal, and asks separately for the requested pin's actual citers.
+            doc = self.get_document(held_id, reader_only=True)
+            doc["cited_by_count"], count_basis = (
+                self._lookup_citer_count(held_id) if cited_by else (None, None))
         d = doc.get("document", {}) or {}
         out: dict = {
             "held": True, "fetched_now": fetched, "stable_id": held_id,
@@ -5380,6 +5390,7 @@ class Facade:
             # every way this authority is cited — parallel citations & shorthands
             "also_cited_as": doc.get("also_cited_as"),
             "cited_by_count": doc.get("cited_by_count"),
+            "cited_by_count_basis": count_basis,
             "original_act": doc.get("original_act"),
             "inherited_recitals": doc.get("inherited_recitals"),
         }
@@ -5537,13 +5548,13 @@ class Facade:
                              f"anytime to return to this list."),
                 }
             else:
-                if heavily_cited is None:
-                    cit = self.citator(held_id)
-                    out["cited_by"] = {"stats": cit.get("cited_by"),
-                                       "significant": cit.get("most_significant_citors", [])[:8]}
+                if count_basis != "authority_rollup":
+                    with self._open() as (cat, _rs, _ts):
+                        ids = [held_id] + ([d["ecli"]] if d.get("ecli") else [])
+                        out["cited_by"] = self._citation_summary(cat, ids)
                 else:
                     out["cited_by"] = {
-                        "stats": {"documents": heavily_cited},
+                        "stats": {"documents": doc["cited_by_count"]},
                         "significant": [],
                         "note": ("Too heavily cited to rank its citers here; the total is from "
                                  "the last citation roll-up. Use citing_documents to browse."),
