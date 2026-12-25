@@ -113,3 +113,16 @@ def test_push_alerts_uses_notifier(catalogue):
     pushed = push_alerts(catalogue, LogNotifier(sink=captured.append))
     assert pushed and captured
     assert any("adapter_failing" in line for line in captured)
+
+
+def test_alert_thresholds_do_not_require_full_queue_counts(catalogue):
+    for i in range(4):
+        _doc(catalogue, str(i))
+    catalogue.refresh_corpus_shape_stats()
+    _doc(catalogue, 'after-rollup')
+    assert catalogue.source_doc_counts(use_rollup=True) == {"uk-grc": 4}
+    assert catalogue.source_doc_counts() == {"uk-grc": 5}
+    assert catalogue.queue_depths(cap=2)["text_not_embedded"] == 2
+    assert pipeline_queues(catalogue)["text_not_embedded"] == 5
+    alerts = check_alerts(catalogue, AlertThresholds(queue_backlog=2))
+    assert any("at least 2" in a.message for a in alerts if a.code == "queue_backlog")

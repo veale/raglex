@@ -129,3 +129,14 @@ def test_nightly_harvest_marker_survives_a_restart(tmp_path, monkeypatch):
         cat.create_job("j1", "harvest-all", "overnight harvest", {})
         rows = cat.recent_jobs("harvest-all", limit=5)
     assert [r["started_at"][:10] for r in rows] == [today]
+
+
+def test_one_scheduler_step_can_fail_without_skipping_the_next(caplog):
+    from raglex.cli import _watch_step
+    calls = []
+    with _watch_step("title backfill"):
+        raise TimeoutError("upstream timeout")
+    with _watch_step("effects"):
+        calls.append("effects")
+    assert calls == ["effects"]
+    assert "title backfill failed" in caplog.text

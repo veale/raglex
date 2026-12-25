@@ -222,7 +222,10 @@ def merge_phrase_index(facade, on_progress, cancel_check, *, analyze_min_pages=0
 
     with (
         psycopg.connect(dsn, autocommit=True,
-                        options="-c application_name=raglex-phrase-index-merge -c statement_timeout=0") as db,
+                        # Delete pending pages in smaller batches so a stop during
+                        # a backlog merge loses less progress.
+                        options="-c application_name=raglex-phrase-index-merge "
+                                "-c maintenance_work_mem=256MB -c statement_timeout=0") as db,
         ThreadPoolExecutor(max_workers=1) as worker,
     ):
         def run(stage, operation, watch=None):

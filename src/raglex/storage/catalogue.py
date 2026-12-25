@@ -3567,7 +3567,17 @@ class Catalogue:
         if on_progress:
             on_progress(stage="loading edges")
         with self._maintenance_timeout():
-            edges = [(r["src_id"], r["dst_id"]) for r in self.conn.execute(self._GRAPH_EDGE_SQL)]
+            if self.backend == "postgres":
+                # An incremental sort walked the src_id index and then fetched
+                # 38M edges in random heap order. Let DISTINCT use a sequential
+                # scan here, without changing the planner for interactive reads.
+                with self.conn.transaction():
+                    self.conn.execute("SET LOCAL enable_incremental_sort = off")
+                    edge_rows = self.conn.execute(self._GRAPH_EDGE_SQL)
+            else:
+                edge_rows = self.conn.execute(self._GRAPH_EDGE_SQL)
+            edges = [(r["src_id"], r["dst_id"]) for r in edge_rows]
+            del edge_rows
             years: dict[str, int] = {}
             for r in self.conn.execute(
                     "SELECT stable_id, decision_date FROM documents WHERE decision_date IS NOT NULL"):
@@ -7165,23 +7175,20 @@ class Catalogue:
         return {"total": total, "by_doc_type": _sort(by_doc_type),
                 "by_source": _sort(by_source), "by_upstream_status": _sort(by_upstream)}
 
-    def queue_depths(self) -> dict:
-        """Pipeline queue view (§8): where documents are stuck between stages."""
-        q = lambda sql: self.conn.execute(sql).fetchone()["n"]
+    def queue_depths(self, *, cap: int | None = None) -> dict:
+        """Exact counts for the dashboard. Alerts need only establish a threshold."""
+        def count(table, predicate):
+            if cap is None:
+                sql = f"SELECT COUNT(*) AS n FROM {table} WHERE {predicate}"
+                return self.conn.execute(sql).fetchone()["n"]
+            sql = f"SELECT COUNT(*) AS n FROM (SELECT 1 FROM {table} WHERE {predicate} LIMIT ?) q"
+            return self.conn.execute(sql, [cap]).fetchone()["n"]
+
         return {
-            "fetched_no_text": q("SELECT COUNT(*) AS n FROM documents WHERE has_text = 0"),
-            "text_not_embedded": q(
-                "SELECT COUNT(*) AS n FROM documents WHERE has_text = 1 AND has_embedding = 0"
-            ),
-            "unresolved_edges": q(
-                "SELECT COUNT(*) AS n FROM relations WHERE resolution_status = 'pending'"
-            ),
-            # Edges recognised by name only — no identifier to resolve against, so they
-            # can never leave the pending pile without a human or an LLM naming them.
-            "unidentified_edges": q(
-                "SELECT COUNT(*) AS n FROM relations "
-                "WHERE resolution_status = 'pending' AND candidate_id IS NULL"
-            ),
+            "fetched_no_text": count("documents", "has_text = 0"),
+            "text_not_embedded": count("documents", "has_text = 1 AND has_embedding = 0"),
+            "unresolved_edges": count("relations", "resolution_status = 'pending'"),
+            "unidentified_edges": count("relations", "resolution_status = 'pending' AND candidate_id IS NULL"),
         }
 
     def resolution_stats(self) -> dict:
@@ -7993,8 +8000,12 @@ class Catalogue:
             "DELETE FROM jobs WHERE status NOT IN ('running','queued') AND job_id NOT IN "
             "(SELECT job_id FROM jobs WHERE status NOT IN ('running','queued') "
             "ORDER BY started_at DESC, job_id DESC LIMIT ?) "
-            "AND job_id NOT IN (SELECT job_id FROM jobs WHERE kind='build-document-search' "
-            "AND status NOT IN ('running','queued') ORDER BY started_at DESC, job_id DESC LIMIT 1)",
+            # Preserve the durable clocks across a busy day of watches.
+            "AND job_id NOT IN (SELECT job_id FROM (SELECT job_id, ROW_NUMBER() OVER "
+            "(PARTITION BY kind ORDER BY started_at DESC, job_id DESC) AS position FROM jobs "
+            "WHERE kind IN ('build-document-search','rebuild-authority','rebuild-citation-counts',"
+            "'resolve-sweep','queue-fulltext') AND status NOT IN ('running','queued')) recent "
+            "WHERE position=1)",
             (keep,),
         )
         self.conn.commit()
@@ -8110,9 +8121,13 @@ class Catalogue:
             "SELECT COUNT(*) AS n FROM documents WHERE source = ?", (source_key,)
         ).fetchone()["n"]
 
-    def source_doc_counts(self) -> dict[str, int]:
-        """Held documents per source, in ONE grouped pass. Dashboards asked source by
-        source, several hundred counts a time: 2.6 hours of queries a day."""
+    def source_doc_counts(self, *, use_rollup: bool = False) -> dict[str, int]:
+        """Use the last inventory for monitoring. source_stats counts outgoing edges."""
+        if use_rollup:
+            rows = self.conn.execute(
+                "SELECT source, SUM(n) AS n FROM corpus_shape_stats GROUP BY source").fetchall()
+            if rows:
+                return {r["source"]: int(r["n"]) for r in rows}
         return {r["source"]: r["n"] for r in self.conn.execute(
             "SELECT source, COUNT(*) AS n FROM documents GROUP BY source").fetchall()}
 

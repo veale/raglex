@@ -651,3 +651,28 @@ def test_pruning_preserves_latest_backfill_stop_and_queued_work():
         assert "uk-caselaw" in cat.get_job("backfill")["checkpoint_json"]
         assert cat.get_job("queued")["status"] == "queued"
         assert cat.get_job("watch-0") is None
+
+
+def test_resume_cap_is_actionable_after_scheduler_restart(monkeypatch, caplog):
+    from raglex import jobs
+    f = _facade()
+    monkeypatch.setattr(jobs, "MAX_RESUME_ATTEMPTS", 1)
+    mgr = JobManager(f, origin="scheduler")
+    with f._open() as (cat, _, __):
+        cat.create_job("capped", "harvest-source", "test", {}, origin="scheduler")
+    assert mgr.reap_orphans(auto_resume=True) == 1
+    row = mgr.get("capped")
+    assert row["needs_attention"] and row["resume"]["blocked"]
+    assert "hit resume cap" in caplog.text
+
+
+def test_pruning_preserves_weekly_cadence():
+    f = _facade()
+    with f._open() as (cat, _, __):
+        for jid, kind in (("first", "rebuild-authority"), ("latest", "rebuild-authority"),
+                          ("counts", "rebuild-citation-counts"), ("last", "run-watch")):
+            cat.create_job(jid, kind, kind, {})
+            cat.finish_job(jid, "done", {})
+        cat.prune_jobs(keep=1)
+        assert cat.get_job("latest") and cat.get_job("counts")
+        assert not cat.get_job("first")

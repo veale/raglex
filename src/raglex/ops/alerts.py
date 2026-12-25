@@ -25,7 +25,7 @@ from typing import Protocol, runtime_checkable
 
 from ..fulltext import upkeep
 from ..storage.catalogue import Catalogue
-from .views import pipeline_queues, source_dashboard
+from .views import source_dashboard
 
 log = logging.getLogger("raglex.ops.alerts")
 
@@ -106,7 +106,7 @@ def check_alerts(catalogue: Catalogue, thresholds: AlertThresholds | None = None
     alerts: list[Alert] = []
     stale_days = _source_stale_days(catalogue, t.stale_days)
 
-    for sh in source_dashboard(catalogue):
+    for sh in source_dashboard(catalogue, use_rollup=True):
         if sh.consecutive_failures >= t.consecutive_failures:
             alerts.append(Alert(
                 "adapter_failing", CRITICAL, sh.key,
@@ -144,12 +144,12 @@ def check_alerts(catalogue: Catalogue, thresholds: AlertThresholds | None = None
             f"search reads all of them; is the merge-document-phrase-index job failing?",
         ))
 
-    queues = pipeline_queues(catalogue)
+    queues = catalogue.queue_depths(cap=max(1, t.queue_backlog))
     for name, depth in queues.items():
         if depth >= t.queue_backlog:
             alerts.append(Alert(
                 "queue_backlog", WARNING, name,
-                f"queue {name!r} has {depth} items pending (ingestion outrunning processing)",
+                f"queue {name!r} has at least {depth} items pending (ingestion outrunning processing)",
             ))
     alerts.extend(_drain_alerts(catalogue, t))
     return alerts

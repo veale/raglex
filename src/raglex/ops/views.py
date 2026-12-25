@@ -35,9 +35,9 @@ class SourceHealth:
         return asdict(self)
 
 
-def source_dashboard(catalogue: Catalogue) -> list[SourceHealth]:
+def source_dashboard(catalogue: Catalogue, *, use_rollup: bool = False) -> list[SourceHealth]:
     out: list[SourceHealth] = []
-    counts = catalogue.source_doc_counts()
+    counts = catalogue.source_doc_counts(use_rollup=use_rollup)
     llm = catalogue.llm_extracted_counts()
     for row in catalogue.all_sources():
         key = row["key"]

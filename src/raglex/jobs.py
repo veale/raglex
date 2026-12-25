@@ -225,7 +225,7 @@ def _resume_exhausted(row: dict) -> bool:
     except (TypeError, ValueError):
         attempt = 1
     if attempt >= MAX_RESUME_ATTEMPTS:
-        log.warning("job %s (%s) hit resume cap (attempt %d ≥ %d) — not auto-resuming; "
+        log.error("job %s (%s) hit resume cap (attempt %d ≥ %d) — not auto-resuming; "
                     "restart it manually once the cause is fixed",
                     row.get("job_id"), row.get("kind"), attempt, MAX_RESUME_ATTEMPTS)
         return True
@@ -708,7 +708,10 @@ class JobManager:
             for row in rows:
                 if (row["kind"] in AUTO_RESUME_KINDS and not row["cancel"]
                         and not _resume_exhausted(row)):
-                    self._resume_row(row)
+                    try:
+                        self._resume_row(row)
+                    except Exception:
+                        log.exception("could not resume orphaned job %s", row.get("job_id"))
         return n
 
     def reap_stalled(self, *, auto_resume: bool = True) -> int:
@@ -1209,6 +1212,10 @@ class JobManager:
                 "checkpoint": _load(j["checkpoint_json"], {}),
             },
         }
+        if (j["status"] == "interrupted" and j["kind"] in AUTO_RESUME_KINDS
+                and not j["cancel"] and 0 < MAX_RESUME_ATTEMPTS <= (j["attempt"] or 1)):
+            out["needs_attention"] = True
+            out["resume"]["blocked"] = "Automatic resume limit reached. Check the last item before restarting."
         if tail is not None:
             out["log"] = logs[-tail:]
         return out

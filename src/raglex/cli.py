@@ -11,6 +11,7 @@ surface and what cron drives (§5).
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import logging
 import sys
@@ -327,6 +328,15 @@ def cmd_extract(args: argparse.Namespace) -> int:
     return 0
 
 
+@contextmanager
+def _watch_step(name):
+    """An upstream failure must not skip unrelated maintenance in this tick."""
+    try:
+        yield
+    except Exception:
+        logging.getLogger(__name__).exception("[watch] %s failed", name)
+
+
 def cmd_watch(args: argparse.Namespace) -> int:
     """Saved harvest plans (§5a): keep a source current / discover citing cases, scheduled."""
     import time
@@ -418,7 +428,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
         # reach the review queue the API's do (§8, ops/errorlog)
         from .ops.errorlog import install as _install_errorlog
         _install_errorlog(f)
-        jobs.reap_orphans()
+        jobs.reap_orphans(auto_resume=True)
         from .schedule import (
             every_minutes as _sched_min,
             in_window as _sched_window,
@@ -445,11 +455,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
         last_fulltext = _last_started_epoch(f, "queue-fulltext")
         last_backfill = 0.0
         last_effects = 0.0
-        last_counts = 0.0
+        last_counts = _last_started_epoch(f, "rebuild-citation-counts")
         last_gazetteer = 0.0
-        # start the daily authority rebuild ~1h in, not at boot (it scans the whole
-        # relations table; let the restart settle first)
-        last_authority = time.time() - 86400 + 3600
+        # A weekly timer seeded on boot never fired on a frequently deployed host.
+        last_authority = _last_started_epoch(f, "rebuild-authority")
         last_resolve = 0.0
         resolve_cursor = None  # relation id the frequent resolve has reached
         last_sweep = _last_started_epoch(f, "resolve-sweep")
@@ -503,28 +512,30 @@ def cmd_watch(args: argparse.Namespace) -> int:
                             jobs.promote_queued()
                     except Exception as exc:  # noqa: BLE001
                         print(f"[watch] hygiene error: {exc}")
-                if _sched_on("danish-acquisition"):
-                    from .danish_acquisition import schedule_acquisition
-                    schedule_acquisition(f, jobs)
+                with _watch_step("danish-acquisition"):
+                    if _sched_on("danish-acquisition"):
+                        from .danish_acquisition import schedule_acquisition
+                        schedule_acquisition(f, jobs)
                 # Start a background job per due watch (so each shows in the Jobs panel
                 # with progress) instead of running them inline where nothing can see them.
-                due = f.due_watch_ids() if _sched_on("watches") else []
-                launched = 0
-                for wid in due:
-                    w = f.get_watch(wid)
-                    started = jobs.start("run-watch", f"watch: {w.get('name', wid)}", {"watch_id": wid})
-                    if started.get("already_running"):
-                        # Dedup covers running AND queued, so this is often a watch still
-                        # WAITING from an earlier tick. Saying "still running" of a job
-                        # that has not started sent me looking in the wrong place.
-                        print(f"[watch] watch {wid} already {started.get('state', 'in flight')}"
-                              f"; skipping")
-                    elif not started.get("paused"):
-                        launched += 1
-                if launched:
-                    print(f"[watch] started {launched} due watch job(s)"
-                          + (f" ({len(due) - launched} already in flight)"
-                             if len(due) > launched else ""))
+                with _watch_step("watches"):
+                    due = f.due_watch_ids() if _sched_on("watches") else []
+                    launched = 0
+                    for wid in due:
+                        w = f.get_watch(wid)
+                        started = jobs.start("run-watch", f"watch: {w.get('name', wid)}", {"watch_id": wid})
+                        if started.get("already_running"):
+                            # Dedup covers running AND queued, so this is often a watch still
+                            # WAITING from an earlier tick. Saying "still running" of a job
+                            # that has not started sent me looking in the wrong place.
+                            print(f"[watch] watch {wid} already {started.get('state', 'in flight')}"
+                                  f"; skipping")
+                        elif not started.get("paused"):
+                            launched += 1
+                    if launched:
+                        print(f"[watch] started {launched} due watch job(s)"
+                              + (f" ({len(due) - launched} already in flight)"
+                                 if len(due) > launched else ""))
                 # Overnight harvest: once per night, from 02:00 local, drain the WHOLE
                 # routable hanging-reference queue. This is now the ONLY scheduled harvest —
                 # the every-tick auto-drain is gone, because a drain that runs four times an
@@ -542,63 +553,67 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 # in this process: the marker has to survive a restart, or every deploy
                 # after 02:00 kicks off a fresh full drain (the first one did exactly that).
                 now_local = time.localtime()
-                if (now_local.tm_hour >= 2
-                        and last_night_harvest_day != now_local.tm_yday
-                        and _sched_on("nightly-harvest")
-                        and int(os.environ.get("RAGLEX_NIGHTLY_HARVEST", "1") or 0)
-                        and not _harvest_ran_today(f)):
-                    busy = [j for j in jobs.list(limit=MAX_CONCURRENT_JOBS * 2)
-                            if j["status"] == "running" and j["origin"] != "scheduler"]
-                    if busy:
-                        print(f"[watch] 02:00 nightly harvest: {len(busy)} user job(s) "
-                              f"running ({', '.join(sorted({j['kind'] for j in busy}))}); deferring")
-                    else:
-                        last_night_harvest_day = now_local.tm_yday
-                        started = jobs.start(
-                            "harvest-all", "overnight harvest — all routable references",
-                            {"limit": int(os.environ.get("RAGLEX_NIGHTLY_HARVEST_LIMIT") or 100000),
-                             "min_citing": 1})
-                        if started.get("already_running"):
-                            print("[watch] 02:00 nightly harvest: a harvest-all is still running; skipping")
-                        elif started.get("error"):
-                            print(f"[watch] 02:00 nightly harvest: {started['error']}")
+                with _watch_step("nightly harvest"):
+                    if (now_local.tm_hour >= 2
+                            and last_night_harvest_day != now_local.tm_yday
+                            and _sched_on("nightly-harvest")
+                            and int(os.environ.get("RAGLEX_NIGHTLY_HARVEST", "1") or 0)
+                            and not _harvest_ran_today(f)):
+                        busy = [j for j in jobs.list(limit=MAX_CONCURRENT_JOBS * 2)
+                                if j["status"] == "running" and j["origin"] != "scheduler"]
+                        if busy:
+                            print(f"[watch] 02:00 nightly harvest: {len(busy)} user job(s) "
+                                  f"running ({', '.join(sorted({j['kind'] for j in busy}))}); deferring")
                         else:
-                            print("[watch] 02:00 nightly harvest: draining all routable references")
+                            last_night_harvest_day = now_local.tm_yday
+                            started = jobs.start(
+                                "harvest-all", "overnight harvest — all routable references",
+                                {"limit": int(os.environ.get("RAGLEX_NIGHTLY_HARVEST_LIMIT") or 100000),
+                                 "min_citing": 1})
+                            if started.get("already_running"):
+                                print("[watch] 02:00 nightly harvest: a harvest-all is still running; skipping")
+                            elif started.get("error"):
+                                print(f"[watch] 02:00 nightly harvest: {started['error']}")
+                            else:
+                                print("[watch] 02:00 nightly harvest: draining all routable references")
                 Config.from_env()  # refresh settings → env
                 # Harvests index their own delta immediately. This daily source
                 # reconciliation also picks up imports and newly introduced sources.
-                if (_sched_on("fulltext") and _sched_window("fulltext")
-                        and time.time() - last_fulltext >= (_sched_min("fulltext") or 1440) * 60):
-                    started = jobs.start("queue-fulltext", "reconcile full-text coverage",
-                                         {"origin": "scheduler"}, queue=True)
-                    if not started.get("error") and not started.get("paused"):
-                        last_fulltext = time.time()
+                with _watch_step("fulltext"):
+                    if (_sched_on("fulltext") and _sched_window("fulltext")
+                            and time.time() - last_fulltext >= (_sched_min("fulltext") or 1440) * 60):
+                        started = jobs.start("queue-fulltext", "reconcile full-text coverage",
+                                             {"origin": "scheduler"}, queue=True)
+                        if not started.get("error") and not started.get("paused"):
+                            last_fulltext = time.time()
                 # Slow index drain: embed a bounded batch each tick so search coverage grows
                 # on its own instead of waiting for someone to press the button. Same shape as
                 # the worklist drain — bounded, resumable, and a singleton, so a long tick
                 # simply continues next time rather than stacking passes over one queue.
-                embed_batch = int(os.environ.get("RAGLEX_AUTOEMBED") or 0)
-                if embed_batch > 0 and _sched_on("auto-embed"):
-                    started = jobs.start("embed", f"auto-embed ({embed_batch}/tick)",
-                                         {"limit": embed_batch})
-                    if started.get("already_running"):
-                        print("[watch] auto-embed: previous tick still running; skipping")
-                    elif started.get("error"):
-                        print(f"[watch] auto-embed: {started['error']}")
+                with _watch_step("auto-embed"):
+                    embed_batch = int(os.environ.get("RAGLEX_AUTOEMBED") or 0)
+                    if embed_batch > 0 and _sched_on("auto-embed"):
+                        started = jobs.start("embed", f"auto-embed ({embed_batch}/tick)",
+                                             {"limit": embed_batch})
+                        if started.get("already_running"):
+                            print("[watch] auto-embed: previous tick still running; skipping")
+                        elif started.get("error"):
+                            print(f"[watch] auto-embed: {started['error']}")
                 # CanLII metadata/citator enrichment drains a few Canadian decisions each
                 # pass — but the CanLII key is hard rate-limited (free tier), so one manual
                 # click only ever does a handful before the budget ledger says stop, leaving
                 # the backlog stranded. Drain it on a cadence instead: a singleton job every
                 # ~15 min (RAGLEX_CANLII_ENRICH = batch size), metered by the budget — spent
                 # ticks return fast without real API calls, replenished ones make progress.
-                canlii_batch = int(os.environ.get("RAGLEX_CANLII_ENRICH") or 0)
-                if canlii_batch > 0 and _sched_on("canlii-enrich") and time.time() - last_canlii >= 900:
-                    last_canlii = time.time()
-                    started = jobs.start("canlii-enrich",
-                                         f"CanLII enrich ({canlii_batch}/pass)",
-                                         {"limit": canlii_batch})
-                    if started.get("error"):
-                        print(f"[watch] canlii-enrich: {started['error']}")
+                with _watch_step("canlii-enrich"):
+                    canlii_batch = int(os.environ.get("RAGLEX_CANLII_ENRICH") or 0)
+                    if canlii_batch > 0 and _sched_on("canlii-enrich") and time.time() - last_canlii >= 900:
+                        last_canlii = time.time()
+                        started = jobs.start("canlii-enrich",
+                                             f"CanLII enrich ({canlii_batch}/pass)",
+                                             {"limit": canlii_batch})
+                        if started.get("error"):
+                            print(f"[watch] canlii-enrich: {started['error']}")
                 # Link whatever has become linkable since the last tick. Resolution is a
                 # set-based SQL pass — ~9s to flip 64k edges — but it only ran at the END
                 # of a job, so during a multi-hour extraction every freshly-extracted
@@ -618,23 +633,25 @@ def cmd_watch(args: argparse.Namespace) -> int:
                             print(f"[watch] resolve: linked {res['resolved']} edge(s)")
                     except Exception as exc:  # noqa: BLE001 — never kill the tick loop
                         print(f"[watch] resolve failed: {exc}")
-                if (_sched_on("resolve-sweep") and _sched_window("resolve-sweep")
-                        and time.time() - last_sweep
-                        >= (_sched_min("resolve-sweep") or 1380) * 60):
-                    last_sweep = time.time()
-                    jobs.start("resolve-sweep", "nightly citation resolution", {})
+                with _watch_step("resolve-sweep"):
+                    if (_sched_on("resolve-sweep") and _sched_window("resolve-sweep")
+                            and time.time() - last_sweep
+                            >= (_sched_min("resolve-sweep") or 1380) * 60):
+                        last_sweep = time.time()
+                        jobs.start("resolve-sweep", "nightly citation resolution", {})
                 # Once a day: pull EU case names/subjects from the EUR-Lex webservice
                 # (batched, skipping known-empty CELEXes). No-op without creds. The service
                 # 500s for days at a time; when it does, stop asking until tomorrow rather
                 # than grinding the whole batch against it every tick.
-                if time.time() - last_backfill >= 86400 and time.time() >= eurlex_broken_until:
-                    last_backfill = time.time()
-                    bf = f.backfill_titles()
-                    if bf.get("provider_down"):
-                        eurlex_broken_until = time.time() + 86400
-                        print("[watch] eurlex backfill: service erroring; backing off 24h")
-                    elif bf.get("titled") or bf.get("subject_tags_added"):
-                        print(f"[watch] eurlex backfill: {bf}")
+                with _watch_step("title backfill"):
+                    if time.time() - last_backfill >= 86400 and time.time() >= eurlex_broken_until:
+                        last_backfill = time.time()
+                        bf = f.backfill_titles()
+                        if bf.get("provider_down"):
+                            eurlex_broken_until = time.time() + 86400
+                            print("[watch] eurlex backfill: service erroring; backing off 24h")
+                        elif bf.get("titled") or bf.get("subject_tags_added"):
+                            print(f"[watch] eurlex backfill: {bf}")
                 # Hourly: re-pull legislation whose outstanding-effects re-check is due
                 # (§0). Bounded; usually a no-op (backoff is weeks). Only touches items
                 # already flagged stale — never the whole corpus.
@@ -642,29 +659,30 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 # This was the one recurring task in this loop that consulted neither its
                 # enable toggle nor its cadence: the settings UI offered a switch for
                 # "effects" that did nothing, because the interval was hardcoded here.
-                if (_sched_on("effects")
-                        and time.time() - last_effects >= (_sched_min("effects") or 60) * 60):
-                    last_effects = time.time()
-                    ef = f.refresh_effects(limit=int(os.environ.get("RAGLEX_EFFECTS_BATCH") or 10))
-                    if ef.get("checked"):
-                        print(f"[watch] effects refresh: checked {ef['checked']}, "
-                              f"cleared {ef['cleared']}, still outstanding {ef['still_outstanding']}")
-                    # Affecting-side: scan a few held acts for the changes they make and
-                    # push those out to the instruments they affect (flag held affected
-                    # acts for re-pull). Bounded; scanned once per ~90d per act.
-                    pc = f.propagate_changes(limit=int(os.environ.get("RAGLEX_CHANGES_BATCH") or 3))
-                    if pc.get("flagged") or pc.get("edges"):
-                        print(f"[watch] changes propagate: scanned {pc['scanned']}, "
-                              f"flagged {pc['flagged']} for re-pull, {pc['edges']} amends edge(s)")
-                    # Direct staleness check: HEAD what we hold against what the publisher
-                    # now serves. Catches the act revised in place that no changes feed
-                    # names and whose effects backlog is already zero — invisible to both
-                    # passes above. Header-only, so a few hundred cost almost nothing.
-                    cu = f.check_uk_currency(
-                        limit=int(os.environ.get("RAGLEX_CURRENCY_BATCH") or 200))
-                    if cu.get("stale"):
-                        print(f"[watch] uk currency: checked {cu['checked']}, "
-                              f"{cu['stale']} stale → flagged for re-pull")
+                with _watch_step("effects"):
+                    if (_sched_on("effects")
+                            and time.time() - last_effects >= (_sched_min("effects") or 60) * 60):
+                        last_effects = time.time()
+                        ef = f.refresh_effects(limit=int(os.environ.get("RAGLEX_EFFECTS_BATCH") or 10))
+                        if ef.get("checked"):
+                            print(f"[watch] effects refresh: checked {ef['checked']}, "
+                                  f"cleared {ef['cleared']}, still outstanding {ef['still_outstanding']}")
+                        # Affecting-side: scan a few held acts for the changes they make and
+                        # push those out to the instruments they affect (flag held affected
+                        # acts for re-pull). Bounded; scanned once per ~90d per act.
+                        pc = f.propagate_changes(limit=int(os.environ.get("RAGLEX_CHANGES_BATCH") or 3))
+                        if pc.get("flagged") or pc.get("edges"):
+                            print(f"[watch] changes propagate: scanned {pc['scanned']}, "
+                                  f"flagged {pc['flagged']} for re-pull, {pc['edges']} amends edge(s)")
+                        # Direct staleness check: HEAD what we hold against what the publisher
+                        # now serves. Catches the act revised in place that no changes feed
+                        # names and whose effects backlog is already zero — invisible to both
+                        # passes above. Header-only, so a few hundred cost almost nothing.
+                        cu = f.check_uk_currency(
+                            limit=int(os.environ.get("RAGLEX_CURRENCY_BATCH") or 200))
+                        if cu.get("stale"):
+                            print(f"[watch] uk currency: checked {cu['checked']}, "
+                                  f"{cu['stale']} stale → flagged for re-pull")
                 # Weekly: refresh the roll-ups the front page + worklist + Unresolved
                 # worklist read (citation frequencies, source/shape/leg-type stats, and the
                 # ~96s pending-reference worklist). These are corpus-wide aggregates that
@@ -672,26 +690,28 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 # rebuild was a big share of the box's recurring load — weekly, plus the
                 # front-page "Refresh" button, keeps reads instant without that churn.
                 # Override with RAGLEX_STATS_REFRESH_SECS.
-                _stats_secs = float(os.environ.get("RAGLEX_STATS_REFRESH_SECS") or 604800)
-                # Route the periodic roll-ups through the job table (not an inline call) so
-                # they share the singleton lock with the post-harvest chain (jobs._chain_
-                # postprocess) — two PageRank walks racing the relations table is exactly the
-                # double-work that made the box sluggish — and show up in the Jobs panel.
-                if (_sched_on("counts") and _sched_window("counts")
-                        and time.time() - last_counts >= min(
-                            _stats_secs, (_sched_min("counts") or 10080) * 60)):
-                    last_counts = time.time()
-                    jobs.start("rebuild-citation-counts", "stats roll-up", {})
+                with _watch_step("counts"):
+                    _stats_secs = float(os.environ.get("RAGLEX_STATS_REFRESH_SECS") or 604800)
+                    # Route the periodic roll-ups through the job table (not an inline call) so
+                    # they share the singleton lock with the post-harvest chain (jobs._chain_
+                    # postprocess) — two PageRank walks racing the relations table is exactly the
+                    # double-work that made the box sluggish — and show up in the Jobs panel.
+                    if (_sched_on("counts") and _sched_window("counts")
+                            and time.time() - last_counts >= min(
+                                _stats_secs, (_sched_min("counts") or 10080) * 60)):
+                        last_counts = time.time()
+                        jobs.start("rebuild-citation-counts", "stats roll-up", {})
                 # Weekly, at 04:00 by default: recompute the PageRank authority roll-up
                 # (design §3a) — search fusion, the citator, related docs and 'most
                 # authoritative' sort all read it. It is a whole-graph walk and it feeds
                 # RANKING only, so it runs on a clock in the quiet hours rather than
                 # chasing each harvest; both cadence and hour are settable per task.
-                if (_sched_on("authority") and _sched_window("authority")
-                        and time.time() - last_authority
-                        >= (_sched_min("authority") or 10080) * 60):
-                    last_authority = time.time()
-                    jobs.start("rebuild-authority", "authority (PageRank) rebuild", {})
+                with _watch_step("authority"):
+                    if (_sched_on("authority") and _sched_window("authority")
+                            and time.time() - last_authority
+                            >= (_sched_min("authority") or 10080) * 60):
+                        last_authority = time.time()
+                        jobs.start("rebuild-authority", "authority (PageRank) rebuild", {})
                 # Daily: refresh planner statistics so the query planner tracks the growing
                 # corpus. Cheap and online; stale stats are a classic cause of a box that
                 # "used to be fast" — the planner picks a seq scan it wouldn't on fresh stats.
@@ -704,130 +724,138 @@ def cmd_watch(args: argparse.Namespace) -> int:
                         print(f"[watch] db ANALYZE error: {exc}")
                 # Serial DB maintenance + safe repair pass — OFF by default; enable via the
                 # schedule toggles. One job, one task at a time (never over-parallelises).
-                if _sched_on("maintenance") and time.time() - last_maint >= (_sched_min("maintenance") or 1440) * 60:
-                    last_maint = time.time()
-                    started = jobs.start("maintenance-run", "scheduled DB maintenance + repair", {})
-                    if started.get("error"):
-                        print(f"[watch] maintenance: {started['error']}")
+                with _watch_step("maintenance"):
+                    if _sched_on("maintenance") and time.time() - last_maint >= (_sched_min("maintenance") or 1440) * 60:
+                        last_maint = time.time()
+                        started = jobs.start("maintenance-run", "scheduled DB maintenance + repair", {})
+                        if started.get("error"):
+                            print(f"[watch] maintenance: {started['error']}")
                 # Republish the configured static editions into the export folder — OFF by
                 # default; enabled (and given its cadence) from Settings ▸ Static exports.
                 # Writes the folder only: a scheduled run has no browser to hand a zip to.
-                if (_sched_on("static-bundle")
-                        and time.time() - last_static_bundle
-                        >= (_sched_min("static-bundle") or 10080) * 60):
-                    last_static_bundle = time.time()
-                    from .static_bundle import load_config as _bundle_config
-                    if _bundle_config(f.config).get("items"):
-                        started = jobs.start(
-                            "static-bundle", "scheduled static export to folder",
-                            {"zip": False, "refresh": True})
-                        if started.get("error"):
-                            print(f"[watch] static bundle: {started['error']}")
-                        else:
-                            print("[watch] static bundle: rebuilding the export folder")
+                with _watch_step("static-bundle"):
+                    if (_sched_on("static-bundle")
+                            and time.time() - last_static_bundle
+                            >= (_sched_min("static-bundle") or 10080) * 60):
+                        last_static_bundle = time.time()
+                        from .static_bundle import load_config as _bundle_config
+                        if _bundle_config(f.config).get("items"):
+                            started = jobs.start(
+                                "static-bundle", "scheduled static export to folder",
+                                {"zip": False, "refresh": True})
+                            if started.get("error"):
+                                print(f"[watch] static bundle: {started['error']}")
+                            else:
+                                print("[watch] static bundle: rebuilding the export folder")
                 # Weekly reverse sweep of Cellar's finite sector-0 catalogue. This is more
                 # efficient than walking every base act and asking whether it happens to
                 # have consolidations; held rows deduplicate before any Formex download.
-                if (_sched_on("eu-consolidations")
-                        and time.time() - last_eu_consolidations
-                        >= (_sched_min("eu-consolidations") or 10080) * 60):
-                    last_eu_consolidations = time.time()
-                    started = jobs.start(
-                        "harvest-source",
-                        "scheduled EU consolidation sweep (CELLAR sector-0)",
-                        {
-                            "source": "eu-legislation",
-                            "backfill": True,
-                            "max_pages": None,
-                            "options": {"consolidations_only": "true"},
-                            "force_full": True,
-                            "resume_unfinished": True,
-                        },
-                    )
-                    if started.get("error"):
-                        print(f"[watch] eu-consolidations: {started['error']}")
+                with _watch_step("eu-consolidations"):
+                    if (_sched_on("eu-consolidations")
+                            and time.time() - last_eu_consolidations
+                            >= (_sched_min("eu-consolidations") or 10080) * 60):
+                        last_eu_consolidations = time.time()
+                        started = jobs.start(
+                            "harvest-source",
+                            "scheduled EU consolidation sweep (CELLAR sector-0)",
+                            {
+                                "source": "eu-legislation",
+                                "backfill": True,
+                                "max_pages": None,
+                                "options": {"consolidations_only": "true"},
+                                "force_full": True,
+                                "resume_unfinished": True,
+                            },
+                        )
+                        if started.get("error"):
+                            print(f"[watch] eu-consolidations: {started['error']}")
                 # Daily pending C/T docket: CN/TN OJ application notices remain visible
                 # (and carry a Pending: title) until the same CELLAR dossier supplies a
                 # full English CJ/CO/TJ/TO decision. The adapter rechecks resolved dossier
                 # members so a late English translation retires the notice automatically.
-                if (_sched_on("eu-pending-cases")
-                        and time.time() - last_eu_pending_cases
-                        >= (_sched_min("eu-pending-cases") or 1440) * 60):
-                    # Retire from what is HELD before harvesting more. The feed can only
-                    # retire a notice on a pass that re-enumerates its decision, so a
-                    # judgment harvested by the ordinary CJEU watch never reached its
-                    # notice; this local sweep closes that gap in both harvest orders.
-                    try:
-                        swept = f.retire_resolved_pending_notices()
-                        if swept.get("retired"):
-                            print(f"[watch] eu-pending-cases: retired "
-                                  f"{swept['retired']} resolved notice(s)")
-                    except Exception as exc:  # noqa: BLE001 — never kill the tick
-                        print(f"[watch] eu-pending-cases: retirement sweep failed: {exc}")
-                    # …then the joins, which same-number pairing cannot see at all: a
-                    # judgment in joined cases carries only the LEAD case's CELEX, so the
-                    # member cases' notices stay "Pending:" for ever unless CELLAR is
-                    # asked who was joined into whom.
-                    try:
-                        joined = f.retire_joined_pending_notices()
-                        if joined.get("retired"):
-                            print(f"[watch] eu-pending-cases: retired "
-                                  f"{joined['retired']} joined-case notice(s)")
-                    except Exception as exc:  # noqa: BLE001 — never kill the tick
-                        print(f"[watch] eu-pending-cases: joined-case sweep failed: {exc}")
-                    started = jobs.start(
-                        "harvest-source", "EU pending C/T cases (CELLAR)",
-                        {
-                            "source": "eu-cellar",
-                            "backfill": False,
-                            "max_pages": None,
-                            "options": {"pending_cases": True},
-                            "watermark_key": "eu-pending-cases",
-                            "resume_unfinished": True,
-                        },
-                    )
-                    if started.get("error"):
-                        print(f"[watch] eu-pending-cases: {started['error']}")
-                    elif started.get("already_running"):
-                        print("[watch] eu-pending-cases: matching harvest still running; retrying next tick")
-                    elif started.get("paused"):
-                        print("[watch] eu-pending-cases: scheduler paused; retrying next tick")
-                    else:
-                        last_eu_pending_cases = time.time()
-                        print(f"[watch] eu-pending-cases: started {started['job_id']}")
+                with _watch_step("eu-pending-cases"):
+                    if (_sched_on("eu-pending-cases")
+                            and time.time() - last_eu_pending_cases
+                            >= (_sched_min("eu-pending-cases") or 1440) * 60):
+                        # Retire from what is HELD before harvesting more. The feed can only
+                        # retire a notice on a pass that re-enumerates its decision, so a
+                        # judgment harvested by the ordinary CJEU watch never reached its
+                        # notice; this local sweep closes that gap in both harvest orders.
+                        try:
+                            swept = f.retire_resolved_pending_notices()
+                            if swept.get("retired"):
+                                print(f"[watch] eu-pending-cases: retired "
+                                      f"{swept['retired']} resolved notice(s)")
+                        except Exception as exc:  # noqa: BLE001 — never kill the tick
+                            print(f"[watch] eu-pending-cases: retirement sweep failed: {exc}")
+                        # …then the joins, which same-number pairing cannot see at all: a
+                        # judgment in joined cases carries only the LEAD case's CELEX, so the
+                        # member cases' notices stay "Pending:" for ever unless CELLAR is
+                        # asked who was joined into whom.
+                        try:
+                            joined = f.retire_joined_pending_notices()
+                            if joined.get("retired"):
+                                print(f"[watch] eu-pending-cases: retired "
+                                      f"{joined['retired']} joined-case notice(s)")
+                        except Exception as exc:  # noqa: BLE001 — never kill the tick
+                            print(f"[watch] eu-pending-cases: joined-case sweep failed: {exc}")
+                        started = jobs.start(
+                            "harvest-source", "EU pending C/T cases (CELLAR)",
+                            {
+                                "source": "eu-cellar",
+                                "backfill": False,
+                                "max_pages": None,
+                                "options": {"pending_cases": True},
+                                "watermark_key": "eu-pending-cases",
+                                "resume_unfinished": True,
+                            },
+                        )
+                        if started.get("error"):
+                            print(f"[watch] eu-pending-cases: {started['error']}")
+                        elif started.get("already_running"):
+                            print("[watch] eu-pending-cases: matching harvest still running; retrying next tick")
+                        elif started.get("paused"):
+                            print("[watch] eu-pending-cases: scheduler paused; retrying next tick")
+                        else:
+                            last_eu_pending_cases = time.time()
+                            print(f"[watch] eu-pending-cases: started {started['job_id']}")
                 # EU legislative-change enrichment — harvest act-to-act CDM relations so old
                 # directives learn they were repealed/recast. Off by default; enable via toggles.
-                if _sched_on("eu-legislation-enrich") and time.time() - last_eu_enrich >= (_sched_min("eu-legislation-enrich") or 1440) * 60:
-                    last_eu_enrich = time.time()
-                    started = jobs.start("enrich-eu-legislation", "EU legislation enrich (CELLAR)",
-                                         {"limit": int(os.environ.get("RAGLEX_EU_ENRICH_BATCH") or 300)})
-                    if started.get("error"):
-                        print(f"[watch] eu-enrich: {started['error']}")
+                with _watch_step("eu-legislation-enrich"):
+                    if _sched_on("eu-legislation-enrich") and time.time() - last_eu_enrich >= (_sched_min("eu-legislation-enrich") or 1440) * 60:
+                        last_eu_enrich = time.time()
+                        started = jobs.start("enrich-eu-legislation", "EU legislation enrich (CELLAR)",
+                                             {"limit": int(os.environ.get("RAGLEX_EU_ENRICH_BATCH") or 300)})
+                        if started.get("error"):
+                            print(f"[watch] eu-enrich: {started['error']}")
                 # CJEU case names + subject tags from the EUR-Lex webservice. Off by default:
                 # it needs credentials, and without them it is a no-op. As a JOB, not an
                 # inline call — it makes one external call per 50 cases and used to block
                 # whatever triggered it until the whole batch came back.
-                if _sched_on("eu-case-names") and time.time() - last_eu_case_names >= (_sched_min("eu-case-names") or 1440) * 60:
-                    last_eu_case_names = time.time()
-                    started = jobs.start("backfill-eu-case-names", "EU case names + subjects (EUR-Lex)",
-                                         {"limit": int(os.environ.get("RAGLEX_EU_TITLE_BATCH") or 500)})
-                    if started.get("error"):
-                        print(f"[watch] eu-case-names: {started['error']}")
+                with _watch_step("eu-case-names"):
+                    if _sched_on("eu-case-names") and time.time() - last_eu_case_names >= (_sched_min("eu-case-names") or 1440) * 60:
+                        last_eu_case_names = time.time()
+                        started = jobs.start("backfill-eu-case-names", "EU case names + subjects (EUR-Lex)",
+                                             {"limit": int(os.environ.get("RAGLEX_EU_TITLE_BATCH") or 500)})
+                        if started.get("error"):
+                            print(f"[watch] eu-case-names: {started['error']}")
                 # Weekly: top up the statute gazetteer from legislation.gov.uk, so acts
                 # passed after the vendored lists were cut still confirm by name.
-                if _sched_on("gazetteer") and time.time() - last_gazetteer >= (_sched_min("gazetteer") or 10080) * 60:
-                    last_gazetteer = time.time()
-                    gz = f.refresh_statute_gazetteer()
-                    if gz.get("added"):
-                        print(f"[watch] statute gazetteer: +{gz['added']} new act(s)")
+                with _watch_step("gazetteer"):
+                    if _sched_on("gazetteer") and time.time() - last_gazetteer >= (_sched_min("gazetteer") or 10080) * 60:
+                        last_gazetteer = time.time()
+                        gz = f.refresh_statute_gazetteer()
+                        if gz.get("added"):
+                            print(f"[watch] statute gazetteer: +{gz['added']} new act(s)")
                 # Push the alerts a solo operator can't get by watching a dashboard —
                 # to RAGLEX_ALERT_WEBHOOK if set, otherwise the log. Deduped by (code,
                 # subject) so a standing condition isn't re-pushed every check.
-                if _sched_on("alerts") and time.time() - last_alerts >= (_sched_min("alerts") or 360) * 60:
-                    last_alerts = time.time()
-                    interactive.throttle_for_interactive()
-                    for alert in f.push_alerts(seen=pushed_alerts):
-                        print(f"[watch] ALERT {alert['code']} {alert['subject']}: {alert['message']}")
+                with _watch_step("alerts"):
+                    if _sched_on("alerts") and time.time() - last_alerts >= (_sched_min("alerts") or 360) * 60:
+                        last_alerts = time.time()
+                        interactive.throttle_for_interactive()
+                        for alert in f.push_alerts(seen=pushed_alerts):
+                            print(f"[watch] ALERT {alert['code']} {alert['subject']}: {alert['message']}")
             except Exception as exc:  # noqa: BLE001 — a scheduler must not die on one error
                 print(f"[watch] tick error: {exc}")
             time.sleep(args.interval)
