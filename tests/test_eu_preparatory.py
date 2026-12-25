@@ -42,7 +42,9 @@ def test_notice_title_declares_single_directive_as_orphan_article_home(monkeypat
     from raglex.adapters import eu_legislation
     monkeypatch.setattr(eu_legislation.EULegislationAdapter, "fetch", base_fetch)
     rec = EUPreparatoryAdapter(celex="52021XC1229(05)").fetch(
-        Stub(stable_id="52021XC1229(05)", hints={})
+        # The notice title under test comes from base_fetch. Avoid a live
+        # SPARQL lookup for unrelated metadata before the mocked fetch.
+        Stub(stable_id="52021XC1229(05)", hints={"related_to": []})
     )
     assert rec.extra["citation_default_instrument"] == {
         "id": "32005L0029", "kind": "directive"
