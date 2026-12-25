@@ -307,7 +307,7 @@ def build_server(config: Config | None = None) -> MCPServer:
                     year_from: Optional[int] = None,
                     passages: int = 3, offset: Annotated[int, Field(ge=0)] = 0,
                     year_to: Optional[int] = None,
-                    background: bool = False) -> Annotated[CallToolResult, SearchTextReply]:
+                    background: bool = False, within: Optional[str] = None) -> Annotated[CallToolResult, SearchTextReply]:
         """Search the FULL TEXT of the corpus — where something is said, rather than
         which document it is.
 
@@ -333,7 +333,9 @@ def build_server(config: Config | None = None) -> MCPServer:
         corpus not holding it. Use year_to for an inclusive upper year and follow
         next_offset with the same filters to page through matches. Large complete
         sets offer a shortlist and a result_set_id for search_text_refine, so
-        the agent can narrow the same matches without another text search. On clients without
+        the agent can narrow the same matches without another text search. To test a NEW
+        text query against those same documents, pass within=result_set_id. This uses
+        the original set, including matches beyond the first page. On clients without
         native Tasks, use background=True and poll search_result for slow searches."""
         split = lambda v: [x for x in (v or "").split(",") if x]  # noqa: E731
         args = dict(query=query, limit=max(1, min(limit, 50)), exact=exact,
@@ -341,6 +343,8 @@ def build_server(config: Config | None = None) -> MCPServer:
                     doc_type=split(doc_type) or None, court=split(court) or None,
                     year_from=year_from, year_to=year_to, offset=offset,
                     passages=max(0, min(passages, 10)), result_owner=_caller())
+        if within is not None:
+            args["within"] = within
         pending = search_tasks.start_search("search_text", args, background=background)
         if pending is not None:
             return pending

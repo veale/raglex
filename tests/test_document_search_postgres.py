@@ -845,6 +845,20 @@ def test_mcp_snapshot_uses_verified_evidence_and_survives_ranking_timeout(indexe
     assert page['items'][0]['id'] == 'b'
     assert page['items'][0]['passages'][0]['text'] == 'The right to privacy'
 
+    handle = page['result_set_id']
+    def within(query, owner='reader', **filters):
+        return facade.freetext_for_agent(query, within=handle, result_owner=owner, **filters)
+
+    assert 'expired' in within('holding', owner='other')['error']
+    # 'outside' contains exactly the same body as b but was never in this set.
+    nested = within('"unrelated holding"')
+    assert nested['total'] == 1 and nested['items'][0]['id'] == 'b'
+    assert within('discussed')['items'][0]['id'] == 'a'  # beyond the original first page
+    assert within('holding', court=['UKSC'])['total'] == 0
+    cat.conn.execute("UPDATE documents SET search_excluded=1 WHERE stable_id='b'")
+    assert 'changed' in within('discussed', court=['UKSC'])['error']
+    cat.conn.execute("UPDATE documents SET search_excluded=0 WHERE stable_id='b'")
+
     monkeypatch.setattr(search_documents, 'search', lambda *args, **kwargs: pytest.fail(
         'Refining a snapshot must not rerun the text search.'))
     result = facade.refine_text_result_set(

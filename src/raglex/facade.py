@@ -16855,7 +16855,8 @@ class Facade:
                         year_from: int | None = None,
                         with_network: bool = True, year_to: int | None = None,
                         timeout_ms: int = 15_000, cancel_check=None, agent_snapshot=False,
-                        page_only: bool = False, tag: str | None = None) -> dict:
+                        page_only: bool = False, tag: str | None = None,
+                        within_rows: list[dict] | None = None) -> dict:
         """Free-text search over the gated scope, with literal quotation support."""
         import difflib
         import time
@@ -16960,6 +16961,8 @@ class Facade:
                 if self.court_label(code).casefold() in wanted_courts:
                     tokens.add(code.casefold())
             filters["court"] = sorted(tokens)
+        if within_rows is not None:
+            filters["_within"] = within_rows
         with self._open() as (cat, _rs, ts):
             res = fts.search(cat, ts, query, filters=filters, exact=exact,
                              limit=limit, offset=offset, timeout_ms=timeout_ms,
@@ -17348,7 +17351,7 @@ class Facade:
                            year_from: int | None = None,
                            passages: int = 3, offset: int = 0, year_to: int | None = None,
                            timeout_ms: int = 15_000, on_progress=None, cancel_check=None,
-                           result_owner: str | None = None) -> dict:
+                           result_owner: str | None = None, within: str | None = None) -> dict:
         """Free-text search shaped for an agent rather than a browser.
 
         The web response carries compact metadata for every match — up to four
@@ -17360,8 +17363,17 @@ class Facade:
         Passages are the part worth spending tokens on. A judgment that uses the
         phrase eight times is a different answer from one that mentions it once, and
         an agent cannot see that from a single snippet."""
+        scope = {}
+        if within is not None:
+            from .fulltext import result_sets
+
+            with self._open() as (cat, _rs, _ts):
+                parent = result_sets.load(cat, result_owner, within) if result_owner is not None else None
+            if parent is None:
+                return {"query": query, "error": "Unknown or expired result set. Run search_text for a fresh set."}
+            scope["within_rows"] = parent["rows"]
         res = self.freetext_search(
-            query, exact=exact, limit=limit, sources=sources, doc_type=doc_type,
+            query, exact=exact, limit=limit, sources=sources, doc_type=doc_type, **scope,
             court=court, jurisdictions=jurisdictions, year_from=year_from,
             year_to=year_to, offset=offset, timeout_ms=timeout_ms, cancel_check=cancel_check,
             **({"agent_snapshot": True} if result_owner is not None else {}))

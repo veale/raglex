@@ -311,6 +311,32 @@ def _small_court_scope(cat, filters, timeout_ms):
     return rows if len(rows) <= _COURT_SCOPE_LIMIT else None
 
 
+def _snapshot_scope(cat, filters, timeout_ms):
+    """Validate the entire parent before narrowing by any additional filters.
+
+    The repeatable-read transaction covers both this check and the per-ID
+    candidate reads. A withdrawn or replaced member invalidates the search,
+    even if it would have fallen outside the new filters.
+    """
+    from ..storage.catalogue import _apply_filters, FtsQueryError
+
+    parent = filters["_within"]
+    eligible, params = _apply_filters("TRUE", [], filters)
+    rows = cat._fts_query(
+        f"SELECT d.stable_id, d.payload_hash, x.body_hash, ({eligible}) AS eligible "
+        "FROM unnest(?::text[]) AS prior(id) "
+        "JOIN documents d ON d.stable_id=prior.id "
+        "JOIN doc_search_index x ON x.doc_id=prior.id AND x.payload_hash=d.payload_hash "
+        "WHERE x.version=? AND d.search_excluded=0 AND d.has_text=1",
+        params+[[r["id"] for r in parent], VERSION], timeout_ms=timeout_ms)
+    hashes = {r["stable_id"]: (r["payload_hash"], r["body_hash"]) for r in rows}
+    if any(not r.get("evidence") or hashes.get(r["id"]) != (r["payload_hash"], r["evidence"][0])
+           for r in parent):
+        raise FtsQueryError("The original results changed or lack verified index evidence. "
+                            "Run search_text for a fresh set.")
+    return [r for r in rows if r["eligible"]]
+
+
 def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000):
     """Compile a safe candidate superset, with independent term evidence columns.
 
@@ -318,7 +344,11 @@ def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000
     complement. The document evaluator establishes exact truth before subtraction.
     """
     from ..storage.catalogue import _apply_filters, FtsQueryError
-    readiness(cat, filters, timeout_ms=timeout_ms)
+    if "_within" in (filters or {}):
+        scope = _snapshot_scope(cat, filters, timeout_ms)
+    else:
+        readiness(cat, filters, timeout_ms=timeout_ms)
+        scope = _small_court_scope(cat, filters, timeout_ms)
     projection_params = []
     params = []
     requires_text = needs_text(parsed.node)
@@ -410,7 +440,6 @@ def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000
     predicate = (' WHERE x.version=? '
                  'AND CASE WHEN x.payload_hash=d.payload_hash THEN TRUE ELSE FALSE END '
                  'AND ('+predicate+')')
-    scope = _small_court_scope(cat, filters, timeout_ms)
     if scope is None:
         sql = (selection+' FROM doc_search_index x JOIN documents d ON d.stable_id=x.doc_id '
                +predicate+' AND d.has_text=1')

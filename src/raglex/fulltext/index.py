@@ -369,11 +369,14 @@ def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = Tr
     if getattr(cat, 'backend', None) == 'postgres':
         from .search_documents import search as document_search
         from .storage import scope_ready
-        if scope_ready(cat, filters):
+        if "_within" in (filters or {}) or scope_ready(cat, filters):
             result = document_search(cat, ts, query, filters=filters, exact=exact,
                                      limit=limit, offset=offset, timeout_ms=timeout_ms,
                                      seconds=max(25, timeout_ms / 1000), cancel_check=cancel_check,
                                      capture_matches=capture_matches)
+            # A fallback through a source scan cannot enforce snapshot membership.
+            if "_within" in (filters or {}):
+                return result
             if (result.timed_out or "awaiting refresh" in (result.error or "")
                     or "verification budget" in (result.error or "")):
                 parsed = parse(query, exact=exact)
@@ -385,6 +388,8 @@ def search(cat, ts, query: str, *, filters: dict | None = None, exact: bool = Tr
                     if scanned is not None:
                         return scanned
             return result
+    if "_within" in (filters or {}):
+        return SearchResult(error="Searching within a result set requires the PostgreSQL document index.")
     t0 = time.perf_counter()
     parsed = parse(query, exact=exact)
     if getattr(cat, 'backend', None) == 'postgres' and cancel_check and not parsed.notes:
