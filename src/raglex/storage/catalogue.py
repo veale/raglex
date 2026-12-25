@@ -7058,12 +7058,11 @@ class Catalogue:
             """
             params: list[object] = [query, query, provider, model, model_version]
             sql, params = _apply_filters(sql, params, filters)
-            sql += " ORDER BY rank DESC, f.doc_id, f.part, f.char_start, f.heading LIMIT ?"
+            sql += " ORDER BY rank DESC, e.doc_id, e.chunk_id LIMIT ?"
             params.append(limit)
-            try:
-                rows = self.conn.execute(sql, params).fetchall()
-            except Exception:
-                return []
+            # plainto_tsquery treats input as text. A SQL failure is not an
+            # empty lexical result and must not silently disable half of RRF.
+            rows = self.conn.execute(sql, params).fetchall()
             return [(r["doc_id"], r["chunk_id"], r["rank"]) for r in rows]
 
         family = _family_key(provider, model, model_version)
