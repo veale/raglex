@@ -435,7 +435,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
             is_enabled as _sched_on,
         )
         last_hygiene = 0.0
-        last_analyze = 0.0
+        analyze_label = "daily planner statistics"
+        last_analyze = _last_started_epoch(f, "maintenance-run", label=analyze_label)
         last_maint = time.time()  # don't fire the maintenance pass at boot; wait a cadence
         last_static_bundle = time.time()  # nor republish the export folder on every restart
         # Same durable read as the pending docket below, for the opposite failure: seeded
@@ -712,16 +713,17 @@ def cmd_watch(args: argparse.Namespace) -> int:
                             >= (_sched_min("authority") or 10080) * 60):
                         last_authority = time.time()
                         jobs.start("rebuild-authority", "authority (PageRank) rebuild", {})
-                # Daily: refresh planner statistics so the query planner tracks the growing
-                # corpus. Cheap and online; stale stats are a classic cause of a box that
-                # "used to be fast" — the planner picks a seq scan it wouldn't on fresh stats.
-                if _sched_on("analyze") and time.time() - last_analyze >= (_sched_min("analyze") or 1440) * 60:
-                    last_analyze = time.time()
-                    try:
-                        f.db_maintenance(analyze=True, vacuum=False)
-                        print("[watch] db: planner statistics refreshed (ANALYZE)")
-                    except Exception as exc:  # noqa: BLE001
-                        print(f"[watch] db ANALYZE error: {exc}")
+                # The whole-database ANALYZE can take minutes. Running it
+                # inline at every boot blocked the scheduler and repeatedly
+                # hit the request timeout while readers were using the disk.
+                with _watch_step("analyze"):
+                    if (_sched_on("analyze") and _sched_window("analyze")
+                            and time.time() - last_analyze >= (_sched_min("analyze") or 1380) * 60):
+                        started = jobs.start("maintenance-run", analyze_label, {"steps": ["analyze"]})
+                        if started.get("job_id"):
+                            last_analyze = time.time()
+                        elif started.get("error"):
+                            print(f"[watch] analyze: {started['error']}")
                 # Serial DB maintenance + safe repair pass — OFF by default; enable via the
                 # schedule toggles. One job, one task at a time (never over-parallelises).
                 with _watch_step("maintenance"):

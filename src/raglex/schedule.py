@@ -64,7 +64,8 @@ TASKS: tuple[TaskSpec, ...] = (
     TaskSpec("counts", True, 10080, "citation-count roll-up (the snowball aggregate)",
              default_hour=4),
     TaskSpec("authority", True, 10080, "PageRank authority rebuild", default_hour=4),
-    TaskSpec("analyze", True, 1440, "refresh Postgres planner statistics (ANALYZE)"),
+    TaskSpec("analyze", True, 1380, "refresh Postgres planner statistics (ANALYZE)",
+             default_hour=2),
     # OFF: the scheduled weekly passes above are enough. On, every corpus-growing job
     # also triggers the count + PageRank roll-ups (debounced) — fresher ranking, at the
     # cost of repeated whole-graph walks while harvesting.

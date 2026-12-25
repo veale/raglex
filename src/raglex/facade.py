@@ -7882,12 +7882,17 @@ class Facade:
                 cat.conn.execute("ANALYZE documents")
         return {"indexes": built, "complete": True}
 
-    def db_maintenance(self, *, analyze: bool = True, vacuum: bool = False) -> dict:
+    def db_maintenance(self, *, analyze: bool = True, vacuum: bool = False,
+                       background: bool = False) -> dict:
         """Run ANALYZE (refresh planner stats — the cheap big lever after a corpus grows) and
         optionally VACUUM ANALYZE (reclaim dead-tuple bloat; online, no exclusive lock)."""
         with self._open() as (cat, _rs, _ts):
-            out = cat.db_analyze(vacuum=vacuum) if (analyze or vacuum) else {"skipped": True}
-        return out
+            if not (analyze or vacuum):
+                return {"skipped": True}
+            if background:
+                with cat._maintenance_timeout():
+                    return cat.db_analyze(vacuum=vacuum)
+            return cat.db_analyze(vacuum=vacuum)
 
     # -- scheduled-task toggles (per-task on/off + cadence) ----------------
     def list_scheduled_tasks(self) -> dict:

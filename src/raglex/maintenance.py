@@ -92,7 +92,7 @@ def _run_step(facade, step: str, params: dict, on_progress: Callable, cancel_che
                              limit=params.get("rescan_limit"),
                              on_progress=inner, cancel_check=cancel_check)
     if kind == "analyze":
-        return facade.db_maintenance(analyze=True, vacuum=bool(params.get("vacuum")))
+        return facade.db_maintenance(analyze=True, vacuum=bool(params.get("vacuum")), background=True)
     if kind == "vacuum":
         return facade.db_maintenance(analyze=True, vacuum=True)
     if kind == "retire-notices":
@@ -116,11 +116,15 @@ def run_maintenance(facade, params: dict, on_progress: Callable, cancel_check: C
     for i, step in enumerate(steps):
         if cancel_check and cancel_check():
             return {"cancelled": True, "completed": i, "total": total, "results": results}
-        on_progress(stage="maintenance", step=step, done=i, total=total,
+        on_progress(stage="maintenance", step=step, item=step, done=i, total=total,
                     _checkpoint={"steps": steps, "done": i})
         try:
             r = _run_step(facade, step, params or {}, on_progress, cancel_check)
         except Exception as exc:  # noqa: BLE001 — one bad step must not abort the whole pass
+            if len(steps) == 1:
+                # A scheduled singleton has no later step to preserve. Its
+                # job must show an error if the only requested step failed.
+                raise
             log.exception("maintenance step %s failed", step)
             r = {"error": str(exc)}
         results.append({"step": step, "result": r})

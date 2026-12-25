@@ -8002,8 +8002,9 @@ class Catalogue:
             # Preserve the durable clocks across a busy day of watches.
             "AND job_id NOT IN (SELECT job_id FROM (SELECT job_id, ROW_NUMBER() OVER "
             "(PARTITION BY kind ORDER BY started_at DESC, job_id DESC) AS position FROM jobs "
-            "WHERE kind IN ('build-document-search','rebuild-authority','rebuild-citation-counts',"
-            "'resolve-sweep','queue-fulltext') AND status NOT IN ('running','queued')) recent "
+            "WHERE (kind IN ('build-document-search','rebuild-authority','rebuild-citation-counts',"
+            "'resolve-sweep','queue-fulltext') OR (kind='maintenance-run' AND label='daily planner statistics')) "
+            "AND status NOT IN ('running','queued')) recent "
             "WHERE position=1)",
             (keep,),
         )

@@ -45,6 +45,7 @@ def test_heavy_rollups_default_to_the_quiet_hours(facade):
     whatever time of day the previous run happened to land on."""
     from datetime import datetime, timezone
 
+    assert schedule.at_hour("analyze") == 2
     assert schedule.at_hour("authority") == 4
     assert schedule.at_hour("counts") == 4
     assert schedule.at_hour("watches") is None                 # unpinned tasks: any hour
@@ -140,3 +141,15 @@ def test_one_scheduler_step_can_fail_without_skipping_the_next(caplog):
         calls.append("effects")
     assert calls == ["effects"]
     assert "title backfill failed" in caplog.text
+
+
+def test_analyze_job_runs_only_requested_step_and_propagates_failure(facade, monkeypatch):
+    events = []
+    def blocked(**kwargs):
+        assert kwargs == {"analyze": True, "vacuum": False, "background": True}
+        raise TimeoutError("analyze cancelled")
+    monkeypatch.setattr(facade, "db_maintenance", blocked)
+    with pytest.raises(TimeoutError, match="analyze cancelled"):
+        run_maintenance(facade, {"steps": ["analyze"]}, lambda **event: events.append(event),
+                        lambda: False)
+    assert events[-1]["step"] == "analyze"
