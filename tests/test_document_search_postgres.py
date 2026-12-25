@@ -1005,3 +1005,36 @@ def test_prefetched_bodies_keep_hash_checks_and_cancel_early(indexed, monkeypatc
     monkeypatch.setattr(ts, 'get', lambda *args, **kw: 'stale text')
     result = search(cat, ts, '"exact match"')
     assert 'projection changed' in result.error and not result.matched
+
+
+def test_title_edit_republishes_both_heading_indexes_atomically(indexed, monkeypatch):
+    from raglex.fulltext import storage
+
+    cat, ts, add = indexed
+    add('ECLI-1', 'Unchanged body.', headings=[('ECLI-1', 0), ('An independent label', 4)])
+    cat.update_document_fields('ECLI-1', {'title': 'Commission against Sample'}, curate=False)
+    assert ids(cat, ts, '"Commission against Sample"') == {'ECLI-1'}
+    assert ids(cat, ts, '"An independent label"') == {'ECLI-1'}
+    assert ids(cat, ts, '"ECLI-1"') == set()
+    assert ids(cat, ts, 'unchanged') == {'ECLI-1'}
+    assert cat.conn.execute("SELECT label FROM doc_headings WHERE doc_id='ECLI-1' "
+                            "AND heading_no=0").fetchone()['label'] == 'Commission against Sample'
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('heading publication failed')
+    monkeypatch.setattr(storage, 'headings_changed', fail)
+    with pytest.raises(RuntimeError, match='heading publication'):
+        cat.update_document_fields('ECLI-1', {'title': 'Newer title'}, curate=False)
+    assert cat.conn.execute("SELECT title FROM documents WHERE stable_id='ECLI-1'").fetchone()[
+        'title'] == 'Commission against Sample'
+    assert ids(cat, ts, '"Commission against Sample"') == {'ECLI-1'}
+
+
+def test_title_edit_cannot_recertify_a_stale_body(indexed):
+    cat, ts, add = indexed
+    add('previous', 'Old text', headings=[('Structural label', 0)])
+    cat.update_document_fields('previous', {'title': 'New title'}, curate=False)
+    assert ids(cat, ts, '"Structural label"') == {'previous'}
+    cat.conn.execute("UPDATE doc_search_index SET version=0 WHERE doc_id='previous'")
+    cat.update_document_fields('previous', {'title': 'Other title'}, curate=False)
+    assert 'awaiting refresh' in search(cat, ts, 'text').error

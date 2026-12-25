@@ -274,3 +274,20 @@ failure as an empty list. To exercise both PostgreSQL test paths, supply
   misclassifications. Repairing existing links requires a scoped audit and
   re-extraction with provenance, especially for conflicting report pages and
   numbered EDPB decisions. The search changes leave the historical graph intact.
+
+### Editing a searchable title
+
+After the source/date index unblocked EU title enrichment, the first successful
+pass changed 11 titles. The invalidation trigger marked each document stale.
+Global queries then failed their readiness check until those projections were
+republished. All 11 were verified against the held text and segment labels
+and refreshed. The article bodies and citation links were unchanged.
+
+Use `Catalogue.update_document_fields` for title corrections. It locks the
+document and its existing search row in publication order. When the body is
+current it replaces the title in both heading indexes in the same transaction.
+A failed heading write rolls back the title change. An already-stale body
+stays stale. Direct SQL edits still trigger invalidation and require explicit
+reconciliation. Check `doc_search_index` for rows whose version differs from the
+current format when a previously working global search starts reporting that
+a payload needs refresh.

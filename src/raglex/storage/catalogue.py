@@ -16,7 +16,7 @@ import json
 import math
 import re
 import sqlite3
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -3357,10 +3357,36 @@ class Catalogue:
             return False
         cols = ", ".join(f"{k} = ?" for k in sets)
         tail = ", added_by = 'user'" if curate else ""
-        self.conn.execute(
-            f"UPDATE documents SET {cols}{tail} WHERE stable_id = ?",
-            (*sets.values(), stable_id),
-        )
+        refresh = "title" in sets and getattr(self, "_document_search_schema", False)
+        with self.conn.transaction() if refresh else nullcontext():
+            headings = None
+            if refresh:
+                from ..fulltext.document import VERSION
+
+                # The title trigger invalidates the whole search row. Take the
+                # document and index locks in publication order and remember
+                # whether the body was current BEFORE that trigger fires.
+                doc = self.conn.execute(
+                    "SELECT title,payload_hash FROM documents WHERE stable_id=? FOR UPDATE",
+                    [stable_id]).fetchone()
+                if doc and doc["title"] != sets["title"]:
+                    index = self.conn.execute(
+                        "SELECT headings_json FROM doc_search_index WHERE doc_id=? "
+                        "AND version=? AND payload_hash=? AND body_hash<>'' FOR UPDATE",
+                        [stable_id, VERSION, doc["payload_hash"]]).fetchone()
+                    if index:
+                        headings = json.loads(index["headings_json"])
+                        # The builder puts the title at offset zero. Some older
+                        # rows start directly with a structural label. Retain it.
+                        if headings and headings[0] == [doc["title"] or stable_id, 0]:
+                            headings.pop(0)
+                        headings.insert(0, (sets["title"] or stable_id, 0))
+            self.conn.execute(
+                f"UPDATE documents SET {cols}{tail} WHERE stable_id = ?",
+                (*sets.values(), stable_id),
+            )
+            if headings is not None:
+                self._put_doc_headings(stable_id, headings, commit=False, title_only=True)
         if commit:
             self.conn.commit()
         return True
@@ -5840,8 +5866,13 @@ class Catalogue:
 
     def _put_doc_headings(
         self, doc_id: str, headings: list[tuple[str, int]], *, commit: bool = True,
+        title_only: bool = False,
     ) -> int:
-        """Replace only a document's structural-label index, preserving body FTS."""
+        """Replace structural labels, preserving body FTS.
+
+        Only the locked metadata update may carry certification from
+        immediately before its own title change.
+        """
         certify = False
         if getattr(self, '_document_search_schema', False):
             from ..fulltext.document import VERSION
@@ -5849,7 +5880,7 @@ class Catalogue:
             # concurrent reparse must not be overwritten from pending to ready.
             state = self.conn.execute('SELECT version FROM doc_search_index WHERE doc_id=? FOR UPDATE',
                                       [doc_id]).fetchone()
-            certify = bool(state and state['version'] == VERSION)
+            certify = bool(state and (title_only or state['version'] == VERSION))
         self.conn.execute("DELETE FROM doc_headings WHERE doc_id = ?", (doc_id,))
         rows: list[tuple[object, ...]] = []
         for heading_no, (label, char_start) in enumerate(headings):
