@@ -182,12 +182,15 @@ overlap per search. Other Boolean trees, relaxed terms and proximity still
 use the document evaluator. A multi-page MCP result hydrates only the page
 chosen from its verified snapshot.
 
-The same four-phrase query through the connected MCP client took 7.1 seconds
-after the final service restart and 2.7 seconds on repeat. Both returned the
-same 368 matches with relevance ranking. During a separate first request for
-`"Kelderluik"`, positional ranking exceeded its budget while all 364 matches
-were available. Always inspect both `match_complete` and `ranking_status`.
-These samples do not establish a percentile or cold-cache guarantee.
+The same four-phrase query through the connected MCP client took about
+7.1 seconds on the first call after each of two service restarts and
+2.7 to 4.2 seconds on repeat. Each returned 368 matches. One first call
+fell back to citation order when positional ranking exceeded its budget.
+Both repeats ranked by relevance. During a separate first request for
+`"Kelderluik"`, positional ranking also exceeded its budget while all 364
+matches were available. Always inspect both `match_complete` and
+`ranking_status`. These samples do not establish a percentile or cold-cache
+guarantee.
 
 ### Operational checks
 
@@ -243,7 +246,8 @@ its eligible rows. It is built concurrently outside API startup.
 
 On 25 December the online job completed and the planner used this index for
 the 500-row EU listing. With 231 shared-buffer hits and 234 blocks read,
-PostgreSQL reported 22.7 ms of execution time. This measures the listing only.
+PostgreSQL reported 22.7 ms of execution time using
+`documents_search_source_date_idx`. This measures the listing only.
 The scheduler now runs the whole-database planner refresh as a separate
 maintenance job at 02:00 UTC by default. The previous inline `ANALYZE` hit the
 three-minute request timeout after a restart. The background job has the
@@ -255,3 +259,18 @@ previously ordered by fields from an unrelated table alias and hid the SQL
 failure as an empty list. To exercise both PostgreSQL test paths, supply
 `RAGLEX_TEST_POSTGRES_DSN` for disposable schemas and `RAGLEX_TEST_PG_URL` for a
 **separate disposable database**. The latter suite drops and recreates tables.
+
+### Follow-up measurements
+
+- Record separate durations for queueing, candidate SQL, file verification,
+  ranking and page rendering alongside candidate count, text volume and
+  ranking fallback. Keep raw legal queries and document content out of
+  operational metrics. Compare medians and the 95th percentile by query type
+  before changing timeout budgets.
+- Check the next scheduled merge, planner refresh and authority rebuild for
+  completion and peak disk use. A successful lookup cannot establish that
+  these longer maintenance runs have completed.
+- Treat historical data corrections separately. New grammars prevent new
+  misclassifications. Repairing existing links requires a scoped audit and
+  re-extraction with provenance, especially for conflicting report pages and
+  numbered EDPB decisions. The search changes leave the historical graph intact.
