@@ -50,8 +50,8 @@ def _cors_origins() -> list[str]:
 
 def create_app(config: Config | None = None) -> FastAPI:
     facade = Facade(config or Config.from_env())
-    facade.warm_caches()  # pre-compute heavy dashboard aggregates so first load is instant
-    facade.start_daily_refresh()  # nightly 01:00 UK full recompute + re-warm of those caches
+    facade.warm_caches()
+    facade.start_daily_refresh()
     # Everything RagLex logs about itself at WARNING+ also lands in the review queue, beside
     # user feedback and refinement flags, deduplicated by fingerprint (§8, ops/errorlog).
     from ..ops.errorlog import install as _install_errorlog

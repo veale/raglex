@@ -54,7 +54,9 @@ def test_edpb_series_and_consultations_are_distinct(f):
     put(f, "edpb", "final", "Binding Decision 1/2023 on a dispute")
     assert f._resolve_held_id("EDPB Binding Decision 1/2023")[0] == "final"
     assert f._resolve_held_id("EDPB Urgent Binding Decision 1/2023")[0] == "urgent"
-    assert not f.lookup(citation="DMA.100055", autofetch=False)["held"]
+    miss = f.lookup(citation="DMA.100055", autofetch=False)
+    assert not miss["held"] and not miss["external_links"]
+    assert miss["jurisdiction"] == "European Union"
 
 
 def test_statute_beats_article_alias(f):

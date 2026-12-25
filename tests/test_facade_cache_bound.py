@@ -35,8 +35,7 @@ def test_a_query_key_family_cannot_grow_without_bound(facade, monkeypatch):
 
 def test_eviction_is_by_last_read_not_last_write(facade, monkeypatch):
     """A dashboard key read on every page load must outlive an agent's one-off drill.
-    Ordering by write would evict exactly the entries warm_caches() paid a ~16s cold
-    scan each to build, because they are written once at startup and never again."""
+    Ordering by write would evict a dashboard entry even if it was just used."""
     monkeypatch.setattr(Facade, "_CACHE_MAX_ENTRIES", 4)
     facade._cached("corpus-shape", 300, lambda: {"warm": True})       # written FIRST
     for n in range(3):
@@ -53,10 +52,8 @@ def test_eviction_is_by_last_read_not_last_write(facade, monkeypatch):
     assert "citing:doc-0" not in facade._cache and "citing:doc-1" not in facade._cache
 
 
-def test_the_ceiling_leaves_room_for_the_startup_warm_set(facade):
-    """warm_caches() writes one drill slice per jurisdiction × 5 kind toggles × 2 sorts.
-    A ceiling near that number would have the query traffic after a restart evicting the
-    warm set faster than it was built."""
+def test_the_ceiling_leaves_room_for_the_drill_slices(facade):
+    """Allow for one drill slice per jurisdiction × 5 kind toggles × 2 sorts."""
     from raglex.adapters.registry import JURISDICTION_LABELS
 
     warm_set = len(JURISDICTION_LABELS) * 5 * 2
@@ -78,3 +75,27 @@ def test_an_evicted_key_is_recomputed_not_served_empty(facade, monkeypatch):
     assert "citing:a" not in facade._cache
     assert facade._cached("citing:a", 300, _compute)["rows"] == [1, 2, 3]
     assert len(calls) == 2
+
+
+def test_startup_warms_only_the_dashboard_rollup(facade, monkeypatch):
+    calls = []
+    for name in ("corpus_shape", "coverage", "stats", "corpus_map", "_drill_uncached"):
+        monkeypatch.setattr(facade, name, lambda *a, name=name, **kw: calls.append(name))
+    facade.warm_caches()
+    assert calls == ["corpus_shape"]
+
+
+def test_two_dashboard_views_share_one_count_until_invalidation(facade, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    calls = []
+    def compute(cat):
+        calls.append(1)
+        return SimpleNamespace(to_dict=lambda: {"total": len(calls)})
+    monkeypatch.setattr("raglex.facade.corpus_stats", compute)
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda _: facade._dashboard_stats(), range(2)))
+    assert results == [{"total": 1}, {"total": 1}]
+    facade._invalidate_caches()
+    assert facade._dashboard_stats() == {"total": 2}

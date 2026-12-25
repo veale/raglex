@@ -859,6 +859,8 @@ def _candidate_jurisdiction(candidate: str | None) -> str:
     names → "uk"."""
     if not candidate:
         return "uk"
+    if candidate.lower().startswith(("eu:commission:", "edpb:", "a29wp/")):
+        return "eu"
     if candidate.lower().startswith("uscode/"):
         return "us"
     from .citations.austrian import ris_source
@@ -1431,6 +1433,7 @@ class Facade:
         # swapped on a box already swapping.
         self._cache: dict[str, tuple[float, dict]] = {}
         self._cache_lock = _threading.Lock()
+        self._stats_lock = _threading.Lock()
         self._refreshing: set[str] = set()
         # Per-document view cache (the citator panel: cited-by counts + PageRank-ranked
         # incoming edges). Assembling it for a mega-authority (Data Protection Act 2018 has
@@ -1445,13 +1448,8 @@ class Facade:
         self._doc_cache: dict[str, tuple[float, dict]] = {}
         self._doc_cache_lock = _threading.Lock()
 
-    #: LRU ceiling on _cache. Sized off what warm_caches() puts there — one drill slice
-    #: per jurisdiction × 5 kind toggles × 2 sorts, ~240 entries for 24 jurisdictions,
-    #: plus the aggregates — so the per-query traffic that follows a restart cannot evict
-    #: the warm set (each of those costs a ~16s cold scan to rebuild). It bounds ENTRIES,
-    #: not bytes: sizing an entry means serialising it, which would put an O(payload) cost
-    #: on the path that exists to be instant. Crude, but it is a ceiling where there was
-    #: none. Raise it only alongside a measurement of what the process actually holds.
+    #: Keep room for the dashboard and the per-jurisdiction drill slices
+    #: alongside individual citation pages. This bounds entries, not bytes.
     _CACHE_MAX_ENTRIES = 1200
 
     def _remember(self, key: str, value: dict, when: float) -> None:
@@ -1526,7 +1524,7 @@ class Facade:
     # Aggregates dropped the instant the citation graph changes (harvest/resolve/edit), so
     # their "remaining" counts don't serve a pre-op snapshot. Explore's per-slice drill lists
     # and the shape table are DELIBERATELY excluded: they're expensive to recompute (a cold
-    # slice is a ~16s scan) and only warmed at startup, so wiping them on every op left the
+    # slice is a ~16s scan), so wiping them on every op left the
     # homepage recomputing a slice on each click after any background job. Their 1h TTL +
     # stale-while-revalidate keeps them fresh enough (top-authority lists barely move per
     # harvest), and they refresh in the background on next access rather than blocking a click.
@@ -1549,50 +1547,16 @@ class Facade:
             self._doc_cache.clear()
 
     def warm_caches(self) -> None:
-        """Pre-compute the heavy dashboard aggregates in the background (called on app
-        startup) so the first page load after a restart is instant, not a cold scan."""
-        import threading
-        import time as _t
+        """Warm only the roll-up used by Explore, overview and jurisdictions.
 
-        def _warm():
-            # NOTE: unresolved is deliberately NOT warmed here — at limit=5000 it runs ~5000
-            # citing sub-queries, and forcing that on every startup stampedes an IO-bound DB.
-            # It warms on first access (non-blocking placeholder) and in the nightly refresh.
-            for fn in (self.coverage, self.stats, self.corpus_map):
-                try:
-                    fn()
-                except Exception:  # noqa: BLE001
-                    pass
-            # Explore: the shape table, then every jurisdiction's default drill
-            # slices (all-time, authority sort, each kind toggle) — sequential, so
-            # a restart doesn't stampede the pool; each also warms PG's buffers,
-            # which is most of a cold drill's cost (16s cold vs 0.3s warm).
-            try:
-                shape = self._corpus_shape_uncached()
-                self._remember("corpus-shape", shape, _t.time())
-                # Warm each jurisdiction's default drill slices — every kind toggle
-                # (all / cases / legislation / guidance / admin decisions) AND both of the
-                # sorts the explore panel lands on first (most authoritative, most cited) — so
-                # switching kind OR sort is instant, not a cold 16s scan. Sequential, so a
-                # restart doesn't stampede the pool; each also warms PG's buffers.
-                for row in shape.get("jurisdictions", []):
-                    for kind in (None, "cases", "legislation", "guidance", "administrative"):
-                        for sort in ("authority", "cited"):
-                            key = self._drill_key(row["jurisdiction"], None, kind, None, sort, 25)
-                            if key not in self._cache:
-                                self._remember(key, self._drill_uncached(
-                                    row["jurisdiction"], kind=kind, sort=sort), _t.time())
-            except Exception:  # noqa: BLE001 — warming is best-effort
-                pass
-        threading.Thread(target=_warm, daemon=True).start()
+        The other views already populate on demand. Calling their non-blocking
+        endpoints here started two simultaneous whole-graph counts, a taxonomy
+        scan and hundreds of speculative drill queries on every API restart.
+        """
+        self.corpus_shape()
 
     def start_daily_refresh(self, *, hour_uk: int = 1) -> None:
-        """Once a day at ~01:00 UK time (low traffic), fully recompute + re-warm every heavy
-        dashboard aggregate — the Explore per-jurisdiction slices, corpus shape, stats,
-        coverage AND the unresolved queue — so the first visitor of the day gets fresh,
-        already-warm caches instead of triggering a cold/stale recompute. Runs in the API
-        process (where the in-memory cache lives), on a daemon thread, independent of the
-        pausable job scheduler."""
+        """Refresh the homepage. Other panels retain their stale-while-revalidate TTLs."""
         import threading
         import time as _t
         from datetime import datetime, timedelta
@@ -1612,17 +1576,7 @@ class Facade:
             while True:
                 _t.sleep(_sleep_secs())
                 try:
-                    # drop EVERYTHING (incl. the non-volatile drill/shape) then re-warm from
-                    # scratch, so the day starts on freshly-computed figures. This is the one
-                    # place the heavy unresolved queue is pre-warmed (1am is quiet enough to
-                    # absorb its ~5000 citing sub-queries).
-                    with self._cache_lock:
-                        self._cache.clear()
                     self.warm_caches()
-                    try:
-                        self.unresolved_references_cached()
-                    except Exception:  # noqa: BLE001
-                        pass
                 except Exception:  # noqa: BLE001
                     log.warning("daily cache refresh failed", exc_info=True)
 
@@ -5223,6 +5177,11 @@ class Facade:
                 )
             return answer
         # 3b. not held → external links (the agent reads / scrapes it itself)
+        if cand and cand.startswith(("eu:commission:", "edpb:", "a29wp/")):
+            return {"citation": raw, "candidate": cand, "held": False,
+                    "form": form, "routable": False, "jurisdiction": "European Union",
+                    "autofetch_attempted": False, "external_links": [],
+                    "note": "No confirmed publication for this number. Try a title or stable ID."}
         links = self.reference_links(ref=cand or raw, raw=raw)
         bucket = _candidate_jurisdiction(cand) if cand else None
         from .adapters.registry import JURISDICTION_LABELS
@@ -5657,10 +5616,7 @@ class Facade:
         """The corpus shape, computed synchronously if the warmed cache is still cold — so
         the (infrequent) overview/jurisdictions tools never hand an agent an empty
         placeholder just because the background warm hasn't finished."""
-        shape = self.corpus_shape()
-        if not shape.get("jurisdictions") and shape.get("_warming"):
-            shape = self._corpus_shape_uncached()
-        return shape
+        return self._cached("corpus-shape", 600, self._corpus_shape_uncached)
 
     def jurisdictions(self) -> list[dict]:
         """The selectable jurisdictions for search/retrieval, each with its held-document
@@ -7301,6 +7257,19 @@ class Facade:
         self._invalidate_caches()
         return out
 
+    def _dashboard_stats(self):
+        """Share one graph count when the stats and coverage tabs load together."""
+        import time
+
+        with self._stats_lock:
+            hit = self._cache.get("stats:shared")
+            if hit is not None and time.time() - hit[0] < 90:
+                return hit[1]
+            with self._open() as (cat, _rs, _ts):
+                stats = corpus_stats(cat).to_dict()
+            self._remember("stats:shared", stats, time.time())
+            return stats
+
     def stats(self) -> dict:
         # Stale-while-revalidate + placeholder so the endpoint NEVER blocks the UI. The
         # doc-count breakdowns are roll-up-derived (cheap), but resolution_stats/tag_counts
@@ -7308,10 +7277,7 @@ class Facade:
         # (a reparse) that can run tens of seconds, and the old no-placeholder 30s cache
         # re-blocked on every cold/stale hit, hanging the homepage. Now a cold call returns a
         # {_warming} placeholder and computes in the background; a longer TTL stops it churning.
-        def _compute():
-            with self._open() as (cat, _rs, _ts):
-                return corpus_stats(cat).to_dict()
-        return self._cached("stats", 600, _compute, sync_wait=2.5, placeholder={
+        return self._cached("stats", 600, self._dashboard_stats, sync_wait=2.5, placeholder={
             "total": None, "by_doc_type": {}, "by_source": {}, "by_upstream_status": {},
             "by_tag": {}, "resolution": {}})
 
@@ -7976,8 +7942,8 @@ class Facade:
             "routable_references": None, "frontier": [], "hanging_sample": []})
 
     def _coverage_uncached(self) -> dict:
+        base = self._dashboard_stats()
         with self._open() as (cat, _rs, _ts):
-            base = corpus_stats(cat).to_dict()
             sources = [dict(r) for r in cat.source_date_ranges()]
         # snowball + unresolved open their own connections (separate methods)
         frontier = self._citation_frontier(limit=10)
