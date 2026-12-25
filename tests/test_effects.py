@@ -114,3 +114,32 @@ def test_due_effects_refresh_returns_only_past_due(catalogue):
     catalogue.conn.commit()
     due = catalogue.due_effects_refresh(limit=10)
     assert [r["stable_id"] for r in due] == ["uksi/2004/3391"]
+
+
+def test_refresh_moves_past_items_the_repull_never_records(tmp_path, monkeypatch):
+    """A queued ``eur/…`` id is stored as ``european/…``, so its own row was never
+    rescheduled: it stayed the oldest due item and was re-pulled on every tick."""
+    from raglex import pipeline
+    from raglex.adapters import registry
+    from raglex.config import Config
+    from raglex.facade import Facade
+
+    facade = Facade(Config(
+        data_dir=tmp_path, catalogue_path=tmp_path / "c.sqlite", raw_dir=tmp_path / "raw",
+        text_dir=tmp_path / "text", settings_path=tmp_path / "s.json",
+        embed_provider="local-hashing", embed_model=None))
+    with facade._open() as (cat, _rs, _ts):
+        cat.mark_effects_due("eur/2019/980", [])
+
+    class _RecordsNothing:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def run(self, adapter, **kwargs):
+            pass
+
+    monkeypatch.setattr(registry, "get_adapter", lambda *args, **kwargs: None)
+    monkeypatch.setattr(pipeline, "Pipeline", _RecordsNothing)
+
+    assert facade.refresh_effects()["deferred"] == 1
+    assert facade.refresh_effects()["due"] == 0

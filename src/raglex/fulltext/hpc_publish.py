@@ -4,10 +4,12 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
+import threading
 import time
 
 from .build_documents import _ELIGIBLE
@@ -17,6 +19,8 @@ from ..core.text import fix_cp1252_c1, scrub_surrogates
 from ..storage.textstore import TextStore, segment_digest
 
 _INPUT_COLUMNS = "doc_id,payload_hash,title,body_hash,segment_hash,headings"
+log = logging.getLogger(__name__)
+
 _PUBLISH_COLUMNS = _COLUMNS.removesuffix(",indexed_at")
 _UPDATE = ",".join(f"{column}=EXCLUDED.{column}" for column in _COLUMNS.split(",")[1:])
 
@@ -173,8 +177,39 @@ def _clean_body_keys(db):
         return cursor.fetchone()[0]
 
 
-def merge_phrase_index(facade, on_progress, cancel_check):
-    """Drain the existing GIN pending list without rebuilding document keys."""
+#: a key no word pair hashes to, so a scan for it reads the pending list and returns nothing
+_ABSENT_KEY = -(2 ** 63)
+_WARM_EVERY_SECONDS = 30
+_WARM_OPTIONS = ("-c application_name=raglex-pending-warm -c statement_timeout=170000 "
+                 "-c enable_seqscan=off -c max_parallel_workers_per_gather=0")
+
+
+def _keep_pending_cached(dsn, stop):
+    """Re-read the word-pair index's pending list while it is being merged.
+
+    Every phrase search reads the whole list, and the merge's own random reads push it
+    out of cache: on 2026-12-25 one lookup in it took 101 s from disk and 0.4 s cached,
+    so searches ran into their statement timeout for as long as the merge lasted."""
+    import psycopg
+
+    try:
+        with psycopg.connect(dsn, autocommit=True, options=_WARM_OPTIONS) as db:
+            while not stop.is_set():
+                try:
+                    db.execute("SELECT count(*) FROM doc_search_index "
+                               "WHERE body_keys @> %s::bigint[]", [[_ABSENT_KEY]])
+                except psycopg.errors.QueryCanceled:
+                    pass  # a cold read can outlast the timeout; what it read stays cached
+                stop.wait(_WARM_EVERY_SECONDS)
+    except psycopg.Error:
+        log.warning("could not keep the phrase index pending list cached", exc_info=True)
+
+
+def merge_phrase_index(facade, on_progress, cancel_check, *, analyze_min_pages=0):
+    """Drain the existing GIN pending list without rebuilding document keys.
+
+    Planner statistics barely move on a small merge and analysing the key arrays reads
+    hundreds of megabytes, so callers that merge often set ``analyze_min_pages``."""
     from ..storage._postgres import is_postgres_dsn
 
     dsn = str(facade.config.catalogue_path)
@@ -190,9 +225,10 @@ def merge_phrase_index(facade, on_progress, cancel_check):
                         options="-c application_name=raglex-phrase-index-merge -c statement_timeout=0") as db,
         ThreadPoolExecutor(max_workers=1) as worker,
     ):
-        def run(stage, operation):
+        def run(stage, operation, watch=None):
             _progress(on_progress, stage, "doc_search_body_keys_idx", 0, None)
             future = worker.submit(operation, db)
+            reported = time.monotonic()
             while True:
                 try:
                     return future.result(timeout=2)
@@ -201,16 +237,39 @@ def merge_phrase_index(facade, on_progress, cancel_check):
                         return future.result()
                     if cancel_check():
                         db.cancel()
+                    elif watch and time.monotonic() - reported >= 10:
+                        reported = time.monotonic()
+                        watch(stage)
                 except psycopg.errors.QueryCanceled:
                     if not cancel_check():
                         raise
                     return None
 
-        pages = run("merging pending document phrase keys", _clean_body_keys)
+        from .upkeep import pending_pages_on
+
+        with psycopg.connect(dsn, autocommit=True) as observer:
+            waiting = pending_pages_on(observer)
+
+            def report(stage):
+                left = pending_pages_on(observer)
+                if waiting and left is not None:
+                    _progress(on_progress, stage, f"{left * 8 // 1024:,} MB left to merge",
+                              max(0, waiting - left), waiting)
+
+            stop = threading.Event()
+            warmer = threading.Thread(target=_keep_pending_cached, args=(dsn, stop), daemon=True)
+            warmer.start()
+            try:
+                pages = run("merging pending document phrase keys", _clean_body_keys, report)
+            finally:
+                stop.set()
+                warmer.join(timeout=5)  # a scan still in flight ends on its own
         if pages is None:
             return result
         result["gin_pages_cleaned"] = pages
-        if not cancel_check():
+        if pages < analyze_min_pages:
+            result["complete"] = True
+        elif not cancel_check():
             stats = run("analyzing document phrase keys",
                         lambda conn: conn.execute("ANALYZE doc_search_index (body_keys)"))
             if stats is not None:

@@ -35,11 +35,13 @@ def string_hash(raw: str) -> str:
 @dataclass(slots=True)
 class ResolveStats:
     resolved: int = 0
-    still_pending: int = 0
+    still_pending: int | None = 0    # None: not counted
     notes: list[str] = field(default_factory=list)
+    cursor: int = 0                  # last relation id a batched run has covered
 
     def summary(self) -> str:
-        return f"[resolve] resolved={self.resolved} still_pending={self.still_pending}"
+        pending = "" if self.still_pending is None else f" still_pending={self.still_pending}"
+        return f"[resolve] resolved={self.resolved}{pending}"
 
 
 class Resolver:
@@ -70,7 +72,7 @@ class Resolver:
             return None, None
         return self.catalogue.find_document_id(cand.value), cand
 
-    def run(self) -> ResolveStats:
+    def run(self, *, count_pending: bool = True) -> ResolveStats:
         """Resolve every pending edge once. Safe to re-run after each ingest (§5b):
         re-running is how citations to newly-harvested targets become live edges.
 
@@ -78,12 +80,15 @@ class Resolver:
         partial indexes — the candidate ladder already ran, once, at extraction time."""
         stats = ResolveStats()
         stats.resolved = self.catalogue.resolve_pending()
-        stats.still_pending = self.catalogue.count_pending_relations()
+        # a full count of the pending edges, so skipped where nothing reads it
+        stats.still_pending = self.catalogue.count_pending_relations() if count_pending else None
         log.info(stats.summary())
         return stats
 
     def run_batched(self, *, batch_size: int = 50000, on_progress=None,
-                    cancel_check=None, after_id: int = 0) -> ResolveStats:
+                    cancel_check=None, after_id: int = 0,
+                    max_batches: int | None = None,
+                    count_pending: bool = True) -> ResolveStats:
         """Resolve a snapshot of the graph in bounded, cancellable set-based ranges.
 
         Intended for bulk imports. Progress is a relation-id cursor rather than a
@@ -93,7 +98,11 @@ class Resolver:
         stats = ResolveStats()
         through_id = self.catalogue.max_relation_id()
         cursor = max(0, int(after_id))
+        batches = 0
         while cursor < through_id:
+            if max_batches is not None and batches >= max_batches:
+                break
+            batches += 1
             if cancel_check and cancel_check():
                 stats.notes.append("cancelled")
                 break
@@ -117,8 +126,15 @@ class Resolver:
                         "through_id": through_id,
                     },
                 )
-        if not (cancel_check and cancel_check()):
-            stats.still_pending = self.catalogue.count_pending_relations()
+        stats.cursor = cursor
+        stats.still_pending = None
+        if count_pending and not (cancel_check and cancel_check()):
+            try:
+                stats.still_pending = self.catalogue.count_pending_relations()
+            except Exception:  # noqa: BLE001 - the edges are already committed
+                # A full count of millions of pending edges can hit the statement
+                # timeout; it must not turn a finished resolve into a failed job.
+                log.warning("resolve: could not count pending edges", exc_info=True)
         log.info(stats.summary())
         return stats
 

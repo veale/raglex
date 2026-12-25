@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 
 from .document import VERSION, literal_keys, needs_text, phrase_keys, term_key, terms
 from .query import And, Near, Not, Or, Phrase, Term
+
+log = logging.getLogger(__name__)
 
 _COURT_SCOPE_LIMIT = 2_048
 
@@ -67,10 +70,33 @@ def install(cat):
         cat.conn.execute("SELECT set_config('lock_timeout',?,false)", [previous])
 
 
+def _defer_phrase_merges(cat):
+    """Stop writers merging the word-pair index's pending list themselves.
+
+    At the 4 MB default every ordinary insert attempted a merge it could not finish
+    inside its statement timeout, so it was killed, its document's upsert rolled back,
+    and the list grew instead (2 GB by 2026-12-25). :mod:`raglex.fulltext.upkeep` merges
+    it in the background."""
+    if cat.conn.execute(
+            "SELECT 1 FROM pg_class WHERE oid='doc_search_body_keys_idx'::regclass "
+            "AND position('gin_pending_list_limit' in array_to_string(reloptions, ','))>0"
+    ).fetchone():
+        return
+    cat.conn.execute("SET lock_timeout='5s'")
+    try:
+        cat.conn.execute('ALTER INDEX doc_search_body_keys_idx '
+                         'SET (gin_pending_list_limit=2147483647)')
+    except Exception:  # noqa: BLE001 — a busy index is retried at the next start
+        log.warning('could not defer phrase-index merges yet', exc_info=True)
+    finally:
+        cat.conn.execute('RESET lock_timeout')
+
+
 def _install(cat):
     # Installed once per process/schema by Catalogue, not per search. A payload
     # rewrite must become visibly pending in the same transaction as the rewrite.
     cat.conn.executescript(DDL)
+    _defer_phrase_merges(cat)
     if not cat.conn.execute("SELECT 1 FROM pg_attribute WHERE attrelid='doc_search_index'::regclass "
                             "AND attname='body_hash' AND NOT attisdropped").fetchone():
         cat.conn.execute("SET lock_timeout='5s'")

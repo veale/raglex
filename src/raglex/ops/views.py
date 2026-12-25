@@ -37,8 +37,11 @@ class SourceHealth:
 
 def source_dashboard(catalogue: Catalogue) -> list[SourceHealth]:
     out: list[SourceHealth] = []
+    counts = catalogue.source_doc_counts()
+    llm = catalogue.llm_extracted_counts()
     for row in catalogue.all_sources():
         key = row["key"]
+        total = counts.get(key, 0)
         out.append(
             SourceHealth(
                 key=key,
@@ -46,8 +49,8 @@ def source_dashboard(catalogue: Catalogue) -> list[SourceHealth]:
                 watermark=row["watermark"],
                 consecutive_failures=row["consecutive_failures"],
                 last_yield_at=row["last_yield_at"],
-                documents=catalogue.source_doc_count(key),
-                llm_extracted_ratio=catalogue.llm_extracted_ratio(key),
+                documents=total,
+                llm_extracted_ratio=llm.get(key, 0) / total if total else 0.0,
                 requires_js=bool(row["requires_js"]),
                 requires_proxy=bool(row["requires_proxy"]),
             )

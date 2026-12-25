@@ -34,7 +34,18 @@ class TaskSpec:
 # The recurring tasks the scheduler runs. ``default_minutes=None`` = runs every scheduler
 # tick when enabled (the fast, self-throttling drains); a number = a minimum interval.
 TASKS: tuple[TaskSpec, ...] = (
+    TaskSpec("search-upkeep", True, None,
+             "merge pending search-index entries before they slow every search"),
     TaskSpec("watches", True, None, "run due saved keyword watches"),
+    # The scheduler resolves new citations every few minutes; older ones that have since
+    # gained a target are linked here. 23h, not 24h, so the start time cannot drift out
+    # of its hour.
+    TaskSpec("resolve-sweep", True, 1380,
+             "link every pending citation that can now be resolved, in small batches",
+             default_hour=5),
+    # Its counts scan the whole corpus; the conditions it reports are days old, so checking
+    # every tick spent more disk than the harvesting it watched.
+    TaskSpec("alerts", True, 360, "check standing conditions and push new alerts"),
     TaskSpec("danish-acquisition", False, None,
              "Danish full acquisition until verified; 01:00–06:00 Europe/Copenhagen"),
     TaskSpec("nightly-harvest", True, None, "02:00 full drain of the routable worklist"),

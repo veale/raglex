@@ -665,6 +665,15 @@ _SQLITE_JSON_INDEXES = (
 # runs only on Postgres. As with the date index above: on the big live table build these
 # CONCURRENTLY by hand first and this plain CREATE no-ops; on a fresh/dev DB it builds inline.
 _PG_TRGM_INDEXES = (
+    # Small partial indexes matching one maintenance query each. Without them the
+    # scheduler's ticks scanned 7.8M documents and 9.5M aliases over and over, evicting
+    # the pages that search needs. Build CONCURRENTLY by hand on a large live table.
+    "CREATE INDEX IF NOT EXISTS documents_versioned_id_idx ON documents (stable_id) "
+    "WHERE has_text = 1 AND stable_id LIKE '%@%'",
+    "CREATE INDEX IF NOT EXISTS citation_aliases_named_idx ON citation_aliases (alias) "
+    "WHERE source LIKE 'named%'",
+    "CREATE INDEX IF NOT EXISTS documents_llm_extracted_idx ON documents (source) "
+    "WHERE extracted_via = 'llm'",
     "CREATE INDEX IF NOT EXISTS documents_title_trgm ON documents USING gin (lower(title) gin_trgm_ops)",
     "CREATE INDEX IF NOT EXISTS documents_stable_id_trgm ON documents USING gin (lower(stable_id) gin_trgm_ops)",
     "CREATE INDEX IF NOT EXISTS documents_ecli_trgm ON documents USING gin (lower(ecli) gin_trgm_ops)",
@@ -779,6 +788,20 @@ def _iso_days_ago(days: int) -> str:
     against. ISO-8601 strings sort lexicographically, so ``created_at >= cutoff`` works
     as a plain string comparison on both backends."""
     return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+
+
+#: a btree entry over about 2,700 bytes is refused
+_INDEXED_TEXT_BYTES = 2000
+
+
+def _indexable(value: str | None) -> str | None:
+    """``value`` cut to what the citation-edge btree indexes can hold.
+
+    Refusing one edge rolls back the whole document's upsert, so it is never stored. An
+    Austrian application note used as a citation string did that 2,061 times."""
+    if value is None or len(value) * 4 <= _INDEXED_TEXT_BYTES:
+        return value
+    return value.encode("utf-8", "replace")[:_INDEXED_TEXT_BYTES].decode("utf-8", "ignore")
 
 
 def _family_key(provider: str, model: str, model_version: str) -> str:
@@ -1742,7 +1765,8 @@ class Catalogue:
         from ..core.text import fold
 
         raw = rel.raw_citation_string
-        return normalise_candidate(rel.dst_id, raw), (fold(raw) if raw else None)
+        return (_indexable(normalise_candidate(rel.dst_id, raw)),
+                _indexable(fold(raw)) if raw else None)
 
     def _add_relation(self, src_id: str, rel: TypedRelation) -> None:
         candidate_id, raw_fold = self._edge_keys(rel)
@@ -1756,8 +1780,8 @@ class Catalogue:
             """,
             (
                 src_id,
-                rel.dst_id,
-                rel.raw_citation_string,
+                _indexable(rel.dst_id),
+                _indexable(rel.raw_citation_string),
                 candidate_id,
                 raw_fold,
                 str(rel.resolution_status),
@@ -1811,7 +1835,8 @@ class Catalogue:
                 "UPDATE relations SET dst_id = ?, candidate_id = ?, raw_fold = ?, "
                 "raw_citation_string = ?, resolution_status = ?, "
                 "note = COALESCE(?, note) WHERE relation_id = ?",
-                (rel.dst_id, candidate_id, raw_fold, rel.raw_citation_string,
+                (_indexable(rel.dst_id), candidate_id, raw_fold,
+                 _indexable(rel.raw_citation_string),
                  str(rel.resolution_status), note, relation_id),
             )
             self.conn.commit()
@@ -1898,7 +1923,8 @@ class Catalogue:
         for rel in rels:
             candidate_id, raw_fold = self._edge_keys(rel)
             rows.append((
-                src_id, rel.dst_id, rel.raw_citation_string, candidate_id, raw_fold,
+                src_id, _indexable(rel.dst_id), _indexable(rel.raw_citation_string),
+                candidate_id, raw_fold,
                 str(rel.resolution_status), str(rel.relationship_type),
                 str(rel.extracted_via), rel.src_anchor, rel.dst_anchor,
                 rel.context_start, rel.context_end,
@@ -2442,7 +2468,7 @@ class Catalogue:
             """,
             [
                 (
-                    src_id, r["raw"], r.get("entity_kind"), r.get("candidate_id"),
+                    src_id, r["raw"], r.get("entity_kind"), _indexable(r.get("candidate_id")),
                     r.get("pinpoint"), r.get("char_start"), r.get("char_end"),
                     r.get("method"), r.get("confidence"), now,
                 )
@@ -2666,6 +2692,40 @@ class Catalogue:
     def clear_effects_refresh(self, stable_id: str) -> None:
         self.conn.execute("DELETE FROM effects_refresh WHERE stable_id = ?", (stable_id,))
         self.conn.commit()
+
+    def defer_untouched_effects(
+        self, attempted: dict[str, str | None], *, base_days: int = 21,
+    ) -> int:
+        """Push back queued items that a re-pull tried but did not record against.
+
+        A re-pull normally reschedules its row as the record is stored. It does not when
+        the record lands under another identity (``eur/2019/980`` is stored as
+        ``european/regulation/2019/0980``), or when the fetch or store fails. Left alone
+        such a row stays the oldest due item: from July to December 2026 the same ten
+        were re-pulled on every tick while some 29,000 waited behind them.
+
+        ``attempted`` maps each id to the ``last_checked`` it had before the re-pull.
+        Returns how many rows were pushed back.
+        """
+        deferred = 0
+        for stable_id, last_checked in attempted.items():
+            row = self.conn.execute(
+                "SELECT checks, last_checked FROM effects_refresh WHERE stable_id = ?",
+                (stable_id,),
+            ).fetchone()
+            if row is None or row["last_checked"] != last_checked:
+                continue  # cleared, or rescheduled by the re-pull itself
+            checks = int(row["checks"]) + 1
+            nxt = (datetime.now(timezone.utc)
+                   + timedelta(days=self._effects_backoff_days(checks, base_days))).isoformat()
+            self.conn.execute(
+                "UPDATE effects_refresh SET checks = ?, last_checked = ?, next_check_at = ? "
+                "WHERE stable_id = ?",
+                (checks, _now(), nxt, stable_id),
+            )
+            deferred += 1
+        self.conn.commit()
+        return deferred
 
     def due_effects_refresh(self, *, limit: int = 20) -> list[sqlite3.Row]:
         """Items whose next re-check time has arrived (and which still have effects).
@@ -3645,6 +3705,40 @@ class Catalogue:
         ).fetchall()
         return [r["src_id"] for r in rows]
 
+    def _discriminating_targets(self, ids: list[str], max_citers: int) -> list[str]:
+        """Those of ``ids`` cited by few enough documents to say anything about similarity.
+
+        Read from the ``doc_authority`` roll-up, which already holds each document's
+        distinct-citer count. Counting them live meant reading every edge to the GDPR,
+        the TFEU and the Charter only to discard those targets, and one lookup of a DSA
+        article ran for more than five minutes. A target the roll-up does not cover yet
+        is probed with a bounded read.
+        """
+        degree: dict[str, int] = {}
+        for start in range(0, len(ids), 400):
+            chunk = ids[start:start + 400]
+            qs = ",".join("?" * len(chunk))
+            for r in self.conn.execute(
+                    f"SELECT doc_id, in_degree FROM doc_authority WHERE doc_id IN ({qs})",
+                    chunk).fetchall():
+                degree[r["doc_id"]] = r["in_degree"]
+        probe_rows = 4 * max_citers
+        keep = []
+        for target in ids:
+            citers = degree.get(target)
+            if citers is None:
+                probe = self.conn.execute(
+                    "SELECT COUNT(*) AS seen, COUNT(DISTINCT src_id) AS n FROM "
+                    "(SELECT src_id FROM relations WHERE dst_id = ? "
+                    "AND resolution_status = 'resolved' LIMIT ?) probe",
+                    (target, probe_rows)).fetchone()
+                if probe["seen"] >= probe_rows:
+                    continue
+                citers = probe["n"]
+            if citers <= max_citers:
+                keep.append(target)
+        return keep
+
     def coupled_with(self, doc_id: str, *, limit: int = 15,
                      max_target_citers: int = 1500) -> list[dict]:
         """Documents that rely on the same authorities as this one (bibliographic
@@ -3657,12 +3751,7 @@ class Catalogue:
             "AND extracted_via <> 'inferred'", (doc_id,)).fetchall()]
         if not outs:
             return []
-        qs = ",".join("?" * len(outs))
-        counts = self.conn.execute(
-            f"SELECT dst_id, COUNT(DISTINCT src_id) AS n FROM relations "
-            f"WHERE dst_id IN ({qs}) AND resolution_status = 'resolved' "
-            f"GROUP BY dst_id", outs).fetchall()
-        keep = [r["dst_id"] for r in counts if r["n"] <= max_target_citers][:100]
+        keep = self._discriminating_targets(outs, max_target_citers)[:100]
         if not keep:
             return []
         kqs = ",".join("?" * len(keep))
@@ -4012,8 +4101,11 @@ class Catalogue:
         # guess across genuinely independent EWHC/EWCA division number sequences.
         m = re.fullmatch(r"ukut/(?:aac|acc)/(\d{4})/(\d+)", candidate, re.IGNORECASE)
         if m:
+            # lower() matches the trigram index; a plain prefix LIKE cannot use the
+            # locale-collated primary key and scanned every document.
             rows = self.conn.execute(
-                "SELECT stable_id FROM documents WHERE stable_id LIKE ? OR stable_id LIKE ?",
+                "SELECT stable_id FROM documents "
+                "WHERE lower(stable_id) LIKE ? OR lower(stable_id) LIKE ?",
                 (f"ukut/aac/{m.group(1)}/%", f"ukut/acc/{m.group(1)}/%"),
             ).fetchall()
             wanted = int(m.group(2))
@@ -4703,7 +4795,8 @@ class Catalogue:
                         "UPDATE relations SET candidate_id = ?, raw_fold = ? "
                         "WHERE raw_citation_string = ? AND raw_fold IS NULL "
                         f"AND (dst_id = ? OR (dst_id IS NULL AND {null_clause}))",
-                        (normalise_candidate(dst, raw), fold(raw), raw, dst, dst),
+                        (_indexable(normalise_candidate(dst, raw)), _indexable(fold(raw)),
+                         raw, dst, dst),
                     )
                     done += 1
             if on_progress:
@@ -6385,9 +6478,11 @@ class Catalogue:
         """User-defined shorthand → document mappings (e.g. "UK GDPR" → its id). These
         are *rules*: the extractor links every occurrence of the phrase, so they
         propagate across the whole corpus on (re-)extraction."""
+        # A literal, not a parameter, so the planner can prove the partial index applies:
+        # as a scan of 9.5M aliases this cost about 80 seconds per extraction run.
         return self.conn.execute(
-            "SELECT alias, dst_id, source FROM citation_aliases WHERE source LIKE ? ORDER BY alias",
-            ("named%",),
+            "SELECT alias, dst_id, source FROM citation_aliases "
+            "WHERE source LIKE 'named%' ORDER BY alias"
         ).fetchall()
 
     def named_alias_map(self) -> dict:
@@ -7997,6 +8092,18 @@ class Catalogue:
         return self.conn.execute(
             "SELECT COUNT(*) AS n FROM documents WHERE source = ?", (source_key,)
         ).fetchone()["n"]
+
+    def source_doc_counts(self) -> dict[str, int]:
+        """Held documents per source, in ONE grouped pass. Dashboards asked source by
+        source, several hundred counts a time: 2.6 hours of queries a day."""
+        return {r["source"]: r["n"] for r in self.conn.execute(
+            "SELECT source, COUNT(*) AS n FROM documents GROUP BY source").fetchall()}
+
+    def llm_extracted_counts(self) -> dict[str, int]:
+        """LLM-extracted documents per source, answered by a small partial index."""
+        return {r["source"]: r["n"] for r in self.conn.execute(
+            "SELECT source, COUNT(*) AS n FROM documents WHERE extracted_via = 'llm' "
+            "GROUP BY source").fetchall()}
 
     def llm_extracted_ratio(self, source_key: str) -> float:
         """Share of a source's docs extracted via LLM — a format-drift early

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 
+from raglex.config import Config
 from raglex.core.models import (
     DocType,
     ExtractedVia,
@@ -10,6 +11,7 @@ from raglex.core.models import (
     ResolutionStatus,
     TypedRelation,
 )
+from raglex.facade import Facade
 from raglex.resolve import Resolver, string_hash
 from raglex.resolve.matchers import (
     match_caselaw_uri,
@@ -271,3 +273,46 @@ def test_run_for_documents_is_bounded_and_complete(catalogue):
     assert ("old/1", "new/1", "resolved") in rows
     assert ("new/1", "old/1", "resolved") in rows
     assert any(s == "old/2" and st == "pending" for s, _d, st in rows)
+
+
+def test_batched_resolver_stops_at_a_batch_limit_and_survives_a_failing_count(
+        catalogue, monkeypatch):
+    for year in range(2020, 2024):
+        _doc(catalogue, f"uksc/{year}/1")
+        _doc(catalogue, f"src-{year}", citing=f"[{year}] UKSC 1")
+
+    def timed_out():
+        raise RuntimeError("canceling statement due to statement timeout")
+
+    monkeypatch.setattr(catalogue, "count_pending_relations", timed_out)
+    first = Resolver(catalogue).run_batched(batch_size=2, max_batches=1)
+    assert (first.resolved, first.still_pending) == (2, None)
+    rest = Resolver(catalogue).run_batched(batch_size=2, after_id=first.cursor)
+    assert rest.resolved == 2
+    assert rest.cursor == catalogue.max_relation_id()
+
+
+def test_frequent_resolve_walks_new_edges_only_and_the_sweep_catches_the_rest(tmp_path):
+    """The scheduler must not re-join every pending edge every few minutes."""
+    facade = Facade(Config(
+        data_dir=tmp_path, catalogue_path=tmp_path / "c.sqlite", raw_dir=tmp_path / "raw",
+        text_dir=tmp_path / "text", settings_path=tmp_path / "s.json",
+        embed_provider="local-hashing", embed_model=None))
+    facade._RESOLVE_OVERLAP_IDS = 0
+    with facade._open() as (cat, _rs, _ts):
+        _doc(cat, "src-old", citing="[2020] UKSC 1")  # target not held yet
+        cursor = cat.max_relation_id()
+        _doc(cat, "uksc/2020/1")                       # it arrives later
+        _doc(cat, "uksc/2021/1")
+        _doc(cat, "src-new", citing="[2021] UKSC 1")
+
+    result = facade.resolve_new(after_id=cursor)
+
+    assert result["resolved"] == 1
+    with facade._open() as (cat, _rs, _ts):
+        assert result["cursor"] == cat.max_relation_id()
+        assert cat.relations_for("src-new")[0]["resolution_status"] == "resolved"
+        assert cat.relations_for("src-old")[0]["resolution_status"] == "pending"
+    assert facade.resolve_sweep()["resolved"] == 1
+    with facade._open() as (cat, _rs, _ts):
+        assert cat.relations_for("src-old")[0]["resolution_status"] == "resolved"

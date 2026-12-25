@@ -424,3 +424,59 @@ def test_corpus_shape_survives_every_doc_kind(tmp_path):
     assert shape["total"] == 3
     juris = {j["jurisdiction"]: j for j in shape["jurisdictions"]}
     assert juris["European Union"]["preparatory"] == 1
+
+
+def test_coupling_drops_ubiquitous_targets_by_the_rollup(catalogue):
+    """Counting a GDPR-scale target's citers live took minutes and timed lookup out."""
+    for src in ("X", "Y"):
+        _edge(catalogue, src, "rare")
+    for src in ("X", "Y", "Z"):
+        _edge(catalogue, src, "general")
+    catalogue.conn.execute(
+        "INSERT INTO doc_authority(doc_id,in_degree,rebuilt_at) VALUES "
+        "('general',5000,'2026-01-01'),('rare',2,'2026-01-01')")
+    assert catalogue.coupled_with("X") == [{"id": "Y", "n": 1, "of": 1}]
+
+
+def test_coupling_probes_targets_the_rollup_does_not_cover(catalogue):
+    for src in ("X", "Y"):
+        _edge(catalogue, src, "rare")
+    for src in ("X", "Y", "Z", "W"):
+        _edge(catalogue, src, "general")
+    assert catalogue.coupled_with("X", max_target_citers=2) == [{"id": "Y", "n": 1, "of": 1}]
+
+
+def test_lookup_does_not_wait_for_coupling_it_never_shows(tmp_path, monkeypatch):
+    from raglex.storage.catalogue import Catalogue
+
+    f = _facade(tmp_path)
+    with f._open() as (cat, _rs, ts):
+        _mini_graph_facade(cat, ts)
+
+    def coupling(*_args, **_kwargs):
+        raise AssertionError("lookup shows co-citation only")
+
+    monkeypatch.setattr(Catalogue, "coupled_with", coupling)
+    out = f.lookup(citation="A", autofetch=False)
+    assert [r["id"] for r in out["similar"]] == ["B"]
+
+
+def test_lookup_of_a_heavily_cited_authority_skips_the_citer_panel(tmp_path, monkeypatch):
+    """The panel reads every citing edge; for the GDPR that was 780,000 and timed out."""
+    from raglex.facade import Facade
+    from raglex.storage.catalogue import Catalogue
+
+    f = _facade(tmp_path)
+    with f._open() as (cat, _rs, ts):
+        _mini_graph_facade(cat, ts)
+        cat.rebuild_authority()
+    monkeypatch.setattr(Facade, "_HEAVILY_CITED", 2)
+
+    def panel(*_args, **_kwargs):
+        raise AssertionError("the citer panel reads every edge")
+
+    monkeypatch.setattr(Catalogue, "top_citing_edges", panel)
+    monkeypatch.setattr(Catalogue, "top_citors", panel)
+    out = f.lookup(citation="A", autofetch=False, similar=False)
+    assert out["cited_by_count"] == 3
+    assert out["cited_by"]["stats"] == {"documents": 3}

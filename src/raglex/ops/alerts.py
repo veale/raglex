@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Protocol, runtime_checkable
 
+from ..fulltext import upkeep
 from ..storage.catalogue import Catalogue
 from .views import pipeline_queues, source_dashboard
 
@@ -134,6 +135,14 @@ def check_alerts(catalogue: Catalogue, thresholds: AlertThresholds | None = None
                 f"{sh.key} is extracting {sh.llm_extracted_ratio:.0%} of docs via LLM "
                 f"(possible upstream format drift)",
             ))
+
+    pages = upkeep.pending_pages(catalogue)
+    if pages is not None and pages >= upkeep.ALERT_PAGES:
+        alerts.append(Alert(
+            "search_index_backlog", CRITICAL, "doc_search_body_keys_idx",
+            f"{pages * 8 // 1024:,} MB of search-index entries await merging and every phrase "
+            f"search reads all of them; is the merge-document-phrase-index job failing?",
+        ))
 
     queues = pipeline_queues(catalogue)
     for name, depth in queues.items():

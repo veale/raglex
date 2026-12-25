@@ -4776,17 +4776,24 @@ class Facade:
         self._invalidate_caches()
         return {"documents": n}
 
-    def related_documents(self, stable_id: str, *, limit: int = 12) -> dict:
+    def related_documents(self, stable_id: str, *, limit: int = 12,
+                          kinds: tuple[str, ...] = ("co_cited", "coupled")) -> dict:
         """"Related" via the citation network, not vectors (design §3b): documents
         most often cited *together with* this one (co-citation), and documents that
         rely on the same authorities (bibliographic coupling). Both are honest,
-        cheap graph statistics; each row is labelled with why it's related."""
+        cheap graph statistics; each row is labelled with why it's related.
+
+        ``kinds`` limits which are computed, so a caller that shows one does not wait
+        for the other."""
         def _compute():
             with self._open() as (cat, _rs, _ts):
-                doc = cat.get_document(stable_id)
-                ids = [stable_id] + ([doc["ecli"]] if doc and doc["ecli"] else [])
-                out = {"co_cited": cat.co_cited_with(ids, limit=limit),
-                       "coupled": cat.coupled_with(stable_id, limit=limit)}
+                out = {}
+                if "co_cited" in kinds:
+                    doc = cat.get_document(stable_id)
+                    ids = [stable_id] + ([doc["ecli"]] if doc and doc["ecli"] else [])
+                    out["co_cited"] = cat.co_cited_with(ids, limit=limit)
+                if "coupled" in kinds:
+                    out["coupled"] = cat.coupled_with(stable_id, limit=limit)
                 # enrich with titles/OSCOLA for display (bounded: 2×limit lookups)
                 for rows in out.values():
                     for r in rows:
@@ -4797,7 +4804,7 @@ class Facade:
                         r["date"] = str(d["decision_date"])[:10] if d and d["decision_date"] else None
                         r["oscola"] = _oscola_cite(d, _row_meta(d)) if d else None
                 return out
-        return self._cached(f"related:{stable_id}:{limit}", 300, _compute)
+        return self._cached(f"related:{stable_id}:{limit}:{'+'.join(kinds)}", 300, _compute)
 
     #: How many citing passages the cue scan reads. Bounded on purpose: this is a
     #: reconnaissance signal over the most authoritative citers, not a survey.
@@ -5241,11 +5248,27 @@ class Facade:
                 "outline_kind='article' (or 'recital', …) for one kind in full"),
         }
 
+    #: Above this many citing documents, lookup reports the roll-up's total instead of
+    #: assembling the citer panel. For the GDPR that panel read 780,000 edges and took over
+    #: two minutes on the live disk, and lookup showed one number from it.
+    _HEAVILY_CITED = 5_000
+
+    def _heavily_cited(self, held_id: str) -> int | None:
+        """The precomputed citer count of a very heavily cited authority, else ``None``."""
+        with self._open() as (cat, _rs, _ts):
+            ids = cat.document_identity_ids(held_id)
+            base = cat.consolidation_base_for(held_id)
+            if base:
+                ids += cat.document_identity_ids(base)
+            degree = max((row["in_degree"] for row in cat.authority_for(ids).values()), default=0)
+        return degree if degree > self._HEAVILY_CITED else None
+
     def _lookup_held(self, held_id: str, *, raw: str, pincite: str | list[str] | None, context: int,
                      cited_by: bool, similar: bool, fetched: bool, full: bool = False,
                      pincite_inferred: bool = False,
                      outline_kind: str | None = None, max_chars: int = 60000) -> dict:
         """Assemble the held-document answer for :meth:`lookup`."""
+        heavily_cited = None
         if isinstance(pincite, list) and not cited_by and not similar:
             # Quoting chosen provisions should not build the authority's full
             # citator/graph page. The caller explicitly did not request it.
@@ -5260,6 +5283,9 @@ class Facade:
                        "court_label": self.court_label(row["court"], row["source"]) if row and row["court"] else None,
                        "source_label": self.source_label(row["source"]) if row else None,
                        "original_act": {"stable_id": base, "title": base_row["title"] if base_row else base} if base else None}
+        elif (heavily_cited := self._heavily_cited(held_id)) is not None:
+            doc = self.get_document(held_id, reader_only=True)
+            doc["cited_by_count"] = heavily_cited
         else:
             doc = self.get_document(held_id)
         d = doc.get("document", {}) or {}
@@ -5431,9 +5457,17 @@ class Facade:
                              f"anytime to return to this list."),
                 }
             else:
-                cit = self.citator(held_id)
-                out["cited_by"] = {"stats": cit.get("cited_by"),
-                                   "significant": cit.get("most_significant_citors", [])[:8]}
+                if heavily_cited is None:
+                    cit = self.citator(held_id)
+                    out["cited_by"] = {"stats": cit.get("cited_by"),
+                                       "significant": cit.get("most_significant_citors", [])[:8]}
+                else:
+                    out["cited_by"] = {
+                        "stats": {"documents": heavily_cited},
+                        "significant": [],
+                        "note": ("Too heavily cited to rank its citers here; the total is from "
+                                 "the last citation roll-up. Use citing_documents to browse."),
+                    }
                 out["citing"] = {
                     "browse": {"tool": "citing_documents", "args": {"target": held_id}},
                     "hint": ("For who cites a SPECIFIC provision, pincite it — e.g. "
@@ -5443,7 +5477,8 @@ class Facade:
                              f"{held_id}')."),
                 }
         if similar:
-            out["similar"] = self.related_documents(held_id, limit=8).get("co_cited", [])
+            out["similar"] = self.related_documents(
+                held_id, limit=8, kinds=("co_cited",))["co_cited"]
         return out
 
     def holdings_overview(self) -> dict:
@@ -11124,26 +11159,37 @@ class Facade:
                 return {"due": 0, "checked": 0, "cleared": 0, "still_outstanding": 0}
             ids = [r["stable_id"] for r in due]
             before = {r["stable_id"]: r["outstanding"] for r in due}
+            attempted = {r["stable_id"]: r["last_checked"] for r in due}
             adapter = get_adapter("uk-legislation", ids=",".join(ids))
             # backfill=True ignores the watermark (the item is already in corpus);
             # refetch_held=True re-pulls it despite being held — the whole point here
             # is to re-read the CURRENT outstanding-amendments state. Each fetch
             # re-records the effects via the pipeline (_ingest), so the queue is
             # rescheduled/cleared as a side effect of the re-pull.
-            Pipeline(cat, rs, textstore=ts).run(adapter, backfill=True, refetch_held=True)
-            cleared, still = 0, 0
+            try:
+                Pipeline(cat, rs, textstore=ts).run(adapter, backfill=True, refetch_held=True)
+            finally:
+                # Every attempted item must leave the head of the queue, including
+                # those the pipeline recorded under another id or could not store.
+                deferred = cat.defer_untouched_effects(attempted)
+            cleared, still, changed = 0, 0, []
             for sid in ids:
                 row = cat.conn.execute(
                     "SELECT outstanding FROM effects_refresh WHERE stable_id = ?", (sid,)
                 ).fetchone()
                 if row is None:
                     cleared += 1
+                    changed.append(sid)
                     extract_corpus(cat, ts, stable_id=sid)  # text changed → re-extract
                 else:
                     still += 1
-            Resolver(cat).run()
+            # Only these documents' edges, in and out: a whole-graph resolve takes
+            # longer than the statement timeout on the live corpus.
+            if changed:
+                Resolver(cat).run_for_documents(changed)
             return {"due": len(due), "checked": len(ids), "cleared": cleared,
-                    "still_outstanding": still, "ids": ids, "before": before}
+                    "still_outstanding": still, "deferred": deferred,
+                    "ids": ids, "before": before}
 
     def check_uk_currency(self, *, limit: int = 200, max_age_days: float = 30) -> dict:
         """Ask legislation.gov.uk whether the text we hold is still the text it serves.
@@ -15204,11 +15250,62 @@ class Facade:
         return {"provider": p.name, "model": p.model, "scope": scope,
                 "pending": pending, "indexed": max(total - pending, 0), "total": total}
 
-    def resolve(self) -> dict:
+    def search_upkeep_due(self) -> dict | None:
+        """What the document search index needs merging or rebuilding, if anything."""
+        from .fulltext import upkeep
+
         with self._open() as (cat, _rs, _ts):
-            stats = asdict(Resolver(cat).run())
+            return upkeep.due(cat)
+
+    def resolve(self, *, count_pending: bool = True) -> dict:
+        with self._open() as (cat, _rs, _ts):
+            stats = asdict(Resolver(cat).run(count_pending=count_pending))
         self._invalidate_caches()  # edges flipped → worklist/unfetchable/dashboard are stale
         return stats
+
+    #: how far below the newest relation id a freshly started scheduler begins
+    _RESOLVE_CATCHUP_IDS = 200_000
+    #: ids are handed out before their transaction commits, so look back a little
+    _RESOLVE_OVERLAP_IDS = 5_000
+
+    def resolve_new(self, *, after_id: int | None = None, pause=None) -> dict:
+        """The scheduler's frequent pass: resolve only the edges added since the last
+        one, and return the ``cursor`` to pass next time.
+
+        A whole-graph :meth:`resolve` stopped completing once some 14M edges were
+        pending: its alias pass ran into the statement timeout and, the four passes
+        sharing a transaction, every pass was rolled back — minutes of random reads
+        several times an hour, competing with search, that linked nothing. Edges that
+        become resolvable because their TARGET arrived are linked by the harvest's own
+        targeted resolve and, failing that, by :meth:`resolve_sweep`."""
+        with self._open() as (cat, _rs, _ts):
+            if after_id is None:
+                after_id = max(0, cat.max_relation_id() - self._RESOLVE_CATCHUP_IDS)
+            stats = Resolver(cat).run_batched(
+                after_id=after_id, batch_size=20_000, max_batches=100,
+                on_progress=(lambda **_: pause()) if pause else None,
+                count_pending=False)
+        if stats.resolved:
+            self._invalidate_caches()
+        return {"resolved": stats.resolved,
+                "cursor": max(after_id, stats.cursor - self._RESOLVE_OVERLAP_IDS)}
+
+    def resolve_sweep(self, *, after_relation_id: int = 0, on_progress=None,
+                      cancel_check=None) -> dict:
+        """Resolve every pending edge, in bounded batches that each commit: the nightly
+        job. Resumable from the relation id in its checkpoint."""
+        with self._open() as (cat, _rs, _ts):
+            if not after_relation_id:
+                # newer dated consolidations move the base-act aliases
+                try:
+                    cat.refresh_version_aliases()
+                except Exception:  # noqa: BLE001 — the sweep itself matters more
+                    log.warning("resolve sweep: version aliases not refreshed", exc_info=True)
+            stats = Resolver(cat).run_batched(
+                after_id=after_relation_id, on_progress=on_progress,
+                cancel_check=cancel_check, count_pending=False)
+        self._invalidate_caches()
+        return {"resolved": stats.resolved, "through_relation_id": stats.cursor}
 
     def _llm_passes(self, use_llm: bool | None):
         """Build the optional LLM extractor + treatment classifier. ``use_llm``:
@@ -15308,7 +15405,8 @@ class Facade:
         with self._open() as (cat, _rs, _ts):
             states = {r["key"]: dict(r) for r in cat.all_sources()}
             runs = cat.source_run_summaries(per_source=8)
-            doc_counts = {k: cat.source_doc_count(k) for k in cat_rows}
+            held = cat.source_doc_counts()
+            doc_counts = {k: held.get(k, 0) for k in cat_rows}
 
         overlap_default = 2
         raw = (os.environ.get("RAGLEX_INCREMENTAL_OVERLAP_DAYS") or "").strip()
@@ -18150,6 +18248,7 @@ class Facade:
                     bulk = resolver.run_batched(
                         after_id=postprocess_after_relation_id,
                         on_progress=_phase_progress, cancel_check=cancel_check,
+                        count_pending=False,
                     )
                     resolved_n += bulk.resolved
                     if not (cancel_check and cancel_check()):

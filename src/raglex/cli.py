@@ -16,6 +16,7 @@ import logging
 import sys
 from pathlib import Path
 
+from . import interactive
 from .adapters.registry import ADAPTERS, get_adapter
 from .config import Config
 from .pipeline import Pipeline
@@ -450,7 +451,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
         # relations table; let the restart settle first)
         last_authority = time.time() - 86400 + 3600
         last_resolve = 0.0
+        resolve_cursor = None  # relation id the frequent resolve has reached
+        last_sweep = _last_started_epoch(f, "resolve-sweep")
         last_canlii = 0.0
+        last_search_upkeep = 0.0
+        # first alert check an hour after a restart, not during it
+        last_alerts = time.time() - (_sched_min("alerts") or 360) * 60 + 3600
         eurlex_broken_until = 0.0
         last_night_harvest_day = -1  # tm_yday of the last overnight idle-harvest kick-off
         pushed_alerts: set = set()  # (code, subject) already notified — don't nag
@@ -469,6 +475,19 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     # Never silent. A swallowed failure here is indistinguishable from
                     # "nothing to promote", and that is exactly how a stalled queue hid.
                     print(f"[watch] promote error: {exc}")
+                # Merge what harvesting leaves in the search index before it slows every
+                # search (fulltext/upkeep.py). Early and in its own try, so a later task
+                # failing cannot skip it, as ticks were failing on 2026-12-25.
+                if _sched_on("search-upkeep"):
+                    try:
+                        needed = f.search_upkeep_due()
+                        # where the backlog cannot be measured, merge hourly instead
+                        if needed and (needed["pending_pages"] is not None or needed["bloated"]
+                                       or time.time() - last_search_upkeep >= 3600):
+                            last_search_upkeep = time.time()
+                            jobs.start("merge-document-phrase-index", "search index upkeep", {})
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[watch] search upkeep error: {exc}")
                 # Job-table hygiene every ~15 min: reap jobs whose process stopped pulsing
                 # (slept/woke or crashed container) and prune the finished-job backlog, so
                 # ghosts don't linger and the jobs table (scanned by the panel + worklist)
@@ -589,12 +608,21 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 # regularly, which keeps the graph live rather than back-filled in lumps.
                 if time.time() - last_resolve >= 300:
                     last_resolve = time.time()
+                    # inline work yields to readers just as jobs do
+                    interactive.throttle_for_interactive()
                     try:
-                        res = f.resolve()
+                        res = f.resolve_new(after_id=resolve_cursor,
+                                            pause=interactive.throttle_for_interactive)
+                        resolve_cursor = res["cursor"]
                         if res.get("resolved"):
                             print(f"[watch] resolve: linked {res['resolved']} edge(s)")
                     except Exception as exc:  # noqa: BLE001 — never kill the tick loop
                         print(f"[watch] resolve failed: {exc}")
+                if (_sched_on("resolve-sweep") and _sched_window("resolve-sweep")
+                        and time.time() - last_sweep
+                        >= (_sched_min("resolve-sweep") or 1380) * 60):
+                    last_sweep = time.time()
+                    jobs.start("resolve-sweep", "nightly citation resolution", {})
                 # Once a day: pull EU case names/subjects from the EUR-Lex webservice
                 # (batched, skipping known-empty CELEXes). No-op without creds. The service
                 # 500s for days at a time; when it does, stop asking until tomorrow rather
@@ -794,9 +822,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
                         print(f"[watch] statute gazetteer: +{gz['added']} new act(s)")
                 # Push the alerts a solo operator can't get by watching a dashboard —
                 # to RAGLEX_ALERT_WEBHOOK if set, otherwise the log. Deduped by (code,
-                # subject) so a standing condition isn't re-pushed every 15 minutes.
-                for alert in f.push_alerts(seen=pushed_alerts):
-                    print(f"[watch] ALERT {alert['code']} {alert['subject']}: {alert['message']}")
+                # subject) so a standing condition isn't re-pushed every check.
+                if _sched_on("alerts") and time.time() - last_alerts >= (_sched_min("alerts") or 360) * 60:
+                    last_alerts = time.time()
+                    interactive.throttle_for_interactive()
+                    for alert in f.push_alerts(seen=pushed_alerts):
+                        print(f"[watch] ALERT {alert['code']} {alert['subject']}: {alert['message']}")
             except Exception as exc:  # noqa: BLE001 — a scheduler must not die on one error
                 print(f"[watch] tick error: {exc}")
             time.sleep(args.interval)

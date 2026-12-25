@@ -430,6 +430,21 @@ def test_harvest_restart_keeps_discovery_cursor_after_later_phases(monkeypatch):
     assert started["params"]["postprocess_after_relation_id"] == 4_200_000
 
 
+def test_resolve_sweep_restart_resumes_from_its_cursor(monkeypatch):
+    f = _facade()
+    mgr = JobManager(f, origin="api")
+    started: dict = {}
+    monkeypatch.setattr(mgr, "start",
+                        lambda kind, label, params, **resume: started.update(kind=kind, params=params) or {"job_id": "n"})
+    with f._open() as (cat, _rs, _ts):
+        cat.create_job("rs1", "resolve-sweep", "nightly citation resolution", {},
+                       origin="scheduler",
+                       checkpoint={"phase": "resolve", "relation_id": 120_000})
+        cat.finish_job("rs1", "interrupted", {})
+    mgr.restart("rs1")
+    assert started == {"kind": "resolve-sweep", "params": {"after_relation_id": 120_000}}
+
+
 def test_finish_bulk_postprocess_restart_maps_phase_cursors(monkeypatch):
     f = _facade()
     mgr = JobManager(f, origin="api")

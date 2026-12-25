@@ -852,3 +852,92 @@ def test_mcp_snapshot_uses_verified_evidence_and_survives_ranking_timeout(indexe
         sort='relevance', offset=0, limit=1, passages=1, facet=None, facet_offset=0)
     assert result['total'] == 1 and result['items'][0]['id'] == 'a'
     assert 'right to privacy' in result['items'][0]['passages'][0]['text']
+
+
+def test_merge_keeps_the_pending_list_cached_and_stops_with_it(indexed, monkeypatch, caplog):
+    import threading
+
+    import psycopg
+    from psycopg import sql
+    from raglex.fulltext import hpc_publish
+
+    cat, ts, add = indexed
+    add('case', 'A duty of care.')
+    dsn = os.environ['RAGLEX_TEST_POSTGRES_DSN']
+    schema = cat.conn.execute('SELECT current_schema() AS name').fetchone()['name']
+    connect = psycopg.connect
+
+    def connect_to_schema(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.execute(sql.SQL('SET search_path TO {},public').format(sql.Identifier(schema)))
+        return db
+
+    monkeypatch.setattr(psycopg, 'connect', connect_to_schema)
+    monkeypatch.setattr(hpc_publish, '_WARM_EVERY_SECONDS', 0.05)
+    stop = threading.Event()
+    warmer = threading.Thread(target=hpc_publish._keep_pending_cached, args=(dsn, stop), daemon=True)
+    warmer.start()
+    threading.Timer(0.5, stop.set).start()
+    warmer.join(timeout=10)
+    assert not warmer.is_alive()
+    assert 'could not keep' not in caplog.text  # every scan ran
+
+
+def test_writers_leave_the_pending_list_to_upkeep(indexed, monkeypatch):
+    import psycopg
+    from psycopg import sql
+    from raglex.fulltext import upkeep
+
+    cat, ts, add = indexed
+    options = cat.conn.execute("SELECT array_to_string(reloptions, ',') AS o FROM pg_class "
+                               "WHERE oid='doc_search_body_keys_idx'::regclass").fetchone()['o']
+    # at the 4 MB default an insert tries to merge the list itself, and on the live
+    # index that outlasted the statement timeout and lost the document
+    assert 'gin_pending_list_limit=2147483647' in options
+
+    add('case', 'A duty of care.')
+    assert upkeep.pending_pages(cat) > 0
+    monkeypatch.setattr(upkeep, 'MERGE_PAGES', 1)
+    monkeypatch.setattr(upkeep, 'BLOATED_BYTES', 0)  # both partial indexes count as bloated
+    assert upkeep.due(cat)['bloated'] == list(upkeep.PARTIAL_INDEXES)
+
+    dsn = os.environ['RAGLEX_TEST_POSTGRES_DSN']
+    schema = cat.conn.execute('SELECT current_schema() AS name').fetchone()['name']
+    connect = psycopg.connect
+
+    def connect_to_schema(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.execute(sql.SQL('SET search_path TO {},public').format(sql.Identifier(schema)))
+        return db
+
+    @contextmanager
+    def open_stores():
+        yield cat, None, ts
+
+    monkeypatch.setattr(psycopg, 'connect', connect_to_schema)
+    facade = SimpleNamespace(config=SimpleNamespace(catalogue_path=dsn), _open=open_stores)
+    result = upkeep.run(facade, lambda **event: None, lambda: False)
+    assert result['complete'] and result['gin_pages_cleaned'] > 0
+    assert result['reindexed'] == list(upkeep.PARTIAL_INDEXES)
+    assert upkeep.pending_pages(cat) == 0
+    assert ids(cat, ts, '"duty of care"') == {'case'}
+
+
+@pytest.mark.parametrize('indexed', ['full'], indirect=True)
+def test_an_overlong_citation_string_does_not_lose_the_document(indexed):
+    import secrets
+    from raglex.core.models import (ExtractedVia, RelationshipType, ResolutionStatus,
+                                    TypedRelation)
+    from raglex.storage.catalogue import _POST_MIGRATE_INDEXES
+
+    cat, ts, add = indexed
+    for statement in _POST_MIGRATE_INDEXES:
+        if 'relations_pending' in statement:
+            cat.conn.execute(statement)
+    note = secrets.token_hex(3000)  # incompressible, like a long application note
+    cat.add_relations('case', [TypedRelation(
+        relationship_type=RelationshipType.APPLIES, raw_citation_string=f'2 Ob 1/95 ({note})',
+        dst_id=None, extracted_via=ExtractedVia.STRUCTURED,
+        resolution_status=ResolutionStatus.PENDING)])
+    row = cat.conn.execute('SELECT raw_citation_string AS raw FROM relations').fetchone()
+    assert row['raw'].startswith('2 Ob 1/95 (') and len(row['raw'].encode()) <= 2000

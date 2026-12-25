@@ -2,7 +2,9 @@
 the guards added after a background embed job OOM-looped and doc opens hung behind a rebuild.
 """
 
+import asyncio
 import importlib
+import threading
 
 import raglex.interactive as I
 
@@ -64,3 +66,45 @@ def test_resume_attempt_cap():
     assert jobs._resume_exhausted({"attempt": jobs.MAX_RESUME_ATTEMPTS, "kind": "embed",
                                    "job_id": "x"}) is True
     assert jobs._resume_exhausted({"attempt": 1, "kind": "embed", "job_id": "y"}) is False
+
+
+def test_a_search_in_another_process_parks_jobs(monkeypatch, tmp_path):
+    # the scheduler runs in its own container; the shared data directory is how it hears
+    mod = _reset()
+    monkeypatch.setenv("RAGLEX_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("RAGLEX_JOB_QUIET_WINDOW_S", "0.1")
+    monkeypatch.setenv("RAGLEX_JOB_MAX_YIELD_S", "0.1")
+    monkeypatch.setenv("RAGLEX_JOB_MAX_SEARCH_YIELD_S", "0.5")
+    (tmp_path / ".interactive-search").touch()  # what the API writes while a search runs
+    slept = mod.throttle_for_interactive()
+    # held past the ordinary cap, and released at the longer one for running searches
+    assert 0.4 <= slept <= 1.5
+
+
+def test_a_running_search_parks_other_threads_but_not_its_own(monkeypatch):
+    mod = _reset()
+    monkeypatch.setenv("RAGLEX_JOB_QUIET_WINDOW_S", "0.1")
+    monkeypatch.setenv("RAGLEX_JOB_MAX_SEARCH_YIELD_S", "0.3")
+    waited = []
+    with mod.searching():
+        assert mod.throttle_for_interactive() == 0.0  # an MCP search job is the search
+        other = threading.Thread(target=lambda: waited.append(mod.throttle_for_interactive()))
+        other.start()
+        other.join(timeout=5)
+    assert waited and waited[0] >= 0.25
+
+
+def test_middleware_marks_reader_requests_for_their_whole_run(monkeypatch, tmp_path):
+    mod = _reset()
+    seen = {}
+
+    async def app(scope, receive, send):
+        seen[(scope["method"], scope["path"])] = mod._inflight
+
+    middleware = mod.ReaderRequestPriority(app)
+    for method, path in [("POST", "/mcp"), ("GET", "/mcp"), ("GET", "/api/search"),
+                         ("GET", "/api/jobs"), ("GET", "/api/health"), ("GET", "/")]:
+        asyncio.run(middleware({"type": "http", "method": method, "path": path}, None, None))
+    assert seen == {("POST", "/mcp"): 1, ("GET", "/mcp"): 0, ("GET", "/api/search"): 1,
+                    ("GET", "/api/jobs"): 0, ("GET", "/api/health"): 0, ("GET", "/"): 0}
+    assert mod._inflight == 0

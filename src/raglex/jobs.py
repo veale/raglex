@@ -21,6 +21,7 @@ which is why the UI can cancel a job running inside the scheduler.
 
 from __future__ import annotations
 
+from . import interactive
 from .fulltext.status import measure as _measure_fts_coverage
 from .acquisition_window import AcquisitionWindowClosed, job_window_open
 
@@ -41,7 +42,7 @@ log = logging.getLogger("raglex.jobs")
 SINGLETON_KINDS = frozenset({
     "build-document-search",
     "benchmark-document-search",
-    "merge-document-phrase-index",
+    "merge-document-phrase-index", "resolve-sweep",
     "repair-courtlistener-metadata",
     "queue-fulltext", "measure-fts-coverage",
     "rescan-citations", "backfill-metadata", "backfill-edge-keys", "repair-au-cth",
@@ -97,6 +98,9 @@ DEDUP_KINDS = frozenset({
 # create an unlimited set of publisher requests and database connections.
 QUEUE_EXEMPT_KINDS = frozenset({
     "static-export", "static-bundle", "sync-eu-consolidations", "mcp-search",
+    # Every phrase search reads the pending list it drains, so it must not wait behind
+    # six harvests that are each making the list longer.
+    "merge-document-phrase-index",
 })
 
 # Resume is an explicit contract, not a blanket promise that "idempotent" means no
@@ -106,6 +110,7 @@ QUEUE_EXEMPT_KINDS = frozenset({
 RESUME_POLICIES = {
     "build-document-search": "checkpoint",
     "merge-document-phrase-index": "deduplicate",
+    "resolve-sweep": "checkpoint",
     "repair-courtlistener-metadata": "deduplicate",
     "rescan-citations": "checkpoint", "rescan": "checkpoint",
     "harvest-source": "deduplicate", "harvest-all": "deduplicate",
@@ -479,11 +484,13 @@ def _mcp_search(facade, params, progress, cancel):
     if cancel():
         return {}
     progress(stage="searching the corpus", item=tool)
-    if tool == "search_text":
-        result = facade.freetext_for_agent(**args, timeout_ms=300_000,
-                                           on_progress=progress, cancel_check=cancel)
-    else:
-        result = facade.find(**args, timeout_ms=300_000)
+    # A background search outlives the request that started it, so it marks itself.
+    with interactive.searching():
+        if tool == "search_text":
+            result = facade.freetext_for_agent(**args, timeout_ms=300_000,
+                                               on_progress=progress, cancel_check=cancel)
+        else:
+            result = facade.find(**args, timeout_ms=300_000)
     # Tool errors belong to the caller, not the corpus maintenance feedback queue.
     return {"search_result": result, "tool": tool, "k": args.get("k", 10)}
 
@@ -507,8 +514,10 @@ RUNNERS: dict[str, Callable] = {
         'raglex.fulltext.benchmark', fromlist=['run']).run(
             f, **p, on_progress=cb, cancel_check=cancel),
     "merge-document-phrase-index": lambda f, p, cb, cancel: __import__(
-        "raglex.fulltext.hpc_publish", fromlist=["merge_phrase_index"]).merge_phrase_index(
-            f, cb, cancel),
+        "raglex.fulltext.upkeep", fromlist=["run"]).run(f, cb, cancel),
+    "resolve-sweep": lambda f, p, cb, cancel: f.resolve_sweep(
+        after_relation_id=int(p.get("after_relation_id") or 0),
+        on_progress=cb, cancel_check=cancel),
     "build-document-search": _build_document_search,
     "queue-fulltext": _queue_fulltext_builds,
     "measure-fts-coverage": _measure_fts_coverage,
@@ -991,7 +1000,6 @@ class JobManager:
             # pages an interactive citator view needs, turning a sub-second document open
             # into tens of seconds. Bounded, so backlog work still drains under sustained
             # use; falls back to the plain tiny GIL-yield when nobody is active.
-            from . import interactive
             if kind != "mcp-search" and not interactive.throttle_for_interactive(cancel_check) and self.yield_s:
                 time.sleep(self.yield_s)
 
@@ -1297,6 +1305,9 @@ class JobManager:
             if (checkpoint.get("phase") == "resolve"
                     and checkpoint.get("relation_id") is not None):
                 params["postprocess_after_relation_id"] = int(checkpoint["relation_id"])
+        elif row.get("kind") == "resolve-sweep":
+            if checkpoint.get("phase") == "resolve" and checkpoint.get("relation_id") is not None:
+                params["after_relation_id"] = int(checkpoint["relation_id"])
         elif row.get("kind") == "finish-bulk-postprocess":
             phase = checkpoint.get("phase")
             if phase == "resolve" and checkpoint.get("relation_id") is not None:

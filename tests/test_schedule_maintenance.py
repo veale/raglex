@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
 
 from raglex.config import Config
@@ -58,6 +60,15 @@ def test_heavy_rollups_default_to_the_quiet_hours(facade):
     facade.set_scheduled_task("authority", at_hour="any")
     assert schedule.at_hour("authority") is None
     assert schedule.in_window("authority", at_noon) is True
+
+
+def test_the_citation_sweep_runs_nightly(facade):
+    at_five = datetime(2026, 12, 26, 5, 10, tzinfo=timezone.utc)
+    at_noon = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+    assert schedule.is_enabled("resolve-sweep")
+    assert schedule.every_minutes("resolve-sweep") == 23 * 60
+    assert schedule.in_window("resolve-sweep", at_five)
+    assert not schedule.in_window("resolve-sweep", at_noon)
 
 
 def test_post_harvest_rollups_are_off_by_default(facade):
