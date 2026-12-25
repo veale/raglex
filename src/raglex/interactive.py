@@ -141,9 +141,16 @@ class ReaderRequestPriority:
 
     async def __call__(self, scope, receive, send):
         path = scope.get("path", "") if scope["type"] == "http" else ""
-        # MCP tool calls are POSTs; a long-lived GET stream must not hold jobs back.
-        reader = ((path.startswith("/mcp") and scope.get("method") == "POST")
-                  or (path.startswith("/api/") and not path.startswith(self.POLLERS)))
+        if path.startswith("/mcp"):
+            # Modern MCP also uses POST for long-lived notification streams. An
+            # idle subscription can otherwise park every job for five minutes
+            # per batch. Legacy tool calls have no Mcp-Method header.
+            reader = scope.get("method") == "POST" and not any(
+                name.lower() == b"mcp-method" and value == b"subscriptions/listen"
+                for name, value in scope.get("headers", ())
+            )
+        else:
+            reader = path.startswith("/api/") and not path.startswith(self.POLLERS)
         if not reader:
             return await self.app(scope, receive, send)
         with searching():

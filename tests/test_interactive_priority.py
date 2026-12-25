@@ -108,3 +108,22 @@ def test_middleware_marks_reader_requests_for_their_whole_run(monkeypatch, tmp_p
     assert seen == {("POST", "/mcp"): 1, ("GET", "/mcp"): 0, ("GET", "/api/search"): 1,
                     ("GET", "/api/jobs"): 0, ("GET", "/api/health"): 0, ("GET", "/"): 0}
     assert mod._inflight == 0
+
+
+def test_idle_mcp_subscription_does_not_hold_search_priority(monkeypatch, tmp_path):
+    mod = _reset()
+    monkeypatch.setenv("RAGLEX_DATA_DIR", str(tmp_path))
+    seen = []
+
+    async def app(scope, receive, send):
+        seen.append(mod._inflight)
+        if scope["headers"][0][1] == b"subscriptions/listen":
+            assert not mod.search_in_flight()
+            await middleware({**scope, "headers": [(b"mcp-method", b"tools/call")]}, receive, send)
+            seen.append(mod._inflight)
+
+    middleware = mod.ReaderRequestPriority(app)
+    asyncio.run(middleware({"type": "http", "method": "POST", "path": "/mcp/",
+                            "headers": [(b"mcp-method", b"subscriptions/listen")]}, None, None))
+    assert seen == [0, 1, 0]
+    assert mod._inflight == 0
