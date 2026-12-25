@@ -7854,6 +7854,9 @@ class Facade:
         indexes = {
             "documents_search_court_idx": "lower(court), source, stable_id",
             "documents_search_type_idx": "doc_type, source, stable_id",
+            # A global date index may walk millions of unrelated rows to find
+            # 500 decisions from one source. This also serves MCP list_documents.
+            "documents_search_source_date_idx": "source, effective_date DESC, stable_id",
         }
         built = []
         with self._open() as (cat, _rs, _ts):

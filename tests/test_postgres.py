@@ -184,8 +184,9 @@ def test_search_index_job_reports_skipped_work_and_resumes_after_cancel(pg, tmp_
                                          cancel_check=lambda: len(progress) == 1)
     assert cancelled['cancelled'] and len(cancelled['indexes']) == 1
     resumed = f.prepare_search_indexes(on_progress=lambda **event: progress.append(event))
-    assert resumed['complete'] and len(resumed['indexes']) == 2
+    assert resumed['complete'] and len(resumed['indexes']) == 3
+    assert "documents_search_source_date_idx" in resumed["indexes"]
     repeated = f.prepare_search_indexes(on_progress=lambda **event: progress.append(event))
     assert repeated['complete']
     assert {e['item'] for e in progress} == set(resumed['indexes'])
-    assert all(e['total'] == 2 for e in progress)
+    assert all(e['total'] == 3 for e in progress)
