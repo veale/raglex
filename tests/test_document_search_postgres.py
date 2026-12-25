@@ -941,3 +941,47 @@ def test_an_overlong_citation_string_does_not_lose_the_document(indexed):
         resolution_status=ResolutionStatus.PENDING)])
     row = cat.conn.execute('SELECT raw_citation_string AS raw FROM relations').fetchone()
     assert row['raw'].startswith('2 Ob 1/95 (') and len(row['raw'].encode()) <= 2000
+
+
+def test_literal_or_combines_probes_and_preserves_earliest_evidence(indexed, monkeypatch):
+    cat, ts, add = indexed
+    add('body', 'Deceptive design, dark patterns.', [('Dark patterns', 12)])
+    add('heading', 'unrelated', [('Deceptive design', 42)])
+    add('gap', 'Dark     patterns.')
+    add('long', 'A really long alternative.')
+    add('pairs', 'really long, but no long alternative.')
+    statements = []
+    query = cat._fts_query
+
+    def record(sql, *args, **kwargs):
+        statements.append(sql)
+        return query(sql, *args, **kwargs)
+
+    monkeypatch.setattr(cat, '_fts_query', record)
+    result = search(cat, ts, '"dark patterns" OR "deceptive design" OR "really long alternative"',
+                    ranking=False)
+    assert not result.error
+    assert {h.doc_id: h.char_start for h in result.hits} == {'body': 0, 'heading': 42, 'long': 2}
+    assert sum(s.count('body_keys &&') for s in statements) == 1
+    assert sum(s.count('body_keys @>') for s in statements) == 1
+    assert ids(cat, ts, '"dark patterns" OR "deceptive design" AND NOT "really long"') == {'body', 'heading'}
+
+
+def test_prefetched_bodies_keep_hash_checks_and_cancel_early(indexed, monkeypatch):
+    cat, ts, add = indexed
+    for i in range(22):
+        add(str(i), f'An exact match in {i}.')
+    assert len(ids(cat, ts, '"exact match"')) == 22
+    reads = []
+    get = ts.get
+
+    def read(*args, **kwargs):
+        reads.append(args[0])
+        return get(*args, **kwargs)
+
+    monkeypatch.setattr(ts, 'get', read)
+    result = search(cat, ts, '"exact match"', cancel_check=lambda: True)
+    assert 'cancelled' in result.error and len(reads) <= 4
+    monkeypatch.setattr(ts, 'get', lambda *args, **kw: 'stale text')
+    result = search(cat, ts, '"exact match"')
+    assert 'projection changed' in result.error and not result.matched

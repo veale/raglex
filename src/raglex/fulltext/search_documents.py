@@ -1,14 +1,34 @@
 """Complete membership first; page hydration and legacy ranking follow separately."""
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 import json
+import re
 import time
 import hashlib
 
 from . import document as doc
 from . import storage
 from .query import And, Near, Not, Or, Phrase, Term, _WORD_CHARS, parse, to_tsquery
+
+
+def _literal_alternatives(parsed):
+    """Compile an exact phrase or disjunction for first-match verification.
+
+    The result page needs the earliest offset in the first matching stream.
+    Scanning a long report once per alternative, even after a body hit, made
+    verification dominate the multilingual searches. NEAR, slop, negation and
+    mixed Boolean trees still need the full evaluator.
+    """
+    from .index import _literal_re
+
+    nodes = parsed.node.children if isinstance(parsed.node, Or) else [parsed.node]
+    if not parsed.exact or not all(isinstance(n, Phrase) and n.distance == 1 for n in nodes):
+        return None
+    return re.compile('|'.join(_literal_re(n).pattern for n in nodes), re.IGNORECASE)
 
 
 def _verified_text(ts, payload_hash, body_hash):
@@ -22,6 +42,33 @@ def _verified_text(ts, payload_hash, body_hash):
         if hashlib.sha256(text.encode('utf-8')).hexdigest() == body_hash:
             return text
     return None
+
+
+def _candidate_bodies(ts, rows, requires_text):
+    """Overlap remote file reads with verification. Never buffer a whole result set."""
+    from ..storage.catalogue import FtsQueryError
+
+    def read(row):
+        try:
+            return _verified_text(ts, row['payload_hash'], row['body_hash'])
+        except (OSError, KeyError) as exc:
+            raise FtsQueryError('Candidate source text is unavailable; no complete result is available.') from exc
+
+    if not requires_text or len(rows) < 16:
+        for row in rows:
+            yield row, read(row) if requires_text else None
+        return
+    # Executor.map on Python 3.12 submits all 100,000 reads even if the search
+    # times out. A small window also bounds memory for large regulations.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        pending = deque()
+        for row in rows:
+            pending.append((row, pool.submit(read, row)))
+            if len(pending) == 4:
+                previous, future = pending.popleft()
+                yield previous, future.result()
+        for previous, future in pending:
+            yield previous, future.result()
 
 
 def rank_confirmed(cat, ids, parsed, *, timeout_ms):
@@ -116,35 +163,46 @@ def search(cat, ts, query, *, filters=None, exact=True, limit=25, offset=0,
             matching = []
             requires_text = doc.needs_text(parsed.node)
             needs_lexemes = doc.positional_lexemes(parsed.node, exact)
-            for row in rows:
-                if cancel_check and cancel_check():
-                    return SearchResult(error="Search cancelled.")
-                if time.monotonic() > deadline:
-                    raise FtsQueryError('statement timeout during document verification')
-                if not requires_text:
-                    # SQL has already established every branch of a term-only query.
-                    matching.append((row['doc_id'], row['payload_hash'], None, None, row['body_hash']))
-                    continue
-                headings = json.loads(row['headings_json'])
-                try:
-                    text = _verified_text(ts, row['payload_hash'], row['body_hash'])
-                except (OSError, KeyError) as exc:
-                    raise FtsQueryError('Candidate source text is unavailable; no complete result is available.') from exc
-                if text is None:
-                    raise FtsQueryError('Source text projection changed; refresh the document search index. '
-                                        'No complete result is available.')
-                streams = [text]+[label for label, _ in headings]
-                if needs_lexemes:
-                    words = {m.group() for stream in streams for m in _WORD_CHARS.finditer(stream)}
-                    missing = words-set(lexical)
-                    if missing:
-                        lexical.update(storage.token_lexemes(cat, missing))
-                membership = {doc.term_key(leaf): row[f'term_{i}'] for i, leaf in enumerate(leaves)}
-                evidence = doc.evaluate(parsed, streams, membership, lexemes=lexical, deadline=deadline)
-                if evidence.matched:
-                    heading = headings[evidence.stream-1] if evidence.stream else None
-                    at = heading[1] if heading else evidence.at
-                    matching.append((row['doc_id'], row['payload_hash'], at, heading, row['body_hash']))
+            literal = _literal_alternatives(parsed)
+            bodies = _candidate_bodies(ts, rows, requires_text)
+            with closing(bodies):
+                for row, text in bodies:
+                    if cancel_check and cancel_check():
+                        return SearchResult(error="Search cancelled.")
+                    if time.monotonic() > deadline:
+                        raise FtsQueryError('statement timeout during document verification')
+                    if not requires_text:
+                        # SQL has already established every branch of a term-only query.
+                        matching.append((row['doc_id'], row['payload_hash'], None, None, row['body_hash']))
+                        continue
+                    if text is None:
+                        raise FtsQueryError('Source text projection changed; refresh the document search index. '
+                                            'No complete result is available.')
+                    if literal:
+                        hit = literal.search(text)
+                        heading = None
+                        if not hit:
+                            heading = next((h for h in json.loads(row['headings_json'])
+                                            if literal.search(h[0])), None)
+                        if time.monotonic() > deadline:
+                            raise FtsQueryError('statement timeout during document verification')
+                        if hit or heading:
+                            at = hit.start() if hit else heading[1]
+                            matching.append((row['doc_id'], row['payload_hash'], at, heading, row['body_hash']))
+                        continue
+                    headings = json.loads(row['headings_json'])
+                    streams = [text]+[label for label, _ in headings]
+                    if needs_lexemes:
+                        words = {m.group() for stream in streams for m in _WORD_CHARS.finditer(stream)}
+                        missing = words-set(lexical)
+                        if missing:
+                            lexical.update(storage.token_lexemes(cat, missing))
+                    membership = {doc.term_key(leaf): row[f'term_{i}'] for i, leaf in enumerate(leaves)}
+                    evidence = doc.evaluate(parsed, streams, membership, lexemes=lexical, deadline=deadline)
+                    if evidence.matched:
+                        heading = headings[evidence.stream-1] if evidence.stream else None
+                        at = heading[1] if heading else evidence.at
+                        matching.append((row['doc_id'], row['payload_hash'], at, heading, row['body_hash']))
 
             # Membership and totals are complete before ranking. Do not rank an
             # arbitrary prefix and present its order as the global best results.
@@ -165,7 +223,10 @@ def search(cat, ts, query, *, filters=None, exact=True, limit=25, offset=0,
                 }
             if rank_note:
                 out.notes.append(rank_note)
-            for sid, ph, at, heading, body_hash in matching[max(0, offset):max(0, offset)+max(0, limit)]:
+            # A multi-page MCP snapshot chooses the displayed page after applying
+            # its ranking fallback. The provisional page here would be discarded.
+            page = [] if capture_matches and out.total > limit else matching[max(0, offset):max(0, offset)+max(0, limit)]
+            for sid, ph, at, heading, body_hash in page:
                 if heading:
                     fragment = heading[0]
                 else:

@@ -360,6 +360,22 @@ def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000
             validate_positions(node.left)
             validate_positions(node.right)
             return '('+condition(node.left)+' AND '+condition(node.right)+')'
+        if isinstance(node, Or) and parsed.exact:
+            # Each GIN probe scans the entire pending list. One-key alternatives
+            # are exactly an array overlap, even if the same key occurs twice.
+            # Keep multi-key conjunctions intact and verify the original tree.
+            alternatives = []
+            keys = set()
+            for child in node.children:
+                if isinstance(child, Phrase) and len(one := phrase_keys(child)) == 1:
+                    keys.add(one[0])
+                else:
+                    alternatives.append(condition(child))
+            if keys:
+                values = sorted(keys)
+                params.extend([values, values])
+                alternatives.append('(x.body_keys && ?::bigint[] OR x.heading_keys && ?::bigint[])')
+            return '('+' OR '.join(alternatives)+')'
         if isinstance(node, (And, Or)):
             op = ' AND ' if isinstance(node, And) else ' OR '
             return '('+op.join(condition(c) for c in node.children)+')'

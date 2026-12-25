@@ -6034,6 +6034,20 @@ class Catalogue:
         per-document view can show."""
         if not ids:
             return []
+        if self.backend == "postgres" and not with_sources:
+            # One statement budget for the entire summary. Fetching metadata
+            # afterwards used to spend the budget again for every 900 IDs and
+            # read two more roll-ups just for titles.
+            rows = self.conn.execute(
+                "SELECT top.dst_id AS stable_id, top.citing, d.title, d.court, "
+                "d.doc_type, d.source, d.decision_date FROM ("
+                "SELECT dst_id, count(DISTINCT src_id) AS citing FROM relations "
+                "WHERE src_id=ANY(?::text[]) AND dst_id IS NOT NULL "
+                "AND resolution_status='resolved' GROUP BY dst_id "
+                "ORDER BY citing DESC, dst_id LIMIT ?) top "
+                "LEFT JOIN documents d ON d.stable_id=top.dst_id "
+                "ORDER BY top.citing DESC, top.dst_id", [ids, limit]).fetchall()
+            return [dict(row) for row in rows]
         counts: dict[str, int] = {}
         for i in range(0, len(ids), 900):
             chunk = ids[i:i + 900]
@@ -7508,6 +7522,7 @@ class Catalogue:
         offset: int = 0,
         collapse_versions: bool = False,
         instrument_only: bool = False,
+        timeout_ms: int | None = None,
     ) -> list[sqlite3.Row]:
         """Browse/filter documents — lets an agent iterate, e.g., a law's sections
         to augment each with secondary material.
@@ -7555,7 +7570,9 @@ class Catalogue:
         order, oparams = self._doc_order_by(query)
         sql += f" {order} LIMIT ? OFFSET ?"
         params.extend([*oparams, want, offset])
-        rows = self.conn.execute(sql, params).fetchall()
+        rows = (self._fts_query(sql, params, timeout_ms=timeout_ms)
+                if timeout_ms is not None and self.backend == "postgres"
+                else self.conn.execute(sql, params).fetchall())
         if collapse_versions:
             rows = self.collapse_version_rows(rows)[:limit]
         return rows

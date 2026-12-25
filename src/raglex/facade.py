@@ -4399,8 +4399,20 @@ class Facade:
         if not q:
             return {"query": q, "error": "empty query",
                     "hint": "give a case name, an act title, or a citation"}
+        # The title query used the pool's 180-second maintenance timeout even
+        # for interactive reads. A timeout is never a negative finding.
+        try:
+            return self._find(q, k, jurisdiction, kind, source, doc_type, tag, year_from, timeout_ms)
+        except Exception as exc:
+            if getattr(exc, "sqlstate", None) != "57014":
+                raise
+            return {"query": q, "timed_out": True, "error":
+                    "Document search exceeded its time budget. Add a source or a more specific identifier."}
+
+    def _find(self, q, k, jurisdiction, kind, source, doc_type, tag, year_from, timeout_ms):
         out: dict = {"query": q}
         want_j = self._norm_jurisdiction(jurisdiction)
+        scope = self._title_scope(want_j) if want_j else None
         # 1. citation pass — is this actually a citation? then resolution beats title match.
         held, cand = self._resolve_held_id(q)
         # …but never across the jurisdiction the caller asked for. Scoped to Ireland,
@@ -4408,7 +4420,7 @@ class Facade:
         # Act — the one document the filter existed to exclude — sitting above the Irish
         # Act in the results below it.
         if want_j:
-            scoped = self._held_instrument_titled(q, want_j)
+            scoped = self._held_instrument_titled(q, want_j, timeout_ms=timeout_ms)
             if scoped:
                 held, cand = scoped, scoped
             elif held and self._bucket_of_id(held) != want_j:
@@ -4416,9 +4428,11 @@ class Facade:
         if cand:
             hit = {"candidate": cand, "held": held is not None}
             if held:
-                d = self.get_document(held, reader_only=True)
-                hit.update({"stable_id": held, "title": (d.get("document") or {}).get("title"),
-                            "oscola": d.get("oscola")})
+                # A citation card needs no body, outline, aliases or outgoing edges.
+                with self._open() as (cat, _rs, _ts):
+                    d = cat.get_document(held)
+                hit.update({"stable_id": held, "title": d["title"] if d else None,
+                            "oscola": _oscola_cite(d, _row_meta(d)) if d else None})
                 hit["next"] = f"lookup(citation={q!r}) — add pincite='<Article/section>' for a provision + its citers"
             else:
                 hit["next"] = f"lookup(citation={q!r}) — it will fetch the authority if it can"
@@ -4432,7 +4446,8 @@ class Facade:
         if titled != q:
             out["searched_as"] = titled
         rows = self.list_documents(query=titled, source=source, doc_type=doc_type, tag=tag,
-                                   year_from=year_from, limit=pool)
+                                   year_from=year_from, limit=pool, source_or_court=scope,
+                                   timeout_ms=timeout_ms)
         results = []
         for r in rows:
             j = r.get("jurisdiction")
@@ -4456,23 +4471,22 @@ class Facade:
         # search has no route in, fall back to the indexed body: GDPRhub's translated
         # Facts/Holding text is where party names such as Uber and Ola live.
         if not results and "citation_match" not in out:
-            fulltext = self.freetext_search(
-                q, exact=False, limit=k,
-                jurisdictions=[jurisdiction] if jurisdiction else None,
-                doc_type=[kind] if kind else None, with_network=False, timeout_ms=timeout_ms,
-            )
+            def body(words):
+                return self.freetext_search(
+                    words, exact=False, limit=k, page_only=True, with_network=False,
+                    jurisdictions=[jurisdiction] if jurisdiction else None,
+                    sources=[source] if source else None, tag=tag, year_from=year_from,
+                    doc_type=[doc_type or kind] if doc_type or kind else None, timeout_ms=timeout_ms)
+
+            fulltext = body(q)
             if not fulltext.get("items") and not fulltext.get("error"):
                 relaxed = self._relaxed_find_query(q)
                 if relaxed:
-                    fulltext = self.freetext_search(
-                        relaxed, exact=False, limit=k,
-                        jurisdictions=[jurisdiction] if jurisdiction else None,
-                        doc_type=[kind] if kind else None, with_network=False, timeout_ms=timeout_ms,
-                    )
+                    fulltext = body(relaxed)
                     if fulltext.get("items"):
                         out["relaxed_query"] = relaxed
             if fulltext.get("error"):
-                out.update(error=fulltext["error"], timed_out=bool(fulltext.get("timed_out")))
+                return {**out, "error": fulltext["error"], "timed_out": bool(fulltext.get("timed_out"))}
             for r in fulltext.get("items", []):
                 results.append({
                     "stable_id": r["stable_id"], "title": r.get("title"),
@@ -4635,12 +4649,7 @@ class Facade:
             # one-stop-shop decisions live under an EU source but their dpa-xx court
             # token belongs to the named country. This remains an indexed IN filter and
             # avoids fetching a broad pool merely to discard it in Python.
-            sources = [s for s in self._all_sources()
-                       if self._jurisdiction_of(s).casefold() == jurisdiction.casefold()]
-            court_codes = [c for c, name in self._DPA_COUNTRY.items()
-                           if name.casefold() == jurisdiction.casefold()]
-            courts = [f"{prefix}-{c}" for c in court_codes for prefix in ("dpa", "court")]
-            f["source_or_court"] = (sources, courts)
+            f["source_or_court"] = self._title_scope(jurisdiction)
         collective = self._singularised_collective(f.get("query"))
         if collective:
             f["query"] = collective
@@ -6381,7 +6390,15 @@ class Facade:
             return None
         return self._doc_bucket(doc.get("source", ""), doc.get("court"))
 
-    def _held_instrument_titled(self, raw: str, bucket: str) -> str | None:
+    def _title_scope(self, bucket):
+        sources = self.sources_for_jurisdiction(bucket)
+        codes = [c for c, name in self._DPA_COUNTRY.items() if name.casefold() == bucket.casefold()]
+        courts = [f"{prefix}-{code}" for code in codes for prefix in ("dpa", "court")]
+        courts.extend(c for c, name in self._BODY_JURISDICTIONS.items()
+                      if name.casefold() == bucket.casefold())
+        return sources, courts
+
+    def _held_instrument_titled(self, raw: str, bucket: str, *, timeout_ms=15_000) -> str | None:
         """The held legislation of THIS jurisdiction whose short title the caller wrote.
 
         Matches the normalised short title exactly — a citation is a name, not a search
@@ -6397,7 +6414,8 @@ class Facade:
         if not want:
             return None
         best: str | None = None
-        for row in self.list_documents(query=raw, doc_type="legislation", limit=60):
+        for row in self.list_documents(query=raw, doc_type="legislation", limit=60,
+                                       source_or_court=self._title_scope(bucket), timeout_ms=timeout_ms):
             title = _statutory_short_title(str(row.get("title") or ""))
             if normalise_title(title) != want:
                 continue
@@ -16766,7 +16784,8 @@ class Facade:
                         jurisdictions: list[str] | None = None,
                         year_from: int | None = None,
                         with_network: bool = True, year_to: int | None = None,
-                        timeout_ms: int = 15_000, cancel_check=None, agent_snapshot=False) -> dict:
+                        timeout_ms: int = 15_000, cancel_check=None, agent_snapshot=False,
+                        page_only: bool = False, tag: str | None = None) -> dict:
         """Free-text search over the gated scope, with literal quotation support."""
         import difflib
         import time
@@ -16830,6 +16849,8 @@ class Facade:
                         "tsquery": None, "scope": [], "facets": {}, "network": {},
                         "matched": [], "notes": notes or ["nothing in scope"]}
         filters: dict = {"source": allowed} if allowed else {}
+        if tag:
+            filters["tag"] = tag
         if jurisdiction_scope is not None:
             filters["source_or_court"] = jurisdiction_scope
         if doc_type:
@@ -16876,14 +16897,19 @@ class Facade:
             # Facets over the WHOLE result set, never the page. One metadata read
             # for every match, which also lets the client narrow a facet instantly
             # instead of asking the server again.
-            meta = (cat.documents_meta(res.matched, for_search_snapshot=True)
-                    if agent_snapshot else cat.documents_meta(res.matched))
-            facets = self._freetext_facets(meta)
             agent_rows = []
-            if (agent_snapshot and res.total > limit and len(res.matched) == res.total
-                    and not (res.error or res.truncated or res.scan_incomplete)):
+            snapshot = (agent_snapshot and res.total > limit and len(res.matched) == res.total
+                        and not (res.error or res.truncated or res.scan_incomplete))
+            # find() consumes only the displayed body hits. Fetching citation
+            # counts and facet metadata for up to 100k IDs can dwarf the search.
+            if snapshot:
                 from .fulltext.result_sets import build_rows
+                meta = cat.documents_meta(res.matched, for_search_snapshot=True)
                 agent_rows = build_rows(self, res.matched, meta, res.match_evidence)
+                if not agent_rows:
+                    return {"error": "Search results changed during retrieval. Run the search again."}
+            else:
+                meta = [] if page_only else cat.documents_meta(res.matched)
             # Without the citing-id lists: fetching those cost 10.6 seconds of a
             # 12-second search — 60 queries over `relations` with 900-element IN
             # lists — to pre-compute an answer for a facet click that usually never
@@ -16898,6 +16924,12 @@ class Facade:
                 except Exception:
                     network = {'available': False}
                     notes.append('Commonly cited authorities are unavailable for this search.')
+            if agent_rows:
+                # MCP builds its own page and facets from the verified snapshot.
+                return {"_agent_rows": agent_rows, "notes": [*notes, *res.notes],
+                        "network": network, "ranking_status": res.ranking_status,
+                        "search_route": res.route}
+            facets = self._freetext_facets(meta)
             items = []
             for h in res.hits:
                 doc = cat.get_document(h.doc_id)
@@ -17136,8 +17168,20 @@ class Facade:
             # refreshes one session could see "cited_by 7" in a search row and
             # "cited_by_count 8" on the same document a call later. Cheap here: this
             # page is at most 100 ids and it is one grouped aggregate.
-            cited = (cat.cited_by_counts(list(ids[:100])) if snapshot_rows is None else
-                     {sid: snapshot_rows[sid]["cited_by"] for sid in ids[:100]})
+            warnings = []
+            if snapshot_rows is not None:
+                cited = {sid: snapshot_rows[sid]["cited_by"] for sid in ids[:100]}
+            else:
+                try:
+                    with cat._maintenance_timeout(2000):
+                        cited = cat.cited_by_counts(list(ids[:100]))
+                except Exception as exc:
+                    if getattr(exc, "sqlstate", None) != "57014":
+                        raise
+                    # Even a single hit can have hundreds of thousands of citers.
+                    # An unavailable count must not turn into a reported zero.
+                    cited = None
+                    warnings.append("Live citation counts exceeded their time budget.")
             for doc_id in ids[:100]:
                 doc = cat.get_document(doc_id)
                 if not doc or not doc["payload_hash"]:
@@ -17215,7 +17259,7 @@ class Facade:
                     "char_start": at,
                     "anchor": (passages[0]["anchor"] if passages
                                else _segment_at(ts, doc, at)),
-                    "cited_by": cited.get(doc_id, 0),
+                    "cited_by": cited.get(doc_id, 0) if cited is not None else None,
                     "passages": passages,
                     "passage_count": len(passages),
                     **({"passage_count_is_lower_bound": True}
@@ -17223,7 +17267,7 @@ class Facade:
                                         or len(passages) == 12) else {}),
                     **({"passage_basis": "term_preview"} if evidence and evidence[1] is None else {}),
                 })
-        return {"items": items}
+        return {"items": items, **({"warnings": warnings} if warnings else {})}
 
     def freetext_for_agent(self, query: str, *, limit: int = 10, exact: bool = True,
                            jurisdictions: list[str] | None = None,
@@ -17280,9 +17324,10 @@ class Facade:
                 snapshot, rows, result_id=result_id, offset=offset, limit=limit,
                 passages=passages, shortlist=offset == 0)
         ids = [it["stable_id"] for it in res.get("items", [])]
-        hydrated = {h["stable_id"]: h
-                    for h in self.freetext_hydrate(ids=ids, query=query,
-                                                   exact=exact).get("items", [])}
+        page = self.freetext_hydrate(ids=ids, query=query, exact=exact)
+        hydrated = {h["stable_id"]: h for h in page.get("items", [])}
+        if page.get("warnings"):
+            res.setdefault("notes", []).extend(page["warnings"])
         items = []
         for it in res.get("items", []):
             h = hydrated.get(it["stable_id"], {})
