@@ -142,7 +142,116 @@ phrase-index scan also scans that list. A ready source and a valid GIN index can
 therefore still have slow candidate lookups.
 
 The admin endpoint `POST /jobs/merge-document-phrase-index` starts a durable job that
-merges pending body phrase keys into the existing index and refreshes its planner
-statistics. The job reports how many pages it merged. Plan for substantial disk I/O
+merges pending body and heading entries in the phrase and term indexes. It reports the
+page counts separately in `cleaned_by_index` and refreshes body-key planner statistics
+after a large merge. Plan for substantial disk I/O
 when the backlog is large. It can be cancelled and rerun, and keeps the stored
 document projections and search coverage in place.
+
+## MCP latency investigation, 25 December 2026
+
+An index can be current and a search can still take seconds. The PostgreSQL
+document index selects candidate IDs. The service then opens the corresponding
+text files, checks their hashes, verifies the query against the body and
+headings, ranks the confirmed documents, and builds the result page. MCP also
+prepares facets, common citations and a short-lived snapshot for larger results.
+
+The original pending-list merge and the interactive priority changes were
+already live for the baseline below. The four-phrase search found 371 candidates
+and 368 matches. The previous evaluator spent about 5.7 seconds evaluating
+alternatives against roughly 142 million characters. Rebuilding that same
+index would leave this cost in place.
+
+| Exact query | Verified documents | Before | After |
+| --- | ---: | ---: | ---: |
+| `"dark patterns" OR "deceptive design" OR "interface trompeuse" OR "manipulative Gestaltung"` | 368 | 7.732 s | 2.178 s |
+| `"Kelderluik"` | 364 | 0.666 s | 0.465 s |
+| `"Google Classroom" OR "Google Workspace for Education" OR "G Suite for Education"` | 89 | 1.153 s | 0.369 s |
+
+These are individual warm observations on the same live catalogue at
+`9137828` and `e20f634`. The read-only probe called `freetext_for_agent` with
+three results and one passage, including ranking and hydration. It replaced
+snapshot storage with a digest over sorted IDs, body hashes, offsets and
+heading evidence. Each pair of digests matched. This excludes the MCP
+transport and snapshot write. No production caches were flushed.
+
+Single-key alternatives now share a GIN overlap probe. Multi-key alternatives
+retain their conjunctions. Exact phrases joined only by OR use one regex
+search for the first matching passage. At most four verified body reads
+overlap per search. Other Boolean trees, relaxed terms and proximity still
+use the document evaluator. A multi-page MCP result hydrates only the page
+chosen from its verified snapshot.
+
+The same four-phrase query through the connected MCP client took 7.1 seconds
+after the final service restart and 2.7 seconds on repeat. Both returned the
+same 368 matches with relevance ranking. During a separate first request for
+`"Kelderluik"`, positional ranking exceeded its budget while all 364 matches
+were available. Always inspect both `match_complete` and `ranking_status`.
+These samples do not establish a percentile or cold-cache guarantee.
+
+### Operational checks
+
+1. Check index scope certification, stale entries and the pending list
+   separately. With `pgstattuple` installed, the pending page count is
+   available from `SELECT * FROM pgstatginindex('doc_search_body_keys_idx')`.
+   Current upkeep triggers at 8,192 pending body-key pages or 512 pages on
+   any of the other three GIN indexes. All four get checked for a backlog
+   of 65,536 pages. The merge session uses a 256 MiB maintenance memory
+   budget to make progress in smaller batches. Preserve any explicit
+   operator settings on the indexes.
+2. Inspect active SQL while reproducing a slow request. At startup two
+   dashboard queries counted the entire citation graph concurrently while a
+   taxonomy scan and jurisdiction drill queries competed for the same disk.
+   Startup now warms only the homepage roll-up. The two dashboards share
+   their count on demand. First visits to other panels can show a loading
+   state while their data is computed.
+3. Measure candidate selection, body reads and verification, ranking, citation
+   summaries and page rendering separately. Compare first and repeated MCP
+   requests with the same arguments and include result counts and any warnings.
+   Record concurrent imports, merges and sweeps. Use the durable benchmark for
+   longer runs.
+4. For persistent cold-read latency, benchmark an isolated copy of representative
+   tables and text on native storage and a block-backed container volume. Compare
+   random 8 KiB reads and end-to-end search latency under the same write load.
+   Validate a restore and rebuild platform-dependent indexes before considering
+   any migration. Keep the serving database in place during the comparison.
+
+`search` has a separate title and identifier path with a body fallback.
+Short German dockets can contain too few selective title trigrams. The supported
+BGH and BVerfG forms now use ECLI candidates and verify docket numbers and dates
+against the official metadata. Several decisions can share a docket.
+
+`lookup` and `citing_documents` skip the web reader's inherited-provision
+panel. With citations enabled, `cited_by_count_basis` distinguishes the direct
+and version-family count from the authority roll-up used for heavily cited
+documents. Mapped provisions of other instruments remain in the web reader.
+
+All four document GIN indexes participate in the same insert. During the
+release, a writer spent over 80 seconds in a document upsert while the term
+index had 517 pending pages. That list fell to 78 pages when the insert
+finished. Deferring cleanup on the body-key index alone left this stall
+possible. The durable upkeep job now drains all four lists, even when a term
+or heading list triggered it.
+
+Use `POST /jobs/prepare-search-indexes` to install the source/date index on a
+PostgreSQL deployment. A source-only listing requests the newest documents
+by effective date and stable ID. The old plan filtered a global date index
+until it had enough rows from that source. On the production source used by
+the EU title backfill, this timed out at 180 seconds. The partial index
+`documents_search_source_date_idx` starts with the source and orders only
+its eligible rows. It is built concurrently outside API startup.
+
+On 25 December the online job completed and the planner used this index for
+the 500-row EU listing. With 231 shared-buffer hits and 234 blocks read,
+PostgreSQL reported 22.7 ms of execution time. This measures the listing only.
+The scheduler now runs the whole-database planner refresh as a separate
+maintenance job at 02:00 UTC by default. The previous inline `ANALYZE` hit the
+three-minute request timeout after a restart. The background job has the
+maintenance timeout and reports its own failure without aborting the tick.
+
+The hybrid retrieval path also uses PostgreSQL full-text search over embedding
+chunks. This is independent of the document phrase index. Its keyword query
+previously ordered by fields from an unrelated table alias and hid the SQL
+failure as an empty list. To exercise both PostgreSQL test paths, supply
+`RAGLEX_TEST_POSTGRES_DSN` for disposable schemas and `RAGLEX_TEST_PG_URL` for a
+**separate disposable database**. The latter suite drops and recreates tables.

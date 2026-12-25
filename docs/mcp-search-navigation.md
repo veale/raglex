@@ -13,6 +13,15 @@ are alternatives. Repeat the filters and sort when using `next_offset`. Use `fac
 and `facet_offset` to see more values when only a few are shown. A large search can
 also run as a background MCP task and return the handle on completion.
 
+To apply new wording to a saved set, use
+`search_text(query='"Google Classroom"', within=result_set_id)`. The query
+checks every document in the original set, including later pages. Filters on a
+previous `search_text_refine` call apply to that view only. Repeat any desired
+filters on the new query. PostgreSQL checks the saved document identities and
+text hashes before applying those filters. If a member was withdrawn or its
+indexed text changed, repeat the original search to obtain a fresh handle.
+Use `search_text_refine` for metadata-only changes to avoid another text search.
+
 The handle is tied to the caller and lasts up to 15 minutes. The search query and its matching
 documents stay fixed for that handle. Citation filters use the currently resolved
 graph. The result describes the held and searchable scope. A facet's missing count
