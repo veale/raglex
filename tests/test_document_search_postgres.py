@@ -1038,3 +1038,31 @@ def test_title_edit_cannot_recertify_a_stale_body(indexed):
     cat.conn.execute("UPDATE doc_search_index SET version=0 WHERE doc_id='previous'")
     cat.update_document_fields('previous', {'title': 'Other title'}, curate=False)
     assert 'awaiting refresh' in search(cat, ts, 'text').error
+
+
+def test_large_document_terms_roundtrip_and_remain_searchable(indexed):
+    """The single-vector encoding used to accept this write but fail binary restore."""
+    cat, ts, add = indexed
+    text = "opening " + " ".join(f"lexeme{i:06d}continuation" for i in range(55_000)) + " endpoint"
+    add("large", text, [("Heading evidence", 0)])
+    raw = cat.conn.raw
+    assert raw.execute("SELECT count(*) AS n FROM doc_search_term_parts "
+                       "WHERE doc_id='large' AND stream='body'").fetchone()["n"] > 1
+    assert ids(cat, ts, "opening AND lexeme054999continuation") == {"large"}
+    assert ids(cat, ts, "endpoint AND NOT lexeme054999cont*") == set()
+    assert ids(cat, ts, '"Heading evidence" AND lexeme054999cont*') == {"large"}
+    for table in ("doc_search_index", "doc_search_term_parts"):
+        raw.execute(f"CREATE TEMP TABLE check_{table} (LIKE {table})")
+        with raw.cursor().copy(f"COPY {table} TO STDOUT (FORMAT BINARY)") as copy:
+            data = b"".join(copy)
+        with raw.cursor().copy(f"COPY check_{table} FROM STDIN (FORMAT BINARY)") as copy:
+            copy.write(data)
+        assert not raw.execute(
+            f"SELECT * FROM {table} EXCEPT SELECT * FROM check_{table}").fetchall()
+    cat.put_doc_headings("large", [("Updated label", 0)])
+    assert ids(cat, ts, "lexeme054999continuation") == {"large"}
+    raw.execute("UPDATE documents SET stable_id='renamed' WHERE stable_id='large'")
+    assert ids(cat, ts, "lexeme054999continuation") == {"renamed"}
+    add("renamed", "new short body")
+    assert ids(cat, ts, "lexeme054999continuation") == set()
+    assert not raw.execute("SELECT 1 FROM doc_search_term_parts").fetchall()

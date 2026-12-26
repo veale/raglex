@@ -306,3 +306,26 @@ stays stale. Direct SQL edits still trigger invalidation and require explicit
 reconciliation. Check `doc_search_index` for rows whose version differs from the
 current format when a previously working global search starts reporting that
 a payload needs refresh.
+
+### Oversized term vocabularies
+
+PostgreSQL 16 can accept a positionless vector created with
+`array_to_tsvector` whose total lexeme bytes exceed the 20-bit offset
+limit. A later text dump can report invalid UTF-8 and a binary restore can
+reject the vector. Affected documents in the December migration included
+very large guidance records. Their stored bodies, phrase keys and individual
+positional vectors were readable.
+
+The writer measures distinct lexeme bytes before aggregation. For an
+oversized stream, `doc_search_term_parts` keeps the fragment vectors and the
+parent's corresponding term field is empty. Each term can match any part.
+The same predicate is used for positive, negative, prefix and mixed queries.
+The original phrase keys and text verification path are unchanged. Heading
+edits replace only the heading fragments. A rename or deletion cascades from
+the document search row.
+
+Migrate the term fragments with the parent rows. If a backup excludes
+`doc_search_*`, regenerate them together. The single-row Myriad pilot CSV
+cannot carry additional vectors. The exporter flags a document that needs a
+local build rather than exporting incomplete search data. Previously stored
+normal search rows remain valid.

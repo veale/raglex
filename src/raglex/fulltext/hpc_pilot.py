@@ -219,6 +219,13 @@ def _compiled_rows(db, source, output, *, batched, on_progress=None, cancel_chec
                         raise ValueError(f"Index preparation did not publish {sid}")
                     count += 1
     compile_seconds = time.monotonic() - started
+    # The current shard format carries one vector per stream. Publishing only
+    # the parent row would silently lose part of the document's vocabulary.
+    overflow = db.execute(
+        "SELECT doc_id FROM doc_search_term_parts LIMIT 1").fetchone()
+    if overflow:
+        raise ValueError(f"Index {overflow['doc_id']} locally with build-document-search. "
+                         "The pilot CSV cannot represent a multipart term vector.")
     # Timestamp is a publication property. Exclude it from the row parity check.
     cols = _COLUMNS.removesuffix(",indexed_at") + ",'pilot' AS indexed_at"
     temporary = output.with_suffix(".tmp")
@@ -230,7 +237,7 @@ def _compiled_rows(db, source, output, *, batched, on_progress=None, cancel_chec
                 row_digest.update(data)
                 stream.write(data)
     temporary.replace(output)
-    db.execute("DROP TABLE doc_search_index,doc_search_sources,doc_search_projections,doc_search_build_failures,documents")
+    db.execute("DROP TABLE doc_search_term_parts,doc_search_index,doc_search_sources,doc_search_projections,doc_search_build_failures,documents")
     return {**_file_record(output, count), "row_sha256": row_digest.hexdigest(),
             "compile_seconds": round(compile_seconds, 3),
             "elapsed_seconds": round(time.monotonic() - started, 3)}

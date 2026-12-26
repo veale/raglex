@@ -155,13 +155,18 @@ def _publish_shard(db, textstore, directory, shard, number, cancel_check, *, gin
         verified_set = set(verified)
         db.execute("DELETE FROM doc_search_index WHERE doc_id=ANY(%s) AND version=0",
                    ([row["doc_id"] for row in created if row["doc_id"] not in verified_set],))
-        published = db.execute(
+        published_ids = db.execute(
             f"INSERT INTO doc_search_index ({_COLUMNS}) "
             f"SELECT {_PUBLISH_COLUMNS},now()::text FROM relay_rows WHERE doc_id=ANY(%s) ORDER BY doc_id "
             f"ON CONFLICT(doc_id) DO UPDATE SET {_UPDATE} "
             "WHERE doc_search_index.version<>%s OR doc_search_index.payload_hash<>EXCLUDED.payload_hash "
-            "OR doc_search_index.body_hash=''", (verified, VERSION),
-        ).rowcount
+            "OR doc_search_index.body_hash='' RETURNING doc_id", (verified, VERSION),
+        ).fetchall()
+        published = len(published_ids)
+        # Only replaced rows lose their previous local overflow fragments.
+        if published_ids:
+            db.execute("DELETE FROM doc_search_term_parts WHERE doc_id=ANY(%s)",
+                       ([row["doc_id"] for row in published_ids],))
         db.execute("DELETE FROM doc_search_build_failures f USING doc_search_index x "
                    "WHERE f.doc_id=x.doc_id AND f.doc_id=ANY(%s) AND x.version=%s", (verified, VERSION))
     return {"rows": shard["rows"], "published": published, "skipped": shard["rows"] - published,

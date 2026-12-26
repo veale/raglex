@@ -12,6 +12,17 @@ log = logging.getLogger(__name__)
 
 _COURT_SCOPE_LIMIT = 2_048
 
+PARTS_DDL = """
+CREATE TABLE IF NOT EXISTS doc_search_term_parts (
+    doc_id text NOT NULL REFERENCES doc_search_index(doc_id) ON DELETE CASCADE ON UPDATE CASCADE,
+    stream text NOT NULL,
+    part integer NOT NULL,
+    terms tsvector NOT NULL,
+    PRIMARY KEY (doc_id,stream,part)
+);
+CREATE INDEX IF NOT EXISTS doc_search_part_terms_idx ON doc_search_term_parts USING GIN(terms);
+"""
+
 DDL = """
 CREATE TABLE IF NOT EXISTS doc_search_index (
     doc_id TEXT PRIMARY KEY,
@@ -50,7 +61,7 @@ CREATE TABLE IF NOT EXISTS doc_search_build_failures (
     deferred_by TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS doc_search_build_failures_source_idx ON doc_search_build_failures(source);
-"""
+""" + PARTS_DDL
 
 
 def install(cat):
@@ -204,8 +215,28 @@ def _install(cat):
             cat.conn.execute("RESET lock_timeout")
 
 
-_VECTOR = ("array_to_tsvector(ARRAY(SELECT DISTINCT lexeme FROM unnest(?::text[]) AS body "
-           "CROSS JOIN LATERAL unnest(tsvector_to_array(to_tsvector('english',body))) AS lexeme))")
+# PG16 array_to_tsvector can construct a vector whose lexeme offsets wrap
+# past 20 bits. It may be accepted on INSERT and fail only on pg_dump or COPY.
+# Count bytes after deduplication, before ever constructing that vector.
+_VECTOR = """(SELECT CASE WHEN coalesce(sum(octet_length(lexeme)),0) <= 1048575
+                  THEN array_to_tsvector(coalesce(array_agg(lexeme), ARRAY[]::text[])) END
+             FROM (SELECT DISTINCT lexeme FROM unnest(?::text[]) AS body
+                   CROSS JOIN LATERAL unnest(tsvector_to_array(to_tsvector('english',body)))
+                   AS lexeme) words)"""
+
+
+def _replace_parts(cat, doc_id, streams):
+    # Each fragment already fits to_tsvector. Keeping the same fragmentation
+    # preserves term membership, including prefixes and negative clauses.
+    cat.conn.execute("DELETE FROM doc_search_term_parts WHERE doc_id=? AND stream=ANY(?::text[])",
+                     [doc_id, list(streams)])
+    for stream, fragments in streams.items():
+        if fragments:
+            cat.conn.execute(
+                "INSERT INTO doc_search_term_parts (doc_id,stream,part,terms) "
+                "SELECT ?,?,n,strip(to_tsvector('english',fragment)) "
+                "FROM unnest(?::text[]) WITH ORDINALITY AS parts(fragment,n)",
+                [doc_id, stream, fragments])
 
 
 def put(cat, doc_id, text, headings, *, expected_hash=None, expected_segment_hash=None):
@@ -244,24 +275,34 @@ def put(cat, doc_id, text, headings, *, expected_hash=None, expected_segment_has
         return False
     labels = [str(label).replace('\x00', '\ufffd') for label, _ in headings]
     fragments = [text[a:b] for a, b in _fts_parts(text, 120_000)]
-    cat.conn.execute(
+    overflow = cat.conn.execute(
+        f'WITH v AS MATERIALIZED (SELECT {_VECTOR} AS body,{_VECTOR} AS heading) '
         'INSERT INTO doc_search_index '
         '(doc_id,payload_hash,body_hash,version,body_terms,heading_terms,body_keys,heading_keys,headings_json,indexed_at) '
-        f'VALUES (?,?,?,?,{_VECTOR},{_VECTOR},?::bigint[],?::bigint[],?,?) '
+        "SELECT ?,?,?,?,coalesce(body,''::tsvector),coalesce(heading,''::tsvector),"
+        '?::bigint[],?::bigint[],?,? FROM v '
         'ON CONFLICT(doc_id) DO UPDATE SET payload_hash=excluded.payload_hash,body_hash=excluded.body_hash,version=excluded.version,'
         'body_terms=excluded.body_terms,heading_terms=excluded.heading_terms,body_keys=excluded.body_keys,'
-        'heading_keys=excluded.heading_keys,headings_json=excluded.headings_json,indexed_at=excluded.indexed_at',
-        [doc_id, row['payload_hash'] or '', body_hash, VERSION, fragments, labels, literal_keys([text]),
-         literal_keys(labels), json.dumps(headings), datetime.now(timezone.utc).isoformat()])
+        'heading_keys=excluded.heading_keys,headings_json=excluded.headings_json,indexed_at=excluded.indexed_at '
+        'RETURNING (SELECT body IS NULL FROM v) AS body, (SELECT heading IS NULL FROM v) AS heading',
+        [fragments, labels, doc_id, row['payload_hash'] or '', body_hash, VERSION, literal_keys([text]),
+         literal_keys(labels), json.dumps(headings), datetime.now(timezone.utc).isoformat()]).fetchone()
+    _replace_parts(cat, doc_id, {'body': fragments if overflow['body'] else None,
+                                 'heading': labels if overflow['heading'] else None})
     return True
 
 
 def headings_changed(cat, doc_id, headings, *, certify=False):
     labels = [str(label).replace('\x00', '\ufffd') for label, _ in headings]
     # A headings-only refresh cannot certify a pending body as current.
-    cat.conn.execute(
-        f'UPDATE doc_search_index SET heading_terms={_VECTOR},heading_keys=?::bigint[],headings_json=?,version=? '
-        'WHERE doc_id=?', [labels, literal_keys(labels), json.dumps(headings), VERSION if certify else 0, doc_id])
+    overflow = cat.conn.execute(
+        f'WITH v AS MATERIALIZED (SELECT {_VECTOR} AS heading) '
+        "UPDATE doc_search_index SET heading_terms=coalesce(v.heading,''::tsvector),"
+        'heading_keys=?::bigint[],headings_json=?,version=? FROM v WHERE doc_id=? '
+        'RETURNING v.heading IS NULL AS heading',
+        [labels, literal_keys(labels), json.dumps(headings), VERSION if certify else 0, doc_id]).fetchone()
+    if overflow:
+        _replace_parts(cat, doc_id, {'heading': labels if overflow['heading'] else None})
 
 
 def scope_ready(cat, filters):
@@ -360,8 +401,12 @@ def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000
     def term_condition(term, bindings):
         clauses = []
         for q in normalized_query(term):
-            clauses.append('(x.body_terms @@ ?::tsquery OR x.heading_terms @@ ?::tsquery)')
-            bindings.extend([q, q])
+            # An uncorrelated array keeps this an indexed primary-key probe
+            # alongside the GIN scans. A correlated EXISTS can scan every row.
+            clauses.append('(x.body_terms @@ ?::tsquery OR x.heading_terms @@ ?::tsquery '
+                           'OR x.doc_id=ANY(ARRAY(SELECT doc_id FROM doc_search_term_parts '
+                           'WHERE terms @@ ?::tsquery)))')
+            bindings.extend([q, q, q])
         return '('+' AND '.join(clauses)+')' if clauses else 'FALSE'
     for i, leaf in enumerate(leaves):
         projections.append(term_condition(leaf, projection_params)+f' AS term_{i}')
