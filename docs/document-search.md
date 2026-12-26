@@ -192,6 +192,21 @@ matches were available. Always inspect both `match_complete` and
 `ranking_status`. These samples do not establish a percentile or cold-cache
 guarantee.
 
+On 26 December, with the GIN merge and the daily title backfill running
+together, the same MCP call on `c9a1961` took 13.2 and 6.1 seconds. Both
+returned all 368 matches in citation order. A third call after the title
+scan, with the merge still active, took 3.5 seconds and ranked all 368 by
+relevance. Cache state changed between calls too. These observations show
+the range a reader can encounter, without isolating the cost of either job.
+
+Background work yields at batch boundaries. A running PostgreSQL
+`gin_clean_pending_list` call continues while readers are active. The shared
+search heartbeat should age out within three seconds of the last reader.
+An idle MCP `subscriptions/listen` POST previously kept it alive for minutes
+and held up the citation sweep. The middleware now ignores that method while
+retaining priority for tool calls, including older clients without a method
+header.
+
 ### Operational checks
 
 1. Check index scope certification, stale entries and the pending list
