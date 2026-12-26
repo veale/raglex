@@ -1,0 +1,16 @@
+# Compose extends fragments. Keep the normal Compose database and its existing data.
+services:
+  database: {}
+  client:
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      RAGLEX_DB_URL: postgresql://postgres:${POSTGRES_PASSWORD:-raglex}@db:5432/raglex
+  backup:
+    entrypoint: ["/bin/sh", "-c"]
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      PGHOST: db
+      PGUSER: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD:-raglex}

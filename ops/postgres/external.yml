@@ -1,0 +1,40 @@
+# Keep libpq settings common to RagLex, the readiness check and the iMac pg_dump.
+# Keep passwords out of the URL so special characters need no URL encoding.
+x-connection: &connection
+  PGHOST: ${RAGLEX_EXTERNAL_DB_HOST:-host.docker.internal}
+  PGPORT: "${RAGLEX_EXTERNAL_DB_PORT:-5433}"
+  PGUSER: ${RAGLEX_EXTERNAL_DB_USER:-raglex}
+  PGPASSWORD: ${RAGLEX_EXTERNAL_DB_PASSWORD:?Set the external PostgreSQL password in the private .env}
+  PGCONNECT_TIMEOUT: "5"
+
+services:
+  # Unlike an inactive profile, scale zero also retires an existing db container
+  # during a full 'up'. The volume or bind-mounted cluster is left intact.
+  database:
+    scale: 0
+  client:
+    environment:
+      <<: *connection
+      # libpq fills in host, port, user and password from the PG* variables above.
+      RAGLEX_DB_URL: postgresql:///raglex
+    entrypoint: ["python", "-u", "/opt/raglex/wait_for_catalogue.py"]
+    volumes:
+      - type: bind
+        source: ./wait_for_catalogue.py
+        target: /opt/raglex/wait_for_catalogue.py
+        read_only: true
+        bind: {create_host_path: false}
+  backup:
+    environment: *connection
+    # The backup loop attempts a dump immediately on container restart. If the
+    # Mac is still starting it would otherwise miss the backup for an entire day.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        until [ "$$(psql -XAt -d raglex -c 'SELECT 1 FROM documents LIMIT 1')" = 1 ]; do
+          echo "[backup] waiting for external RagLex catalogue" >&2
+          sleep 10
+        done
+        exec /bin/sh -c "$$1"
+      - wait-for-catalogue

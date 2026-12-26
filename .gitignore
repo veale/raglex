@@ -15,6 +15,7 @@ raglex-design-docs/
 
 # RagLex runtime data — raw store + catalogue + settings.json (API keys / Zotero login).
 # Re-derivable from sources; settings.json holds SECRETS and must never be committed.
+.env
 /data/
 *.sqlite
 *.sqlite-journal

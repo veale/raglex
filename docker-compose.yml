@@ -1,28 +1,38 @@
 # RagLex stack. The data bind mount holds the raw + text stores and settings.json
-# (API keys / Zotero login, set via the UI). The catalogue can be the bundled
-# SQLite file (in ./data) or the Postgres spine below — flip with RAGLEX_DB_URL.
+# (API keys / Zotero login, set via the UI). Bundled PostgreSQL is the default.
+# For an existing external server see ops/postgres/README.md.
 services:
   db:
+    extends:
+      file: ./ops/postgres/${RAGLEX_DB_MODE:-bundled}.yml
+      service: database
     image: pgvector/pgvector:pg16        # Postgres 16 + pgvector (§7 production spine)
     environment:
-      POSTGRES_PASSWORD: raglex
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-raglex}
       POSTGRES_DB: raglex
     volumes:
       - pgdata:/var/lib/postgresql/data
     ports: ["55432:5432"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "raglex"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
 
   raglex-api:
+    extends:
+      file: ./ops/postgres/${RAGLEX_DB_MODE:-bundled}.yml
+      service: client
     init: true
     build: .
     command: ["raglex", "serve", "--host", "0.0.0.0", "--port", "8000"]
     ports: ["8000:8000"]
-    depends_on: [db]
+    restart: unless-stopped
     volumes:
       - ./data:/data            # ← bind mount: raw/, text/, settings.json
     environment:
       RAGLEX_DATA_DIR: /data
-      # Use the Postgres spine; omit to fall back to SQLite at /data/catalogue.sqlite
-      RAGLEX_DB_URL: postgresql://postgres:raglex@db:5432/raglex
       # PISTE (Légifrance + Judilibre). An app is issued FOUR values: an API key/secret
       # pair and an OAuth client id/secret pair. Judilibre takes either the key as
       # KeyId or an OAuth bearer; Légifrance is OAuth only. Without them the French
@@ -44,15 +54,16 @@ services:
   # A separate service so it survives API restarts. Tune the tick interval; each
   # watch has its own cadence, so a short tick just checks more often.
   raglex-scheduler:
+    extends:
+      file: ./ops/postgres/${RAGLEX_DB_MODE:-bundled}.yml
+      service: client
     init: true
     build: .
     command: ["raglex", "watch", "serve", "--interval", "900"]
-    depends_on: [db]
     volumes:
       - ./data:/data
     environment:
       RAGLEX_DATA_DIR: /data
-      RAGLEX_DB_URL: postgresql://postgres:raglex@db:5432/raglex
       # PISTE (Légifrance + Judilibre). An app is issued FOUR values: an API key/secret
       # pair and an OAuth client id/secret pair. Judilibre takes either the key as
       # KeyId or an OAuth bearer; Légifrance is OAuth only. Without them the French

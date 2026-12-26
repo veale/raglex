@@ -235,6 +235,10 @@ Configuration is driven by environment variables, defaulting under `./data`. Set
 bundled SQLite file; the catalogue detects the backend from the connection string. A local
 Postgres is available with `docker compose up db`.
 
+Compose defaults to `RAGLEX_DB_MODE=bundled`. To connect to a restored PostgreSQL
+catalogue on the host and run zero database containers, see the
+[external PostgreSQL and macOS restart guide](ops/postgres/README.md).
+
 ## Project layout
 
 The `core` package holds the jurisdiction-agnostic pieces: the document model, the adapter

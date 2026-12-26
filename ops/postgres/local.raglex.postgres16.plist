@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.raglex.postgres16</string>
+    <key>UserName</key>
+    <string>_postgres</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/opt/postgresql@16/bin/postgres</string>
+        <string>-D</string>
+        <string>/Volumes/RagLexPG/pg16</string>
+        <string>-h</string>
+        <string>127.0.0.1</string>
+        <string>-p</string>
+        <string>5433</string>
+        <string>-k</string>
+        <string>/Volumes/RagLexPG/pg16</string>
+    </array>
+    <!-- Run the foreground server directly. No initdb, pg_ctl or directory
+         creation on boot. A late external drive must leave the server waiting. -->
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+    <key>ExitTimeOut</key>
+    <integer>180</integer>
+    <key>StandardErrorPath</key>
+    <string>/var/log/raglex-postgres-startup.log</string>
+</dict>
+</plist>
