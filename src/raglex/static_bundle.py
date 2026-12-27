@@ -383,8 +383,25 @@ def last_run(config: Config | None = None) -> dict:
         return {}
 
 
+def _full_refresh_timestamp(run: dict) -> str | None:
+    # Older metadata has no separate full-refresh timestamp.
+    return run.get("full_refresh_at") or (run.get("finished_at") if run.get("refreshed") else None)
+
+
+def last_full_refresh_epoch(config: Config) -> float:
+    timestamp = _full_refresh_timestamp(last_run(config))
+    try:
+        return datetime.fromisoformat(timestamp).timestamp() if timestamp else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _record_last_run(facade: Facade, info: dict) -> None:
     try:
+        full_refresh_at = (info["finished_at"] if info.get("refreshed")
+                           else _full_refresh_timestamp(last_run(facade.config)))
+        if full_refresh_at:
+            info["full_refresh_at"] = full_refresh_at
         facade.update_settings({LAST_RUN_KEY: json.dumps(info, ensure_ascii=False)})
     except Exception:  # noqa: BLE001 — a bookkeeping failure must not fail the export
         pass

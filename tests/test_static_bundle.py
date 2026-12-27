@@ -375,17 +375,20 @@ def test_rerender_reuses_the_built_payload(tmp_path, monkeypatch):
     settings = SettingsStore(config.settings_path)
     save_config(settings, {"items": [{"stable_id": "ukpga/2023/50", "slug": "osa"}]}, config)
     facade = Facade(config)
-    build_bundle(facade, {"zip": False})
+    first = build_bundle(facade, {"zip": False})
 
     calls: list[str] = []
     from raglex import static_bundle
 
+    assert static_bundle.last_full_refresh_epoch(config) > 0
     monkeypatch.setattr(static_bundle, "build_static_export_cache",
                         lambda *a, **k: calls.append("built"))
     save_config(settings, {"items": [
         {"stable_id": "ukpga/2023/50", "slug": "osa", "note": "A late addition."}]}, config)
-    build_bundle(facade, {"zip": False, "refresh": False})
+    rerender = build_bundle(facade, {"zip": False, "refresh": False})
 
+    assert rerender["refreshed"] is False
+    assert static_bundle.last_run(config)["full_refresh_at"] == first["finished_at"]
     assert calls == []  # nothing rebuilt
     assert "A late addition." in (tmp_path / "exports" / "site" / "osa.html").read_text()
 

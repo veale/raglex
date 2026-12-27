@@ -438,7 +438,15 @@ def cmd_watch(args: argparse.Namespace) -> int:
         analyze_label = "daily planner statistics"
         last_analyze = _last_started_epoch(f, "maintenance-run", label=analyze_label)
         last_maint = time.time()  # don't fire the maintenance pass at boot; wait a cadence
-        last_static_bundle = time.time()  # nor republish the export folder on every restart
+        from .static_bundle import last_full_refresh_epoch
+        bundle_label = "scheduled static export to folder"
+        # A redeploy must neither postpone an overdue rebuild nor run one again
+        # just because a recent attempt was interrupted. Render-only edits never
+        # advance the recorded full refresh.
+        last_static_bundle = max(
+            _last_started_epoch(f, "static-bundle", label=bundle_label),
+            last_full_refresh_epoch(f.config),
+        ) or time.time()
         # Same durable read as the pending docket below, for the opposite failure: seeded
         # to time.time(), a WEEKLY sweep never ran at all on a box that is redeployed more
         # often than weekly, because every restart pushed it another seven days out.
@@ -737,17 +745,16 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 # Writes the folder only: a scheduled run has no browser to hand a zip to.
                 with _watch_step("static-bundle"):
                     if (_sched_on("static-bundle")
-                            and time.time() - last_static_bundle
+                            and time.time() - max(last_static_bundle, last_full_refresh_epoch(f.config))
                             >= (_sched_min("static-bundle") or 10080) * 60):
-                        last_static_bundle = time.time()
                         from .static_bundle import load_config as _bundle_config
                         if _bundle_config(f.config).get("items"):
                             started = jobs.start(
-                                "static-bundle", "scheduled static export to folder",
-                                {"zip": False, "refresh": True})
+                                "static-bundle", bundle_label, {"zip": False, "refresh": True})
                             if started.get("error"):
                                 print(f"[watch] static bundle: {started['error']}")
-                            else:
+                            elif started.get("job_id"):
+                                last_static_bundle = time.time()
                                 print("[watch] static bundle: rebuilding the export folder")
                 # Weekly reverse sweep of Cellar's finite sector-0 catalogue. This is more
                 # efficient than walking every base act and asking whether it happens to
