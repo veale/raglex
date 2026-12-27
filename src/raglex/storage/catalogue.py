@@ -2388,6 +2388,7 @@ class Catalogue:
         if not base_id:
             return []
         anchor_sql = ""
+        indexed_sql = ""
         anchor_params: list[str] = []
         if anchor_exact:
             # ``replace`` + ``lower`` is deliberately portable between SQLite and
@@ -2415,22 +2416,39 @@ class Catalogue:
                 indexed_sql, indexed_params = _indexed_anchor_prefix_sql(norm, anchor_prefixes)
                 if indexed_sql:
                     anchor_sql, anchor_params = indexed_sql, indexed_params
+        relation_source = "relations r"
+        target_guard = "(r.dst_id = ? OR r.candidate_id = ?)"
+        source_params: list[str] = []
+        target_params = [base_id, base_id]
+        if indexed_sql:
+            # PostgreSQL otherwise pulls the common anchor predicate out of
+            # the OR and scans both whole-instrument indexes before filtering.
+            # The second branch admits candidate-only edges (including NULL
+            # dst_id), but excludes edges already selected by the first.
+            relation_source = (
+                f"(SELECT r.* FROM relations r WHERE r.dst_id = ?{anchor_sql} "
+                f"UNION ALL SELECT r.* FROM relations r "
+                f"WHERE r.candidate_id = ? AND r.dst_id IS DISTINCT FROM ?{anchor_sql}) r"
+            )
+            source_params = [base_id, *anchor_params, base_id, base_id, *anchor_params]
+            target_guard, target_params = "TRUE", []
+            anchor_sql, anchor_params = "", []
         pagerank = "COALESCE(a.pagerank, 0)" if ranked else "0"
         authority_join = "LEFT JOIN doc_authority a ON a.doc_id = r.src_id" if ranked else ""
         order = "src_pagerank DESC, r.relation_id" if ranked else "r.relation_id"
         # A generic plan cannot prove that a parameter belongs to the export's
         # partial index. Bind normally, but plan this anchor query with its values.
-        execution = {"prepare": False} if self.backend == "postgres" and anchor_sql else {}
+        execution = {"prepare": False} if self.backend == "postgres" and (anchor_sql or indexed_sql) else {}
         return self.conn.execute(
             f"""
             SELECT r.*, ? AS version_inherited_from_id,
                    ? AS version_inherited_current_id,
                    d.title AS version_inherited_from_title,
                    {pagerank} AS src_pagerank
-            FROM relations r
+            FROM {relation_source}
             LEFT JOIN documents d ON d.stable_id = ?
             {authority_join}
-            WHERE (r.dst_id = ? OR r.candidate_id = ?)
+            WHERE {target_guard}
               AND r.src_id NOT IN (?, ?)
               AND r.relationship_type IN (
                 'mentions','interprets','applies','considers','follows',
@@ -2442,9 +2460,9 @@ class Catalogue:
             {"" if limit is None else "LIMIT ?"}
             """,
             tuple((
-                base_id, version_id, base_id, base_id, base_id,
-                version_id, base_id,
-            ) + tuple(anchor_params) + (
+                base_id, version_id, *source_params, base_id, *target_params,
+                version_id, base_id, *anchor_params,
+            ) + (
                 () if limit is None else (max(1, int(limit)),)
             )),
             **execution,

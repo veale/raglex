@@ -1085,6 +1085,7 @@ def test_export_citation_indexes_follow_live_edges(indexed):
         "INSERT INTO relations(src_id,dst_id,candidate_id,dst_anchor,resolution_status) VALUES "
         "('direct','export-a',NULL,'Art. 15','resolved'),"
         "('projected',NULL,'base','Article 15(1)','pending'),"
+        "('both','base','base','Article 15(2)','resolved'),"
         "('second','export-b',NULL,'Article 15','resolved'),"
         "('other','export-b',NULL,'Article 16','resolved')")
 
@@ -1118,10 +1119,10 @@ def test_export_citation_indexes_follow_live_edges(indexed):
     prefixes = ["art15", "article15"]
     assert [r["src_id"] for r in cat.relations_to("export-a", anchor_prefixes=prefixes)] == ["direct"]
     assert [r["src_id"] for r in cat.version_inherited_mentions_for(
-        "export-a", anchor_prefixes=prefixes)] == ["projected"]
+        "export-a", anchor_prefixes=prefixes, ranked=False)] == ["projected", "both"]
     cat.conn.execute("UPDATE relations SET dst_anchor='Article 16' WHERE src_id='direct'")
     cat.conn.execute("UPDATE relations SET dst_anchor='Article 15' WHERE src_id='other'")
-    cat.conn.execute("DELETE FROM relations WHERE src_id='projected'")
+    cat.conn.execute("DELETE FROM relations WHERE src_id IN ('projected','both')")
     assert cat.relations_to("export-a", anchor_prefixes=prefixes) == []
     assert cat.version_inherited_mentions_for("export-a", anchor_prefixes=prefixes) == []
     assert {r["src_id"] for r in cat.relations_to("export-b", anchor_prefixes=prefixes)} == {"second","other"}
