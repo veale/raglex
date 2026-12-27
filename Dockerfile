@@ -65,12 +65,11 @@ RUN uv export --frozen --no-emit-project \
 # key for this layer, so a pin change still re-fetches while a code change does not.
 #
 # `|| true` on the deps step only: a missing optional font package must not fail the
-# build, but a missing BROWSER must, or the image silently ships unable to read Lords
-# reports and says so one skipped document at a time.
+# build, but a missing browser must. The legacy Camoufox entry point can install
+# Camoucat, which chooses its own cache path.
 RUN python -m playwright install-deps firefox || true
 RUN python -m camoufox fetch \
-    && python -c "import camoufox.sync_api" \
-    && du -sh /root/.cache/camoufox
+    && python -c "import camoufox.sync_api"
 
 # ── From here down is the only part a code change rebuilds ────────────────────
 COPY src ./src
