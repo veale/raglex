@@ -66,7 +66,7 @@ SINGLETON_KINDS = frozenset({
     "hpc-embed",
     # the whole point is serial: one maintenance pass at a time, never competing with itself
     "maintenance-run",
-    "prepare-search-indexes",
+    "prepare-search-indexes", "prepare-export-citation-indexes",
     # one publisher-paced walk over every held UK instrument and the global IA feed
     "backfill-uk-materials",
 })
@@ -382,6 +382,14 @@ def _static_bundle(facade, params, on_progress, cancel_check):
     return build_bundle(facade, params, on_progress, cancel_check)
 
 
+def _prepare_export_citation_indexes(facade, params, on_progress, cancel_check):
+    from .export_citation_indexes import prepare_for_bundle
+    from .static_bundle import load_config
+    return prepare_for_bundle(
+        facade, load_config(facade.config)["items"],
+        on_progress=on_progress, cancel_check=cancel_check, strict=True)
+
+
 def _harvest_source(facade, params, progress, cancel):
     verify = bool(params.get("verify_inventory"))
     if verify and (params.get("options") or {}).get("case_ids"):
@@ -489,6 +497,8 @@ def _mcp_search(facade, params, progress, cancel):
         if tool == "search_text":
             result = facade.freetext_for_agent(**args, timeout_ms=300_000,
                                                on_progress=progress, cancel_check=cancel)
+        elif tool == "web_freetext":
+            result = facade.freetext_search(**args, timeout_ms=300_000, cancel_check=cancel)
         else:
             result = facade.find(**args, timeout_ms=300_000)
     # Tool errors belong to the caller, not the corpus maintenance feedback queue.
@@ -664,6 +674,7 @@ RUNNERS: dict[str, Callable] = {
     # Serial DB maintenance + safe repair pass — diagnoses and works a queue of repairs/
     # rescans/roll-ups ONE at a time (never over-parallelises), no LLM. See maintenance.py.
     "maintenance-run": lambda f, p, cb, cancel: _maintenance(f, p, cb, cancel),
+    "prepare-export-citation-indexes": _prepare_export_citation_indexes,
     "prepare-search-indexes": lambda f, p, cb, cancel: f.prepare_search_indexes(
         on_progress=cb, cancel_check=cancel),
     # Decorate held Canadian decisions with CanLII metadata + citator edges —

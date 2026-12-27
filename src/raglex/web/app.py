@@ -10,18 +10,43 @@ Facade, so the two never drift.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import secrets
 import os
 import re
 import uuid as _uuid
 
-from fastapi import Body, FastAPI, File, Form, Query, Request, UploadFile
+from fastapi import Body, FastAPI, File, Form, Header, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 from ..config import Config
 from ..facade import Facade
 from ..jobs import JobManager
+
+
+class WebFullTextSearch(BaseModel):
+    q: str = Field(min_length=1, max_length=4096)
+    exact: bool = True
+    limit: int = Field(default=20, ge=1, le=100)
+    offset: int = Field(default=0, ge=0)
+    source: str | None = None
+    doc_type: str | None = None
+    court: str | None = None
+    jurisdiction: str | None = None
+    year_from: int | None = None
+
+    def search_args(self) -> dict:
+        def split(value: str | None):
+            return [x for x in (value or "").split(",") if x] or None
+
+        return dict(query=self.q, exact=self.exact, limit=self.limit, offset=self.offset,
+                    sources=split(self.source), doc_type=split(self.doc_type),
+                    court=split(self.court), jurisdictions=split(self.jurisdiction),
+                    year_from=self.year_from)
 
 
 def _reap_inprocess_jobs(facade: Facade) -> int:
@@ -755,6 +780,40 @@ def create_app(config: Config | None = None) -> FastAPI:
             sources=split(source) or None, doc_type=split(doc_type) or None,
             court=split(court) or None, jurisdictions=split(jurisdiction) or None,
             year_from=year_from)
+
+    @app.post("/freetext/start")
+    def freetext_start_ep(search: WebFullTextSearch, response: Response) -> dict:
+        """Run browser searches on the bounded search queue so an HTTP timeout cannot stop them."""
+        response.headers["Cache-Control"] = "no-store"
+        token = secrets.token_urlsafe(24)
+        started = _start_job("mcp-search", "Browser full-text search", {
+            "tool": "web_freetext", "args": search.search_args(),
+            "web_search_token_hash": hashlib.sha256(token.encode()).hexdigest(),
+        })
+        return {**started, **({"search_token": token} if started.get("job_id") else {})}
+
+    @app.get("/freetext/result/{job_id}")
+    def freetext_result_ep(job_id: str, response: Response,
+                           x_raglex_search_token: str = Header(default="")):
+        response.headers["Cache-Control"] = "no-store"
+        with facade._open() as (cat, _rs, _ts):
+            job = cat.get_job(job_id)
+        params = json.loads(job["params_json"] or "{}") if job and job["kind"] == "mcp-search" else {}
+        token_hash = hashlib.sha256(x_raglex_search_token.encode()).hexdigest()
+        if (params.get("tool") != "web_freetext"
+                or not hmac.compare_digest(params.get("web_search_token_hash", ""), token_hash)):
+            return JSONResponse({"error": "Search not found."}, status_code=404,
+                                headers={"Cache-Control": "no-store"})
+        status = job["status"]
+        if status == "queued":
+            jobs.poll()
+        if status == "done":
+            result = json.loads(job["result_json"] or "{}").get("search_result")
+            if result is not None:
+                return {"status": status, "result": result}
+        if status in {"queued", "running"}:
+            return {"status": status}
+        return {"status": status, "error": "Search did not finish. Please run it again."}
 
     @app.get("/documents/{stable_id:path}/search")
     def search_within_document_ep(stable_id: str, q: str, limit: int = 20,

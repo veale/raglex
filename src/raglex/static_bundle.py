@@ -1525,6 +1525,14 @@ def build_bundle(
         temporary.write_bytes(payload)
         temporary.replace(target)
 
+    citation_indexes = None
+    if refresh:
+        # Publish the fresh editions even if the optional database acceleration
+        # is interrupted. Every citer lookup still works through the live tables.
+        from .export_citation_indexes import prepare_for_bundle
+        citation_indexes = prepare_for_bundle(
+            facade, items, on_progress=on_progress, cancel_check=cancel_check)
+
     result = {
         "documents": len(entries),
         "output_dir": str(out_dir),
@@ -1538,6 +1546,7 @@ def build_bundle(
         "finished_at": _now().isoformat(timespec="seconds"),
         "started_at": started.isoformat(timespec="seconds"),
         "refreshed": bool(refresh),
+        **({"citation_indexes": citation_indexes} if citation_indexes is not None else {}),
         # Editions moved onto a newer consolidation by this run — the set changed which
         # text it publishes, which the operator should be told rather than discover.
         **({"repointed": repointed} if repointed else {}),

@@ -199,3 +199,35 @@ def test_case_admin_is_denied_to_readers(build):
     session=c.post('/auth/login',json={'password':'reader'}).json()
     assert c.get('/case-admin/preview',params={'citation':'[2026] EWHC 2776 (KB)'}).status_code==403
     assert c.post('/case-admin/action',json={'action':'purge'},headers={'x-raglex-csrf':session['csrf']}).status_code==403
+
+
+def test_browser_fulltext_job_requires_private_result_token(build, monkeypatch):
+    import time
+
+    from raglex.facade import Facade
+
+    def search(_self, query, *, timeout_ms, **kwargs):
+        assert query == "a broad search"
+        assert timeout_ms == 300_000
+        return {"items": [], "total": 0, "truncated": False}
+
+    monkeypatch.setattr(Facade, "freetext_search", search)
+    c = build(RAGLEX_READER_PASSWORD="reader-pw", RAGLEX_ADMIN_PASSWORD="admin-pw")
+    assert c.post("/freetext/start", json={"q": "a broad search"}).status_code == 401
+    csrf = c.post("/auth/login", json={"password": "reader-pw"}).json()["csrf"]
+    started = c.post("/freetext/start", json={"q": "a broad search"},
+                     headers={"X-RagLex-CSRF": csrf})
+    assert started.status_code == 200, started.text
+    payload = started.json()
+    path = "/freetext/result/" + payload["job_id"]
+    assert c.get(path).status_code == 404
+    assert c.get(path, headers={"X-RagLex-Search-Token": "different"}).status_code == 404
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        result = c.get(path, headers={"X-RagLex-Search-Token": payload["search_token"]})
+        assert result.status_code == 200
+        if result.json()["status"] == "done":
+            break
+        time.sleep(0.05)
+    assert result.headers["Cache-Control"] == "no-store"
+    assert result.json() == {"status": "done", "result": {"items": [], "total": 0, "truncated": False}}

@@ -434,12 +434,15 @@ export const api = {
   feedback: (status = "open") => req<any[]>(`/feedback?status=${encodeURIComponent(status)}`),
   setFeedback: (id: number, status = "resolved") =>
     req<any>(`/feedback/${id}/status`, { method: "POST", body: JSON.stringify({ status }) }),
-  freetext: (p: { q: string; exact?: boolean; limit?: number; offset?: number;
-                  source?: string; doc_type?: string; court?: string;
-                  jurisdiction?: string; year_from?: number }) =>
-    req<any>(`/freetext?${new URLSearchParams(
-      Object.entries(p).filter(([, v]) => v !== undefined && v !== "")
-        .map(([k, v]) => [k, String(v)])).toString()}`),
+  startFreetext: (p: { q: string; exact?: boolean; limit?: number; offset?: number;
+                       source?: string; doc_type?: string; court?: string;
+                       jurisdiction?: string; year_from?: number }, signal?: AbortSignal) =>
+    req<{ job_id?: string; search_token?: string; error?: string }>(
+      "/freetext/start", { method: "POST", body: JSON.stringify(p), signal }),
+  freetextResult: (id: string, searchToken: string, signal?: AbortSignal) =>
+    req<{ status: string; result?: any; error?: string }>(
+      `/freetext/result/${encodeURIComponent(id)}`,
+      { headers: { "X-RagLex-Search-Token": searchToken }, signal }),
   searchStatus: () => req<any>("/search/status"),
   freetextHydrate: (ids: string[], q: string, exact: boolean) =>
     req<{ items: any[] }>("/freetext/hydrate",

@@ -703,6 +703,17 @@ def anchor_norm_sql(column: str = "dst_anchor") -> str:
 
 
 ANCHOR_NORM_SQL = anchor_norm_sql()
+# Bound indexed keys to keep unusually long pinpoints within the btree tuple limit.
+ANCHOR_INDEX_LENGTH = 64
+
+
+def _indexed_anchor_prefix_sql(norm: str, prefixes: list[str] | None) -> tuple[str, list[str]]:
+    """An equivalent indexable guard for literal prefixes that fit the stored key."""
+    if not prefixes or any(len(p) > ANCHOR_INDEX_LENGTH or set(p) & {"%", "_", chr(92)}
+                           for p in prefixes):
+        return "", []
+    likes = " OR ".join(f"left({norm}, {ANCHOR_INDEX_LENGTH}) LIKE ?" for _ in prefixes)
+    return f" AND ({likes})", [prefix + "%" for prefix in prefixes]
 
 
 def _trailing_int(stable_id: str) -> int | None:
@@ -2400,9 +2411,16 @@ class Catalogue:
             anchor_sql = f" AND ({likes})"
             anchor_params.extend(prefix + "%" for prefix in (anchor_prefixes or []))
             anchor_params.extend(anchor_like or [])
+            if self.backend == "postgres" and not anchor_like:
+                indexed_sql, indexed_params = _indexed_anchor_prefix_sql(norm, anchor_prefixes)
+                if indexed_sql:
+                    anchor_sql, anchor_params = indexed_sql, indexed_params
         pagerank = "COALESCE(a.pagerank, 0)" if ranked else "0"
         authority_join = "LEFT JOIN doc_authority a ON a.doc_id = r.src_id" if ranked else ""
         order = "src_pagerank DESC, r.relation_id" if ranked else "r.relation_id"
+        # A generic plan cannot prove that a parameter belongs to the export's
+        # partial index. Bind normally, but plan this anchor query with its values.
+        execution = {"prepare": False} if self.backend == "postgres" and anchor_sql else {}
         return self.conn.execute(
             f"""
             SELECT r.*, ? AS version_inherited_from_id,
@@ -2429,6 +2447,7 @@ class Catalogue:
             ) + tuple(anchor_params) + (
                 () if limit is None else (max(1, int(limit)),)
             )),
+            **execution,
         ).fetchall()
 
     def version_combined_citer_count(self, version_id: str) -> int | None:
@@ -3493,11 +3512,17 @@ class Catalogue:
             anchor_sql = f" AND ({' OR '.join(clauses)})"
             params.extend(prefix + "%" for prefix in (anchor_prefixes or []))
             params.extend(anchor_like or [])
+            if self.backend == "postgres" and not anchor_like:
+                indexed_sql, indexed_params = _indexed_anchor_prefix_sql(ANCHOR_NORM_SQL, anchor_prefixes)
+                if indexed_sql:
+                    anchor_sql, params = indexed_sql, [dst_id, *indexed_params]
+        execution = {"prepare": False} if self.backend == "postgres" and anchor_sql else {}
         return self.conn.execute(
             "SELECT * FROM relations WHERE dst_id = ? AND resolution_status = 'resolved' "
             "AND relationship_type <> 'cited_by'"  # reverse-oriented scaffold
             f"{anchor_sql}",
             tuple(params),
+            **execution,
         ).fetchall()
 
     def cited_by_family_count(self, ids: list[str]) -> int:

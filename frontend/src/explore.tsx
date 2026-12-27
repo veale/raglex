@@ -398,6 +398,9 @@ export function FreeTextSearch({ open, full, initialQuery, onNavigate }:
     const timer = setInterval(read, 15000);
     return () => { active = false; clearInterval(timer); };
   }, []);
+  const activeSearch = useRef<AbortController | null>(null);
+  const [searchStatus, setSearchStatus] = useState("");
+  useEffect(() => () => activeSearch.current?.abort(), []);
   const ranInitial = useRef(false);
   useEffect(() => {
     if (full && initialQuery && !ranInitial.current) { ranInitial.current = true; run(); }
@@ -409,15 +412,38 @@ export function FreeTextSearch({ open, full, initialQuery, onNavigate }:
     // surface — appending hits below the corpus-shape table put them somewhere
     // nobody would look for them.
     if (onNavigate) { onNavigate(q); return; }
+    if (activeSearch.current) return;
+    const controller = new AbortController();
+    activeSearch.current = controller;
     setBusy(true);
+    setRes(null);
+    setSearchStatus("Starting search…");
     try {
-      const r = await api.freetext({ q, exact, limit: 20,
-                                     jurisdiction: only.join(",") });
-      window.dispatchEvent(new CustomEvent("raglex-freetext", { detail: { q, exact, res: r } }));
-      setRes(r);
+      const started = await api.startFreetext({ q, exact, limit: 20,
+                                               jurisdiction: only.join(",") }, controller.signal);
+      if (!started.job_id || !started.search_token) {
+        throw new Error(started.error || "Search could not start.");
+      }
+      while (!controller.signal.aborted) {
+        const next = await api.freetextResult(started.job_id, started.search_token, controller.signal);
+        if (next.status === "done" && next.result) {
+          window.dispatchEvent(new CustomEvent("raglex-freetext", { detail: { q, exact, res: next.result } }));
+          setRes(next.result);
+          break;
+        }
+        if (next.error) throw new Error(next.error);
+        setSearchStatus(next.status === "queued" ? "Waiting for a search slot…" : "Searching the corpus…");
+        await new Promise(resolve => setTimeout(resolve, 1250));
+      }
     } catch (e: any) {
-      setRes({ items: [], notes: [String(e?.message || e)] });
-    } finally { setBusy(false); }
+      if (!controller.signal.aborted) setRes({ items: [], notes: [String(e?.message || e)] });
+    } finally {
+      if (activeSearch.current === controller) activeSearch.current = null;
+      if (!controller.signal.aborted) {
+        setBusy(false);
+        setSearchStatus("");
+      }
+    }
   }
 
   const jurs: any[] = cov?.jurisdictions || [];
@@ -432,6 +458,7 @@ export function FreeTextSearch({ open, full, initialQuery, onNavigate }:
         <button className="primary" onClick={run} disabled={busy}>
           {busy ? "…" : "Search text"}</button>
       </div>
+      {searchStatus && <div className="ft-note muted" role="status">{searchStatus}</div>}
       <label className="ft-exact-top muted" title={exact
         ? 'a quoted phrase matches those characters — "duty of care" will not return "duties of care"'
         : 'a quoted phrase also matches stemmed forms — "duty of care" also returns "duties of care"'}>

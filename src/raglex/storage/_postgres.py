@@ -159,7 +159,7 @@ class PgConnShim:
         self.raw = raw
         self._pool = pool
 
-    def execute(self, sql: str, params=()):  # noqa: ANN001
+    def execute(self, sql: str, params=(), *, prepare=None):  # noqa: ANN001
         # With no params, pass None so psycopg skips placeholder processing —
         # otherwise a literal % in the SQL (LIKE 'para%') raises "only '%s' …
         # allowed as placeholders" even though nothing is being bound.
@@ -169,7 +169,8 @@ class PgConnShim:
         # SQL (LIKE 'dpa-%') must be doubled or it raises the same error — the
         # bug that 500'd every Explore drill with a kind filter. Escape first,
         # then translate the catalogue's portable ? placeholders.
-        return self.raw.execute(_bind_sql(sql), params)
+        options = {} if prepare is None else {"prepare": prepare}
+        return self.raw.execute(_bind_sql(sql), params, **options)
 
     # "CREATE INDEX IF NOT EXISTS <name>" — the statements that must be pre-checked
     # against the catalog rather than executed: Postgres acquires the table's SHARE

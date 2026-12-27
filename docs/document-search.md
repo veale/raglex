@@ -329,3 +329,27 @@ Migrate the term fragments with the parent rows. If a backup excludes
 cannot carry additional vectors. The exporter flags a document that needs a
 local build rather than exporting incomplete search data. Previously stored
 normal search rows remain valid.
+
+### Weekly exports and live citation lookups
+
+A full Static exports bundle rebuild also prepares two partial PostgreSQL
+indexes for the configured instruments, their identities, and their
+consolidation bases. It publishes the full export before preparing the indexes.
+A render-only run reuses the export payload and leaves the indexes alone.
+Unchanged coverage reuses the existing indexes. Changed coverage builds the
+replacement online before retiring the old pair. The
+`prepare-export-citation-indexes` job can prepare the same coverage without
+republishing the bundle.
+
+The indexes hold bounded normalized pinpoint keys. PostgreSQL maintains them
+when any citation is added, corrected, resolved or removed, including a change
+to a citation in an older document. Lookups still apply the live anchor-family,
+evidence, consolidation, and ranking rules. An export subset does not constrain
+live coverage, and an unavailable index leaves the original query available.
+
+The browser submits full-text searches to the bounded search worker and polls
+using a private result token. The browser shows whether the request is queued
+or searching and can receive a complete result after the synchronous API's
+15-second budget. The worker has a five-minute search budget and reports a
+timeout as an incomplete request if it still cannot complete. The synchronous
+API remains available to existing callers.

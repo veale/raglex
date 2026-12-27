@@ -81,6 +81,7 @@ READER_WRITE_ALLOW = frozenset({
     # the result COUNT and then an empty list ("nothing matches those filters") — these
     # two POST nothing: they are a page of snippets, and which of a result set cite a
     # given authority. They are POSTs only because a page of ids is too long for a URL.
+    "/freetext/start",       # a bounded, read-only search with a private result handle
     "/freetext/hydrate",
     "/freetext/cites-filter",
     "/refinement-flags",     # a reader flags a passage for an admin to action

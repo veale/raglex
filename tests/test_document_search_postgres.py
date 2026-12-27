@@ -1066,3 +1066,49 @@ def test_large_document_terms_roundtrip_and_remain_searchable(indexed):
     add("renamed", "new short body")
     assert ids(cat, ts, "lexeme054999continuation") == set()
     assert not raw.execute("SELECT 1 FROM doc_search_term_parts").fetchall()
+
+
+@pytest.mark.parametrize("indexed", ["full"], indirect=True)
+def test_export_citation_indexes_follow_live_edges(indexed):
+    from raglex.export_citation_indexes import prepare
+
+    cat, _ts, _add = indexed
+    cat.conn.execute(
+        "INSERT INTO documents(stable_id,source,doc_type,title,fetched_at) VALUES "
+        "('export-a','test','legislation','Act A','2026-01-01'),"
+        "('export-b','test','legislation','Act B','2026-01-01'),"
+        "('base','test','legislation','Base act','2026-01-01')")
+    cat.conn.execute(
+        "INSERT INTO relations(src_id,dst_id,relationship_type,resolution_status) "
+        "VALUES ('export-a','base','consolidates','resolved')")
+    cat.conn.execute(
+        "INSERT INTO relations(src_id,dst_id,candidate_id,dst_anchor,resolution_status) VALUES "
+        "('direct','export-a',NULL,'Art. 15','resolved'),"
+        "('projected',NULL,'base','Article 15(1)','pending'),"
+        "('second','export-b',NULL,'Article 15','resolved'),"
+        "('other','export-b',NULL,'Article 16','resolved')")
+
+    @contextmanager
+    def opened():
+        yield cat, None, None
+
+    f = SimpleNamespace(_open=opened)
+    first = prepare(f, ["export-a", "export-b"])
+    assert first["target_count"] == 3
+    assert prepare(f, ["export-b", "export-a"]) == first
+    plan = cat.conn.execute(
+        "SELECT i.indisvalid, pg_get_expr(i.indpred, i.indrelid) AS predicate FROM pg_index i "
+        "JOIN pg_class c ON c.oid=i.indexrelid WHERE c.relname IN (?,?) "
+        "AND i.indrelid='relations'::regclass", first["indexes"]).fetchall()
+    assert len(plan) == 2
+    assert all(row["indisvalid"] and "'base'" in row["predicate"] for row in plan)
+    prefixes = ["art15", "article15"]
+    assert [r["src_id"] for r in cat.relations_to("export-a", anchor_prefixes=prefixes)] == ["direct"]
+    assert [r["src_id"] for r in cat.version_inherited_mentions_for(
+        "export-a", anchor_prefixes=prefixes)] == ["projected"]
+    cat.conn.execute("UPDATE relations SET dst_anchor='Article 16' WHERE src_id='direct'")
+    cat.conn.execute("UPDATE relations SET dst_anchor='Article 15' WHERE src_id='other'")
+    cat.conn.execute("DELETE FROM relations WHERE src_id='projected'")
+    assert cat.relations_to("export-a", anchor_prefixes=prefixes) == []
+    assert cat.version_inherited_mentions_for("export-a", anchor_prefixes=prefixes) == []
+    assert {r["src_id"] for r in cat.relations_to("export-b", anchor_prefixes=prefixes)} == {"second","other"}
