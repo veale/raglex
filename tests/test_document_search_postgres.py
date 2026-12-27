@@ -1093,9 +1093,22 @@ def test_export_citation_indexes_follow_live_edges(indexed):
         yield cat, None, None
 
     f = SimpleNamespace(_open=opened)
-    first = prepare(f, ["export-a", "export-b"])
-    assert first["target_count"] == 3
-    assert prepare(f, ["export-b", "export-a"]) == first
+    editions = ["export-a", "export-b", *(f"export-z{n}" for n in range(115))]
+    first = prepare(f, editions)
+    assert first["target_count"] == 118
+    assert prepare(f, reversed(editions)) == first
+    # Even a large export set must leave PostgreSQL able to prove that an
+    # individual bound target implies the index's partial predicate.
+    from raglex.storage.catalogue import ANCHOR_INDEX_LENGTH, ANCHOR_NORM_SQL
+    cat.conn.execute("SET enable_seqscan=off")
+    with cat.conn.transaction():
+        cat.conn.execute("DROP INDEX relations_dst_idx")
+        query_plan = cat.conn.execute(
+            "EXPLAIN SELECT relation_id FROM relations WHERE dst_id=? "
+            f"AND left({ANCHOR_NORM_SQL}, {ANCHOR_INDEX_LENGTH}) LIKE ?",
+            ["export-b", "article15%"], prepare=False).fetchall()
+        assert any(first["indexes"][0] in row["QUERY PLAN"] for row in query_plan)
+    cat.conn.execute("RESET enable_seqscan")
     plan = cat.conn.execute(
         "SELECT i.indisvalid, pg_get_expr(i.indpred, i.indrelid) AS predicate FROM pg_index i "
         "JOIN pg_class c ON c.oid=i.indexrelid WHERE c.relname IN (?,?) "

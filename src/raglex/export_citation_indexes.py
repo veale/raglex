@@ -12,6 +12,9 @@ from .storage.catalogue import ANCHOR_INDEX_LENGTH, ANCHOR_NORM_SQL
 _INDEX = re.compile(r"relations_export_(?:dst|candidate)_[0-9a-f]{16}\Z")
 # Serialize redundant concurrent builds when a scheduled export overlaps a manual one.
 _LOCK = 806156461758279307
+# PostgreSQL's implication check treats a longer IN list as opaque. Keep each
+# branch small enough that dst_id = 'a law' can prove the partial predicate.
+_PREDICATE_BATCH_SIZE = 64
 
 
 def prepare(facade, law_ids, *, on_progress=None, cancel_check=None):
@@ -43,7 +46,7 @@ def prepare(facade, law_ids, *, on_progress=None, cancel_check=None):
 
             targets = sorted(ids)
             digest = hashlib.sha256(json.dumps(
-                [ANCHOR_NORM_SQL, ANCHOR_INDEX_LENGTH, targets],
+                [ANCHOR_NORM_SQL, ANCHOR_INDEX_LENGTH, _PREDICATE_BATCH_SIZE, targets],
                 ensure_ascii=False).encode()).hexdigest()[:16]
             indexes = {f"relations_export_{label}_{digest}": column for label, column
                        in (("dst", "dst_id"), ("candidate", "candidate_id"))}
@@ -64,14 +67,20 @@ def prepare(facade, law_ids, *, on_progress=None, cancel_check=None):
                     if name in states:
                         connection.execute(sql.SQL("DROP INDEX CONCURRENTLY {}").format(
                             sql.Identifier(name)))
+                    key = sql.Identifier(column)
+                    branches = [
+                        sql.SQL("{} IN ({})").format(
+                            key, sql.SQL(",").join(map(sql.Literal, targets[start:start + _PREDICATE_BATCH_SIZE])),
+                        )
+                        for start in range(0, len(targets), _PREDICATE_BATCH_SIZE)
+                    ]
                     connection.execute(sql.SQL(
                         "CREATE INDEX CONCURRENTLY {name} ON relations "
-                        "({column}, (left({anchor}, {length})) text_pattern_ops) "
-                        "WHERE {column} IN ({targets})"
+                        "({column}, (left({anchor}, {length})) text_pattern_ops) WHERE {predicate}"
                     ).format(
-                        name=sql.Identifier(name), column=sql.Identifier(column),
+                        name=sql.Identifier(name), column=key,
                         anchor=sql.SQL(ANCHOR_NORM_SQL), length=sql.Literal(ANCHOR_INDEX_LENGTH),
-                        targets=sql.SQL(",").join(map(sql.Literal, targets)),
+                        predicate=sql.SQL(" OR ").join(branches),
                     ))
                 # Keep the previous pair available until its replacement is valid.
                 for name in states.keys() - indexes.keys():
