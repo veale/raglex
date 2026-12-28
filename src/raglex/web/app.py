@@ -1109,6 +1109,14 @@ def create_app(config: Config | None = None) -> FastAPI:
         params = {k: v for k, v in (payload or {}).items() if k in ("source", "limit")}
         return _start_job("repair-mojibake", "repair mis-decoded text", params)
 
+    @app.post("/jobs/backfill-oj-pages")
+    def job_backfill_oj_pages_ep(payload: dict = Body(default={})) -> dict:
+        """Record each held EU act's Official Journal series, issue and first page, from
+        its stored masthead, the documents citing it, and CELLAR for the remainder.
+        ``offline`` leaves CELLAR out."""
+        params = {"offline": True} if (payload or {}).get("offline") else {}
+        return _start_job("backfill-oj-pages", "Official Journal pages for EU acts", params)
+
     @app.post("/jobs/repair-oj-wrapper-notices")
     def job_repair_oj_wrapper_notices_ep(payload: dict = Body(default={})) -> dict:
         """Re-fetch EU notices stored as the Official Journal issue's masthead instead of

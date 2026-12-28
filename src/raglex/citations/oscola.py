@@ -28,6 +28,8 @@ from typing import Any
 from ..adapters.bailii_corpus import slug_to_citation
 from .courts import COURT_ISSUED
 from .courts import lookup as courts_lookup
+from .oj_reference import META_KEY as _OJ_KEY
+from .oj_reference import oscola_tail
 
 # A run of citation text and whether OSCOLA sets it in italics (case names only).
 Part = dict[str, Any]
@@ -478,5 +480,10 @@ def cite(doc: Mapping, meta: Mapping | None = None) -> dict:
     # (e.g. "Data Protection Act 2018", or the full EU instrument name); italicise nothing.
     title = _clean_parenthetical_spacing((_get(doc, "title") or "").strip())
     if title:
+        published = oscola_tail(meta.get(_OJ_KEY))
+        if published:
+            # The EEA note is a remark printed under the title, not part of the name.
+            title = re.sub(r"\s*\(\s*Text with EEA relevance\.?\s*\)", "", title, flags=re.I)
+            return _pack([_run(title.rstrip(" .,") + published)])
         return _pack([_run(title)])
     return _pack([_run(str(_get(doc, "ecli") or _get(doc, "stable_id") or ""))])

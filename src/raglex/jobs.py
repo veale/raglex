@@ -128,6 +128,8 @@ RESUME_POLICIES = {
     "import-caselaw-zip": "deduplicate", "import-caselaw-dir": "deduplicate",
     "gap-scan": "deduplicate", "repair-au-cth": "deduplicate",
     "backfill-uk-materials": "checkpoint",
+    # keeps nothing between runs and writes only differences, so it starts over
+    "backfill-oj-pages": "deduplicate",
     # resumes from the persisted relation-id / tag cursors (see _resume_row)
     "finish-bulk-postprocess": "checkpoint",
     # resumes the whole-source reparse from the last stable_id checkpoint
@@ -640,6 +642,11 @@ RUNNERS: dict[str, Callable] = {
     "reparse-source": lambda f, p, cb, cancel: f.reparse_source(
         **{k: v for k, v in p.items() if not k.startswith("_")},
         on_progress=cb, cancel_check=cancel),
+    # Official Journal series, issue and first page for every held EU act. Idempotent,
+    # so an interrupted run simply starts again.
+    "backfill-oj-pages": lambda f, p, cb, cancel: __import__(
+        "raglex.oj_reference_backfill", fromlist=["run_oj_reference_backfill"]
+    ).run_oj_reference_backfill(f, p, cb, cancel),
     # Re-derive held CN/TN notices from their raw: the structured form, the docketed
     # title, and their citations (which were mined out of the old flat parse's text).
     # Re-fetch notices stored as the OJ issue's masthead instead of the notice itself

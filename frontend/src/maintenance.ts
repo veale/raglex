@@ -242,6 +242,14 @@ export const ACTIONS: Action[] = [
     when: "Once, for documents fetched before the encoding fix. New fetches cannot produce it.",
   },
   {
+    kind: "backfill-oj-pages",
+    label: "Add Official Journal pages",
+    group: "One-off migrations",
+    cadence: "one-off",
+    what: "Records the Official Journal series, issue and first page of each EU act, so its citation can include them. Reads the stored files and the documents citing each act, then asks CELLAR about the rest.",
+    when: "Once. Acts published since 1 October 2023 have no page.",
+  },
+  {
     kind: "repair-oj-wrapper-notices",
     label: "Re-fetch OJ wrapper notices",
     group: "One-off migrations",

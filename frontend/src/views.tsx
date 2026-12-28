@@ -3250,6 +3250,7 @@ export function DocumentView({ id, open, openGraph, pinpoint, navigationKey, onC
                     title={`open at ${doc.link_label}`}>{doc.link_label} ↗</a></>
           )}
         </div>
+        {doc.oj_reference_note && <p className="muted" role="note">{doc.oj_reference_note}</p>}
         <div className="doc-summary">
           <a className="summary-stat" title="Later documents that cite this one — the full list is at the foot of the page"
             onClick={() => {

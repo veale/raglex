@@ -25,6 +25,11 @@ def _escape(value: object) -> str:
     return "".join(escapes.get(c, c) for c in str(value))
 
 
+_DC_SOURCE_RE = re.compile(
+    rb"""<meta\s+name=["']DC\.source["']\s+content=["']Official Journal\s+(?:No\s*)?([LC]?)\s*"""
+    rb"""(\d+\s*I?)\s*,\s*\d{1,2}/\d{1,2}/(\d{4})\s*P\.\s*0*(\d+)""", re.I)
+
+
 def journal_reference(raw: bytes) -> dict:
     """Read only own Formex BIB.INSTANCE or the HTML publication header."""
     from bs4 import BeautifulSoup
@@ -34,12 +39,12 @@ def journal_reference(raw: bytes) -> dict:
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             # Wrapper files describe the OJ, while the act's BIB.INSTANCE gives its
             # starting page. Require both in the same instance, never mix members.
-            for name in archive.namelist():
-                if name.lower().endswith(".xml"):
-                    found = journal_reference(archive.read(name))
-                    if found:
-                        return found
-        return {}
+            found = [ref for name in archive.namelist() if name.lower().endswith(".xml")
+                     if (ref := journal_reference(archive.read(name)))]
+        # Each annex is a member with a first page of its own, and may be listed before
+        # the act: Regulation 1223/2009 begins on page 59 but its first member on 83.
+        paged = [ref for ref in found if str(ref.get("pages") or "").isdigit()]
+        return min(paged, key=lambda ref: int(ref["pages"])) if paged else (found or [{}])[0]
     if b"<BIB.INSTANCE" in raw:
         from xml.etree import ElementTree as ET
         try:
@@ -83,6 +88,13 @@ def journal_reference(raw: bytes) -> dict:
                 out["ambiguous"] = True
             return out
         return {}
+    # EUR-Lex's older pages state their own publication in the head, and nowhere in the
+    # body: 88% of the stored HTML acts, Directive 95/46 among them. The tag describes the
+    # page itself, so unlike an OJ reference in the text it cannot belong to another act.
+    match = _DC_SOURCE_RE.search(raw[:20000])
+    if match:
+        series, issue, year, page = (g.decode() for g in match.groups())
+        return dict(series=series, issue=issue.replace(" ", ""), year=year, pages=str(int(page)))
     soup = BeautifulSoup(raw, "html.parser")
     # The full-text rendition prints a masthead table rather than an OJ sentence:
     # "4.5.2016 | EN | Official Journal of the European Union | L 119/1".
@@ -111,6 +123,17 @@ def journal_reference(raw: bytes) -> dict:
         if match:
             return {"series": match[1], "year": match[2], "eid": f"{match[2]}/{match[3]}", "reference": line}
     return {}
+
+
+def _recorded_journal(ref: dict | None) -> dict | None:
+    """The backfilled reference, for an act whose own stored file does not state one."""
+    if not ref or ref.get("status"):
+        return None
+    if ref.get("eid"):
+        return {"series": ref["series"], "year": str(ref["year"]), "eid": ref["eid"],
+                "reference": f"OJ {ref['series']}, {ref['eid']}"}
+    return {"series": ref["series"], "issue": ref["issue"], "year": str(ref["year"]),
+            "pages": str(ref["page"])}
 
 
 def citation_key(doc: dict, fields: dict, jurisdiction: str) -> str:
@@ -278,6 +301,8 @@ def document_biblatex(facade, stable_id: str) -> dict:
                     journal = journal_reference(Path(doc["raw_path"]).read_bytes())
             except (OSError, ValueError, zipfile.BadZipFile):
                 pass
+            if not journal.get("eid") and not all(journal.get(k) for k in ("series", "issue", "pages")):
+                journal = _recorded_journal(meta.get("oj_reference")) or journal
         result = export_entry(doc, meta, facade._doc_bucket(doc["source"], doc.get("court")), journal=journal)
         if result is None:
             return {"supported": False}

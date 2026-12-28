@@ -186,6 +186,7 @@ def _progress(cb, **fields) -> None:
 
 from .citations.extractor import SHORTHAND_MIN_DOCS as _SHORTHAND_MIN_DOCS
 from .citations.extractor import valid_shorthand as _valid_shorthand
+from .citations.oj_reference import META_KEY as _OJ_KEY, withheld_note as _oj_withheld_note
 from .citations.oscola import cite as _oscola_cite
 from .config import Config
 from .core.models import (
@@ -2351,6 +2352,7 @@ class Facade:
                 "also_cited_as": also_cited[:10],
                 "meta": meta,
                 "rendition_notice": bailii_reader_notice(doc, meta),
+                "oj_reference_note": _oj_withheld_note(meta.get(_OJ_KEY)),
                 "cases_cited_count": len(cases_cited),
                 "statute_cited_count": len(statute_cited),
                 "tags": [dict(t) for t in cat.tags_for(stable_id)],
@@ -5382,6 +5384,9 @@ class Facade:
         elif d.get("source") == "gdprhub":
             out["text_note"] = _GDPRHUB_TEXT_NOTE
             out["original_sources"] = (doc.get("meta") or {}).get("original_sources") or []
+        oj_note = _oj_withheld_note((doc.get("meta") or {}).get(_OJ_KEY))
+        if oj_note:
+            out["oj_reference_note"] = oj_note
         if d.get("source") == "eu-legislation" and re.fullmatch(r"3\d{4}[A-Z]\d{4}", held_id):
             out["currency_warning"] = (
                 "This is the original/base act. Check legislative_status() and its "
