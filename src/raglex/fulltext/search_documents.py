@@ -172,6 +172,7 @@ def search(cat, ts, query, *, filters=None, exact=True, limit=25, offset=0,
             needs_lexemes = doc.positional_lexemes(parsed.node, exact)
             term_near = (isinstance(parsed.node, Near)
                          and isinstance(parsed.node.left, Term) and isinstance(parsed.node.right, Term))
+            adjacent_phrase = (not exact and isinstance(parsed.node, Phrase) and parsed.node.distance == 1)
             literal = _literal_alternatives(parsed)
             bodies = _candidate_bodies(ts, rows, requires_text)
             with closing(bodies):
@@ -201,14 +202,17 @@ def search(cat, ts, query, *, filters=None, exact=True, limit=25, offset=0,
                         continue
                     headings = json.loads(row['headings_json'])
                     streams = [text]+[label for label, _ in headings]
-                    tokens = [_WORD_CHARS.findall(stream) for stream in streams] if term_near else None
+                    tokens = ([_WORD_CHARS.findall(stream) for stream in streams]
+                              if term_near or adjacent_phrase else None)
                     if needs_lexemes:
                         words = (set().union(*tokens) if tokens is not None
                                  else {m.group() for stream in streams for m in _WORD_CHARS.finditer(stream)})
                         missing = {word for word in words if word not in lexical}
                         if missing:
                             lexical.update(storage.token_lexemes(cat, missing))
-                    if tokens is not None:
+                    if adjacent_phrase:
+                        evidence = doc.evaluate_adjacent_phrase(parsed.node, streams, tokens, words, lexical, deadline)
+                    elif term_near:
                         evidence = doc.evaluate_term_near(parsed.node, streams, tokens, words, lexical, deadline)
                     else:
                         membership = {doc.term_key(leaf): row[f'term_{i}'] for i, leaf in enumerate(leaves)}

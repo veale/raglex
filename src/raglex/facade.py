@@ -3975,6 +3975,12 @@ class Facade:
         if title in {"uk gdpr", "uk general data protection regulation", "uk data protection regulation"}:
             from .citations.grammars import UK_GDPR_ID
             return UK_GDPR_ID
+        from .adapters.eu_legislation import PRIMARY_LAW
+
+        for celex, instrument in PRIMARY_LAW.items():
+            names = (celex, instrument["title"], instrument["eli"], *instrument["aliases"])
+            if any(name.casefold() == title for name in names):
+                return celex
         return None
 
     @staticmethod

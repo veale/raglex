@@ -140,6 +140,50 @@ class Evidence:
     offsets: list[int] = field(default_factory=list)
 
 
+def _word_offsets(text, positions):
+    # Revisit the same tokenizer only after finding a match, so nonmatching
+    # documents need no character-offset arrays.
+    matches = _WORD_CHARS.finditer(text)
+    previous = -1
+    offsets = []
+    for position in positions:
+        offsets.append(next(islice(matches, position - previous - 1, None)).start())
+        previous = position
+    return offsets
+
+
+def evaluate_adjacent_phrase(node, streams, tokens, vocabulary, lexemes, deadline):
+    """Match a stemmed phrase at the default distance, preserving stopword slots."""
+    from ..storage.catalogue import FtsQueryError
+
+    # A stopword occupies a token position without constraining its spelling.
+    # Find a constrained slot with few surface forms and test only its occurrences.
+    accepted = {}
+    for i, word in enumerate(node.words):
+        wanted = set(lexemes[word])
+        if wanted:
+            accepted[i] = {token for token in vocabulary if wanted.issubset(lexemes[token])}
+    anchor = min(accepted, key=lambda i: len(accepted[i]))
+    checks = [(i, forms) for i, forms in accepted.items() if i != anchor]
+    for stream, words in enumerate(tokens):
+        if time.monotonic() > deadline:
+            raise FtsQueryError(VERIFICATION_TIMEOUT)
+        matching = []
+        for position in compress(range(len(words)), map(accepted[anchor].__contains__, words)):
+            start = position - anchor
+            if start >= 0 and start + len(node.words) <= len(words) and all(
+                    words[start+i] in forms for i, forms in checks):
+                matching.append(start)
+        if matching:
+            offsets = _word_offsets(streams[stream], matching)
+            if time.monotonic() > deadline:
+                raise FtsQueryError(VERIFICATION_TIMEOUT)
+            return Evidence(True, stream, offsets[0], offsets)
+    if time.monotonic() > deadline:
+        raise FtsQueryError(VERIFICATION_TIMEOUT)
+    return Evidence(False)
+
+
 def evaluate_term_near(node, streams, tokens, vocabulary, lexemes, deadline):
     """Reuse the lexical lookup's tokens and recover offsets only for matches."""
     from ..storage.catalogue import FtsQueryError
@@ -174,12 +218,7 @@ def evaluate_term_near(node, streams, tokens, vocabulary, lexemes, deadline):
         if matching:
             # The same tokenizer supplies both the word ordinals and the
             # character offsets. Body and each heading have separate ordinals.
-            matches = _WORD_CHARS.finditer(streams[stream])
-            previous = -1
-            offsets = []
-            for start in matching:
-                offsets.append(next(islice(matches, start - previous - 1, None)).start())
-                previous = start
+            offsets = _word_offsets(streams[stream], matching)
             if time.monotonic() > deadline:
                 raise FtsQueryError(VERIFICATION_TIMEOUT)
             return Evidence(True, stream, offsets[0], offsets)

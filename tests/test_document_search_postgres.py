@@ -37,7 +37,7 @@ def indexed(tmp_path, request):
             cat.conn.execute(f'ALTER TABLE documents ADD COLUMN {column} text')
     else:
         cat.conn.execute('CREATE TABLE documents(stable_id text primary key,payload_hash text,title text,'
-                     'source text,court text,doc_type text,decision_date text,has_text integer default 1,'
+                     'source text,court text,doc_type text,decision_date text,effective_date text,has_text integer default 1,'
                      'search_excluded integer default 0)')
         cat.conn.execute('CREATE TABLE doc_fts(doc_id text,part integer,char_start integer,char_end integer,'
                      'words integer,tsv tsvector,indexed_at text,primary key(doc_id,part))')
@@ -825,8 +825,10 @@ def test_mcp_snapshot_uses_verified_evidence_and_survives_ranking_timeout(indexe
         rec.ensure_payload_hash()
         cat.upsert_document(rec, text_path=str(ts.put(rec.payload_hash, text)))
         cat.put_doc_fts(sid, text, headings=[(title, 0)])
-    cat.conn.execute("UPDATE documents SET court='UKSC', decision_date='2021-01-01' WHERE stable_id='a'")
-    cat.conn.execute("UPDATE documents SET court='EWCA', decision_date='2023-01-01' WHERE stable_id='b'")
+    cat.conn.execute("UPDATE documents SET court='UKSC', decision_date='2021-01-01', "
+                     "effective_date='2021-01-01' WHERE stable_id='a'")
+    cat.conn.execute("UPDATE documents SET court='EWCA', decision_date='2023-01-01', "
+                     "effective_date='2023-01-01' WHERE stable_id='b'")
     monkeypatch.setattr(search_documents, 'rank_confirmed', lambda *args, **kw: (
         {}, 'Positional ranking exceeded its budget or was unavailable.'))
     facade = Facade(Config(data_dir=tmp_path, catalogue_path=':memory:',
@@ -1141,9 +1143,10 @@ def test_year_filtered_literal_phrase_keeps_complete_scope(indexed, monkeypatch,
     add("excluded", "duty of care", source="court")
     add("mismatch", "duty of care", source="court")
     add("other", "duty of care", source="other")
-    cat.conn.execute("UPDATE documents SET decision_date='2025-04-01'")
-    cat.conn.execute("UPDATE documents SET decision_date='2024-12-31' WHERE stable_id='early'")
-    cat.conn.execute("UPDATE documents SET decision_date='2026-01-01' WHERE stable_id='late'")
+    # Identifier-derived dates are searchable even when the publisher has no date.
+    cat.conn.execute("UPDATE documents SET effective_date='2025-04-01'")
+    cat.conn.execute("UPDATE documents SET effective_date='2024-12-31' WHERE stable_id='early'")
+    cat.conn.execute("UPDATE documents SET effective_date='2026-01-01' WHERE stable_id='late'")
     cat.conn.execute("UPDATE documents SET search_excluded=1 WHERE stable_id='excluded'")
     cat.conn.execute("UPDATE doc_search_index SET payload_hash='old' WHERE doc_id='mismatch'")
     monkeypatch.setattr(storage, "_SMALL_SCOPE_LIMIT", 1)
@@ -1184,13 +1187,61 @@ def test_small_year_scope_avoids_global_phrase_probe(indexed, monkeypatch):
     cat, ts, add = indexed
     add("present", "data protection", source="court")
     add("older", "data protection", source="court")
-    cat.conn.execute("UPDATE documents SET decision_date='2025-01-01' WHERE stable_id='present'")
-    cat.conn.execute("UPDATE documents SET decision_date='2024-01-01' WHERE stable_id='older'")
+    cat.conn.execute("UPDATE documents SET effective_date='2025-01-01' WHERE stable_id='present'")
+    cat.conn.execute("UPDATE documents SET effective_date='2024-01-01' WHERE stable_id='older'")
 
     def unexpected(*args, **kwargs):
         pytest.fail("a one-document date scope should use the ID lookup")
 
-    monkeypatch.setattr(storage, "_dated_phrase_candidates", unexpected)
+    monkeypatch.setattr(storage, "_literal_phrase_candidates", unexpected)
     assert ids(cat, ts, '"data protection"', filters={"source": ["court"], "year_from": 2025}) == {
         "present"
     }
+
+
+def test_undated_scoped_zero_uses_phrase_postings(indexed, monkeypatch):
+    from raglex.fulltext import storage
+
+    cat, ts, add = indexed
+    add("case", "Unrelated judgment", source="court")
+    plans = []
+    original = storage._literal_phrase_candidates
+
+    def traced(*args, **kwargs):
+        rows = original(*args, **kwargs)
+        plans.append(rows)
+        return rows
+
+    monkeypatch.setattr(storage, "_literal_phrase_candidates", traced)
+    assert ids(cat, ts, '"duty of care"', filters={"source": ["court"]}) == set()
+    assert plans == [[]]
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_stemmed_phrase_anchor_keeps_heading_and_overflow_membership(indexed, monkeypatch, overflow):
+    from raglex.fulltext import storage
+
+    cat, ts, add = indexed
+    add("body", "His rights to an effective remedy.", source="court")
+    add("heading", "The reasons follow", headings=[("Right to an effective remedy", 0)], source="court")
+    add("parts", "Rights to an effective remedy.", source="court")
+    add("separate", "Effective remedies.", headings=[("The right", 0)], source="court")
+    add("outside", "Right to an effective remedy.", source="other")
+    cat.conn.execute("UPDATE doc_search_index SET body_terms=''::tsvector WHERE doc_id='parts'")
+    cat.conn.execute("INSERT INTO doc_search_term_parts (doc_id,stream,part,terms) "
+                     "VALUES ('parts','body',1,to_tsvector('english','rights effective')), "
+                     "('parts','body',2,to_tsvector('english','remedy'))")
+    if overflow:
+        monkeypatch.setattr(storage, "_STEMMED_ANCHOR_LIMIT", 1)
+    plans = []
+    original = storage._stemmed_phrase_candidates
+
+    def traced(*args, **kwargs):
+        rows = original(*args, **kwargs)
+        plans.append(rows is None)
+        return rows
+
+    monkeypatch.setattr(storage, "_stemmed_phrase_candidates", traced)
+    assert ids(cat, ts, '"right to an effective remedy"', exact=False,
+               filters={"source": ["court"]}) == {"body", "heading", "parts"}
+    assert plans == [overflow]

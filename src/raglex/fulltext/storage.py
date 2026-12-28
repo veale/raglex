@@ -13,6 +13,7 @@ log = logging.getLogger(__name__)
 
 _SMALL_SCOPE_LIMIT = 2_048
 _PHRASE_FIRST_LIMIT = 8_192
+_STEMMED_ANCHOR_LIMIT = 250_000
 
 PARTS_DDL = """
 CREATE TABLE IF NOT EXISTS doc_search_term_parts (
@@ -376,12 +377,12 @@ def _snapshot_scope(cat, filters, timeout_ms):
 
 
 
-def _dated_phrase_candidates(cat, phrase_sql, bindings, filters, maximum, timeout_ms):
-    """Try the GIN keys before the date join when the phrase has a small posting set."""
+def _literal_phrase_candidates(cat, phrase_sql, bindings, filters, maximum, timeout_ms):
+    """Try a bounded phrase posting set before joining to the document scope."""
     from psycopg.errors import QueryCanceled
     from ..storage.catalogue import _apply_filters
 
-    # A year can make the planner drive the join from documents even when the
+    # Source and date filters can make the planner drive from documents when the
     # phrase would narrow it far more. Materialize a bounded phrase set before
     # joining, but send an overflow row instead of using a clipped set. For a
     # common phrase the normal date-driven plan can still be the better choice.
@@ -408,6 +409,41 @@ def _dated_phrase_candidates(cat, phrase_sql, bindings, filters, maximum, timeou
     return None if rows and rows[0]['exceeded'] else rows
 
 
+def _stemmed_phrase_candidates(cat, anchor, predicate, bindings, filters, maximum, timeout_ms):
+    """Keep all candidates while avoiding global bitmap intersections of common stems."""
+    from psycopg.errors import QueryCanceled
+    from ..storage.catalogue import _apply_filters
+
+    scope, scope_params = _apply_filters(
+        'SELECT d.stable_id,d.payload_hash FROM documents d WHERE d.has_text=1', [], filters)
+    # A heading or overflow part can supply the anchor, and the other terms can
+    # live in different parts. The verifier still checks the ordered whole text.
+    sql = (
+        'WITH scoped AS MATERIALIZED ('+scope+'), anchors AS MATERIALIZED ('
+        ' SELECT doc_id FROM ('
+        ' SELECT doc_id FROM doc_search_index WHERE version=? AND body_terms @@ ?::tsquery'
+        ' UNION ALL SELECT doc_id FROM doc_search_index WHERE version=? AND heading_terms @@ ?::tsquery'
+        ' UNION ALL SELECT doc_id FROM doc_search_term_parts WHERE terms @@ ?::tsquery'
+        ' ) a LIMIT ?'
+        '), overflow AS MATERIALIZED (SELECT EXISTS (SELECT 1 FROM anchors OFFSET ?) AS exceeded),'
+        ' eligible AS MATERIALIZED ('
+        ' SELECT d.stable_id,d.payload_hash FROM scoped d'
+        ' WHERE NOT (SELECT exceeded FROM overflow) AND d.stable_id IN (SELECT doc_id FROM anchors)'
+        ')'
+        ' SELECT x.doc_id,x.payload_hash,x.body_hash,x.headings_json,false AS exceeded'
+        ' FROM eligible d CROSS JOIN LATERAL (SELECT * FROM doc_search_index'
+        ' WHERE doc_id=d.stable_id OFFSET 0) x'
+        ' WHERE x.payload_hash=d.payload_hash AND x.version=? AND ('+predicate+')'
+        ' UNION ALL SELECT NULL,NULL,NULL,NULL,true FROM overflow WHERE exceeded LIMIT ?')
+    params = scope_params + [VERSION, anchor, VERSION, anchor, anchor, _STEMMED_ANCHOR_LIMIT+1,
+                             _STEMMED_ANCHOR_LIMIT, VERSION, *bindings, maximum+1]
+    try:
+        rows = cat._fts_query(sql, params, timeout_ms=timeout_ms)
+    except QueryCanceled:
+        return None
+    return None if rows and rows[0]['exceeded'] else rows
+
+
 def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000):
     """Compile a safe candidate superset, with independent term evidence columns.
 
@@ -416,8 +452,11 @@ def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000
     """
     from ..storage.catalogue import _apply_filters, FtsQueryError
     filters = filters or {}
-    dated_phrase = (parsed.exact and isinstance(parsed.node, Phrase)
+    root_phrase = isinstance(parsed.node, Phrase)
+    dated_phrase = (parsed.exact and root_phrase
                     and (filters.get('year_from') or filters.get('year_to')))
+    scoped_phrase = root_phrase and any(filters.get(key) for key in (
+        'source', 'source_or_court', 'doc_type', 'court', 'year_from', 'year_to', 'tag'))
     if "_within" in filters:
         scope = _snapshot_scope(cat, filters, timeout_ms)
     else:
@@ -437,9 +476,9 @@ def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000
         words = (lexical or {}).get(term.word, [])
         return ["'"+word.replace('\\', '\\\\').replace("'", "''")+"'"+
                 (':*' if term.prefix else '') for word in words]
-    def term_condition(term, bindings):
+    def lexeme_condition(queries, bindings):
         clauses = []
-        for q in normalized_query(term):
+        for q in queries:
             # An uncorrelated array keeps this an indexed primary-key probe
             # alongside the GIN scans. A correlated EXISTS can scan every row.
             clauses.append('(x.body_terms @@ ?::tsquery OR x.heading_terms @@ ?::tsquery '
@@ -448,11 +487,14 @@ def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000
             bindings.extend([q, q, q])
         return '('+' AND '.join(clauses)+')' if clauses else 'FALSE'
     for i, leaf in enumerate(leaves):
-        projections.append(term_condition(leaf, projection_params)+f' AS term_{i}')
+        projections.append(lexeme_condition(normalized_query(leaf), projection_params)+f' AS term_{i}')
+
+    def phrase_lexemes(node):
+        return list(dict.fromkeys(q for word in node.words for q in normalized_query(Term(word))))
 
     def condition(node):
         if isinstance(node, Term):
-            return term_condition(node, params)
+            return lexeme_condition(normalized_query(node), params)
         if isinstance(node, Phrase):
             if parsed.exact:
                 keys = phrase_keys(node)
@@ -460,8 +502,8 @@ def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000
                 return '(x.body_keys @> ?::bigint[] OR x.heading_keys @> ?::bigint[])'
             # Do not require phrase words in the same stored part. The source
             # evaluator supplies the positional evidence after narrowing.
-            branches = [condition(Term(w)) for w in node.words if (lexical or {}).get(w)]
-            return '('+' AND '.join(branches)+')' if branches else 'TRUE'
+            queries = phrase_lexemes(node)
+            return lexeme_condition(queries, params) if queries else 'TRUE'
         if isinstance(node, Not):
             # Only membership-only subtrees can safely be complemented here.
             if uncertain(node.child):
@@ -513,11 +555,23 @@ def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000
 
     predicate = condition(parsed.node)
     phrase_rows = None
-    if scope is None and dated_phrase:
+    if scope is None and scoped_phrase and parsed.exact:
         started = monotonic()
-        phrase_rows = _dated_phrase_candidates(
+        phrase_rows = _literal_phrase_candidates(
             cat, predicate, params, filters, maximum, max(1, min(4000, timeout_ms//2)))
         timeout_ms = max(1, timeout_ms-int(1000*(monotonic()-started)))
+    elif scope is None and scoped_phrase:
+        # A longer stem is a cheap selectivity hint. A cap and a deadline keep
+        # common anchors from costing an unbounded extra pass.
+        anchors = phrase_lexemes(parsed.node)
+        if len(anchors) > 1:
+            started = monotonic()
+            anchor = max(anchors, key=lambda q: (len(q), q))
+            remaining_params = []
+            remaining = lexeme_condition([q for q in anchors if q != anchor], remaining_params)
+            phrase_rows = _stemmed_phrase_candidates(
+                cat, anchor, remaining, remaining_params, filters, maximum, max(1, min(6000, timeout_ms//2)))
+            timeout_ms = max(1, timeout_ms-int(1000*(monotonic()-started)))
     projection = ','+','.join(projections) if projections else ''
     headings = ',x.headings_json' if requires_text else ''
     selection = 'SELECT x.doc_id,x.payload_hash,x.body_hash'+headings+projection

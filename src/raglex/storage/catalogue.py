@@ -864,11 +864,13 @@ def _apply_filters(sql: str, params: list, filters: dict | None) -> tuple[str, l
         vals = filters["court"]
         sql += f" AND lower(d.court) IN ({','.join('?' * len(vals))})"
         params.extend(v.casefold() for v in vals)
+    # The stored effective date also covers legislation and judgments whose
+    # year is known from their identifier but absent from publisher metadata.
     if filters.get("year_from"):
-        sql += " AND d.decision_date >= ?"
+        sql += " AND d.effective_date >= ?"
         params.append(f"{filters['year_from']}-01-01")
     if filters.get("year_to"):
-        sql += " AND d.decision_date < ?"
+        sql += " AND d.effective_date < ?"
         params.append(f"{int(filters['year_to']) + 1}-01-01")
     if filters.get("tag"):
         sql += " AND EXISTS (SELECT 1 FROM document_tags t WHERE t.doc_id = d.stable_id AND t.tag = ?)"

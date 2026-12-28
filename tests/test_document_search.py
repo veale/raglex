@@ -5,7 +5,7 @@ import pytest
 
 from raglex.fulltext.query import _WORD_CHARS, parse
 from raglex.fulltext.index import find_literal
-from raglex.fulltext.document import evaluate, evaluate_term_near, literal_keys, phrase_keys
+from raglex.fulltext.document import evaluate, evaluate_adjacent_phrase, evaluate_term_near, literal_keys, phrase_keys
 from raglex.fulltext.search_documents import _verified_text
 
 
@@ -136,6 +136,24 @@ def test_term_near_fast_path_preserves_general_evidence(query, streams):
     lexemes.update(negligence=['neglig'], negligently=['neglig'],
                    damages=['damag'], neglig=['neglig'])
     assert evaluate_term_near(parsed.node, streams, tokens, words, lexemes, float('inf')) == (
+        evaluate(parsed, streams, {}, lexemes=lexemes))
+
+
+@pytest.mark.parametrize('query, streams', [
+    ('"right to an effective remedy"', ['Rights for any effective remedies. Right to an effective remedy.']),
+    ('"right to an effective remedy"', ['Right to an effective', 'remedy', 'Rights to an effective remedy']),
+    ('"the right"', ['Rights', 'such rights and the right']),
+    ('"right to right"', ['Right to rights to right']),
+    ('"right to right"', ['Rights rights']),
+])
+def test_adjacent_stemmed_phrase_preserves_general_evidence(query, streams):
+    parsed = parse(query, exact=False)
+    tokens = [_WORD_CHARS.findall(text) for text in streams]
+    words = set().union(*tokens)
+    lexemes = {word: [word.lower()] for word in words | set(parsed.node.words)}
+    lexemes.update(to=[], an=[], the=[], right=['right'], rights=['right'], Right=['right'],
+                   Rights=['right'], remedy=['remedi'], remedies=['remedi'])
+    assert evaluate_adjacent_phrase(parsed.node, streams, tokens, words, lexemes, float('inf')) == (
         evaluate(parsed, streams, {}, lexemes=lexemes))
 
 

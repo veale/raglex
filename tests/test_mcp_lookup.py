@@ -68,6 +68,15 @@ def test_lookup_pincite_returns_a_passage_not_the_body():
     assert "passage" in r and "text_preview" not in r
 
 
+def test_charter_aliases_resolve_to_same_held_node_in_lookup_and_citing_documents():
+    f = _facade()
+    title = "Charter of Fundamental Rights of the European Union"
+    _doc(f, "12012P", "Rights and freedoms", title)
+    for citation in ("12012P/TXT", title, "EU Charter"):
+        assert f.lookup(citation=citation, autofetch=False)["stable_id"] == "12012P"
+        assert f.citing_documents(citation, anchor="Article 47")["target"] == "12012P"
+
+
 def test_search_within_document_bypasses_index_and_recovers_paragraph_anchor():
     f = _facade()
     body = ("1. First paragraph.\n\n2. Middle paragraph.\n\n"
