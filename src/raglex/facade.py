@@ -5160,17 +5160,25 @@ class Facade:
         # 3a. held → the rich answer
         if held_id:
             requested_held_id = held_id
+            official_case_redirect = False
             # A DATED ASK pins the read: never redirect it to today's consolidation,
             # which is the very text the caller said they did not want.
             if as_at and not pit:
                 held_id, pit = self.point_in_time_target(
                     held_id, as_at, autofetch=autofetch)
             with self._open() as (cat, _rs, _ts):
-                if (not original and not pit.get("as_at")
+                row = cat.get_document(held_id)
+                eu_case = row is not None and row["source"] == "eu-cellar"
+                if (not eu_case and not original and not pit.get("as_at")
                         and not cat.consolidation_base_for(held_id)):
                     current = cat.applicable_consolidation(held_id)
                     if current:
                         held_id = current[0]
+            if eu_case:
+                target = self.canonical_read_target(held_id)
+                if target.get("reason") == "official_eurlex_rendition":
+                    held_id = target["stable_id"]
+                    official_case_redirect = held_id != requested_held_id
             answer = self._lookup_held(
                 held_id, raw=raw, pincite=pincite, context=context,
                 cited_by=cited_by, similar=similar, fetched=fetched,
@@ -5192,11 +5200,12 @@ class Facade:
             if held_id != requested_held_id and not pit:
                 answer["requested_stable_id"] = requested_held_id
                 answer["canonical_read_redirected"] = True
-                answer["note"] = (
+                answer["note"] = ("Opened the official EUR-Lex judgment for this case."
+                                  if official_case_redirect else (
                     f"Opened the latest consolidation applicable today ({held_id}) "
                     f"instead of the base act ({requested_held_id}). "
                     "Pass original=true to inspect the original/base text instead."
-                )
+                ))
             return answer
         # 3b. not held → external links (the agent reads / scrapes it itself)
         if cand and cand.startswith(("eu:commission:", "edpb:", "a29wp/")):

@@ -94,6 +94,11 @@ def test_legacy_celex_alias_reads_the_official_ecli_rendition(facade):
     store(facade, ecli, ecli=ecli, celex='62001CJ0101')
     legacy = store(facade, 'euecj/2003/c10101', ecli=ecli, celex='62001CJ0101')
     assert facade.canonical_read_target(legacy.stable_id)['stable_id'] == ecli
+    for citation in ('62001CJ0101', legacy.stable_id):
+        lookup = facade.lookup(citation=citation, autofetch=False, cited_by=False, similar=False)
+        assert lookup['stable_id'] == ecli
+        assert lookup['requested_stable_id'] == legacy.stable_id
+        assert 'official EUR-Lex' in lookup['note']
     with facade._open() as (cat, _, __):
         assert cat.get_document(legacy.stable_id)['payload_hash'] == legacy.payload_hash
 
