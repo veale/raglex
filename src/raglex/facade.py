@@ -186,6 +186,7 @@ def _progress(cb, **fields) -> None:
 
 from .citations.extractor import SHORTHAND_MIN_DOCS as _SHORTHAND_MIN_DOCS
 from .citations.extractor import valid_shorthand as _valid_shorthand
+from .citations.oj_reference import META_KEY as _OJ_KEY, withheld_note as _oj_withheld_note
 from .citations.oscola import cite as _oscola_cite
 from .config import Config
 from .core.models import (
@@ -2126,6 +2127,14 @@ class Facade:
                         if target:
                             return {"requested_stable_id": stable_id, "stable_id": target,
                                     "redirected": True, "reason": "official_eurlex_rendition"}
+                ecli = doc["ecli"]
+                if ecli and ecli != stable_id:
+                    official = cat.get_document(ecli)
+                    if (official is not None and official["has_text"] and not official["search_excluded"]
+                            and official["source"] == doc["source"] and official["doc_type"] == doc["doc_type"]
+                            and not is_bailii_copy(official, cat.document_meta(ecli))):
+                        return {"requested_stable_id": stable_id, "stable_id": ecli,
+                                "redirected": True, "reason": "official_eurlex_rendition"}
             if original and doc["source"] == "uk-legislation" \
                     and doc["doc_type"] == "legislation" \
                     and not cat.consolidation_base_for(stable_id):
@@ -2343,6 +2352,7 @@ class Facade:
                 "also_cited_as": also_cited[:10],
                 "meta": meta,
                 "rendition_notice": bailii_reader_notice(doc, meta),
+                "oj_reference_note": _oj_withheld_note(meta.get(_OJ_KEY)),
                 "cases_cited_count": len(cases_cited),
                 "statute_cited_count": len(statute_cited),
                 "tags": [dict(t) for t in cat.tags_for(stable_id)],
@@ -4042,7 +4052,7 @@ class Facade:
         if docket is not None:
             sid = docket[0]["stable_id"] if len(docket) == 1 else None
             return sid, sid
-        cand = self._named_instrument(raw)
+        cand = self._named_instrument(raw) or self._named_eu_case(raw)
         hits = extract_citations(raw)
         if not cand and hits and hits[0].candidate_id:
             cand = hits[0].candidate_id
@@ -4057,6 +4067,12 @@ class Facade:
         if held is None and cand is None:
             held = cand = self._fr_code_parent(raw)
         return held, cand
+
+    @staticmethod
+    def _named_eu_case(raw: str) -> str | None:
+        # The two Schrems rulings are different authorities; require the numeral.
+        return {"schrems i": "ECLI:EU:C:2015:650",
+                "schrems ii": "ECLI:EU:C:2020:559"}.get(raw.strip().casefold())
 
     # How many citing rows a browsable page carries, and how much snippet text each — kept
     # small so a page of citers is token-cheap; the agent pages/narrows to see more.
@@ -4984,11 +5000,11 @@ class Facade:
                                    for row in docket],
                     "note": ("Several decisions share that docket. Supply a date or a stable ID."
                              if docket else "No matching official docket and date found in de-rii.")}
-        cand = docket[0]["stable_id"] if docket else self._named_instrument(raw)
+        cand = docket[0]["stable_id"] if docket else self._named_instrument(raw) or self._named_eu_case(raw)
         want_bucket = None
         if cand is None:
             raw, want_bucket = self._jurisdiction_qualifier(raw)
-            cand = self._named_instrument(raw)
+            cand = self._named_instrument(raw) or self._named_eu_case(raw)
         # 1. resolve to a candidate id — the citation as written, an ECLI/CELEX, or a slug
         cluster = re.fullmatch(
             r"https?://(?:www\.)?courtlistener\.com/opinion/(\d+)(?:/[^?#]*)?(?:[?#].*)?"
@@ -5368,6 +5384,9 @@ class Facade:
         elif d.get("source") == "gdprhub":
             out["text_note"] = _GDPRHUB_TEXT_NOTE
             out["original_sources"] = (doc.get("meta") or {}).get("original_sources") or []
+        oj_note = _oj_withheld_note((doc.get("meta") or {}).get(_OJ_KEY))
+        if oj_note:
+            out["oj_reference_note"] = oj_note
         if d.get("source") == "eu-legislation" and re.fullmatch(r"3\d{4}[A-Z]\d{4}", held_id):
             out["currency_warning"] = (
                 "This is the original/base act. Check legislative_status() and its "
@@ -16855,6 +16874,18 @@ class Facade:
 
         from .fulltext import index as fts
 
+        if year_from is not None and year_to is not None and year_from > year_to:
+            return {"error": "year_to must be at least year_from."}
+        if sources:
+            from .adapters.registry import ADAPTERS, SOURCE_INFO
+            requested = set(sources) - {"*"}
+            unknown_sources = requested - ADAPTERS.keys() - SOURCE_INFO.keys()
+            if unknown_sources:
+                unknown_sources.difference_update(self._all_sources())
+            if unknown_sources:
+                return {"error": f"Unknown source: {', '.join(sorted(unknown_sources))}.",
+                        "notes": ["Use search_coverage() to find indexed source keys."]}
+
         # NOT freetext_scope(): that computes per-source coverage, which is a GROUP BY
         # over all 4.97M documents joined against a DISTINCT over the index — a
         # reporting query, run here on every keystroke-speed search. The search only
@@ -16897,8 +16928,17 @@ class Facade:
             country_codes = sorted(c for c, name in self._DPA_COUNTRY.items() if name in want)
             jurisdiction_courts = [f"{prefix}-{code}"
                                    for code in country_codes for prefix in ("dpa", "court")]
+            # A document-specific court assignment takes precedence over its
+            # publisher's jurisdiction, just as it does in the returned facets.
+            body_courts = list(self._BODY_JURISDICTIONS)
+            jurisdiction_courts.extend(c for c, name in self._BODY_JURISDICTIONS.items() if name in want)
+            jurisdiction_courts = sorted({c for c in jurisdiction_courts if self._doc_bucket("", c) in want})
             jurisdiction_scope = {"sources": jurisdiction_sources,
-                                  "courts": jurisdiction_courts}
+                                  "courts": jurisdiction_courts,
+                                  "body_courts": body_courts,
+                                  "unmapped_eu_courts": "European Union" in want,
+                                  "known_courts": [*body_courts, *(f"{prefix}-{c}"
+                                      for c in self._DPA_COUNTRY for prefix in ("dpa", "court"))]}
             if unknown:
                 notes.append(
                     f"no indexed source lies in {', '.join(unknown)} — "

@@ -316,7 +316,7 @@ def scope_ready(cat, filters):
     filters = filters or {}
     sources = set(filters.get('source') or [])
     alternatives = filters.get('source_or_court') or {}
-    if alternatives and not alternatives.get('courts'):
+    if alternatives and not alternatives.get('courts') and not alternatives.get('unmapped_eu_courts'):
         narrowed = set(alternatives.get('sources') or [])
         sources = sources & narrowed if sources else narrowed
     return bool(sources) and sources <= ready
@@ -336,18 +336,19 @@ def readiness(cat, filters, *, timeout_ms=15_000):
                             'No complete result is available; run build-document-search.')
 
 
-def _small_document_scope(cat, filters, timeout_ms):
+def _small_document_scope(cat, filters, timeout_ms, *, maximum=None):
     from psycopg.errors import QueryCanceled
     from ..storage.catalogue import _apply_filters
 
     sql, params = _apply_filters(
         'SELECT d.stable_id,d.payload_hash FROM documents d WHERE d.has_text=1', [], filters)
+    limit = _SMALL_SCOPE_LIMIT if maximum is None else maximum
     try:
-        rows = cat._fts_query(sql+' LIMIT ?', params+[_SMALL_SCOPE_LIMIT+1],
-                              timeout_ms=min(timeout_ms, 250))
+        rows = cat._fts_query(sql+' LIMIT ?', params+[limit+1],
+                              timeout_ms=min(timeout_ms, 3500 if maximum else 250))
     except QueryCanceled:
         return None
-    return rows if len(rows) <= _SMALL_SCOPE_LIMIT else None
+    return rows if len(rows) <= limit else None
 
 
 def _snapshot_scope(cat, filters, timeout_ms):
@@ -457,14 +458,23 @@ def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000
                     and (filters.get('year_from') or filters.get('year_to')))
     scoped_phrase = root_phrase and any(filters.get(key) for key in (
         'source', 'source_or_court', 'doc_type', 'court', 'year_from', 'year_to', 'tag'))
+    dated_positional = (filters.get('year_from') or filters.get('year_to')) and (
+        (root_phrase and not parsed.exact) or
+        (parsed.exact and isinstance(parsed.node, And) and
+         all(isinstance(child, Phrase) for child in parsed.node.children)))
     if "_within" in filters:
         scope = _snapshot_scope(cat, filters, timeout_ms)
     else:
         readiness(cat, filters, timeout_ms=timeout_ms)
         # A narrow date/source scope can make a common phrase cheap to test by
         # document ID. Check that before spending work on the global GIN bitmap.
-        scope = (_small_document_scope(cat, filters, timeout_ms)
-                 if filters.get('court') or dated_phrase else None)
+        if dated_positional:
+            started = monotonic()
+            scope = _small_document_scope(cat, filters, timeout_ms, maximum=_PHRASE_FIRST_LIMIT)
+            timeout_ms = max(1, timeout_ms-int(1000*(monotonic()-started)))
+        else:
+            scope = (_small_document_scope(cat, filters, timeout_ms)
+                     if filters.get('court') or dated_phrase else None)
     projection_params = []
     params = []
     requires_text = needs_text(parsed.node)
@@ -578,14 +588,14 @@ def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000
     # stable_id uniquely identifies the index row. Keep the payload check as a
     # filter so the planner cannot use a second, more expensive join key. A hash
     # mismatch still excludes the row before the candidate limit.
-    predicate = (' WHERE x.version=? '
+    normal_predicate = (' WHERE x.version=? '
                  'AND CASE WHEN x.payload_hash=d.payload_hash THEN TRUE ELSE FALSE END '
                  'AND ('+predicate+')')
     if phrase_rows is not None:
         rows = phrase_rows
     elif scope is None:
         sql = (selection+' FROM doc_search_index x JOIN documents d ON d.stable_id=x.doc_id '
-               +predicate+' AND d.has_text=1')
+               +normal_predicate+' AND d.has_text=1')
         sql, params = _apply_filters(sql, projection_params+[VERSION]+params, filters)
         rows = cat._fts_query(sql+' LIMIT ?', params+[maximum+1], timeout_ms=timeout_ms)
     elif not scope:
@@ -593,9 +603,12 @@ def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000
     else:
         # A whole-corpus bitmap can take seconds for a common term or prefix.
         # OFFSET keeps the stable-ID lookup inside the already bounded scope.
+        # Walk the index in key order when the scope has thousands of documents.
+        scope = sorted(scope, key=lambda row: row['stable_id'])
         sql = (selection+' FROM unnest(?::text[],?::text[]) AS d(stable_id,payload_hash) '
                'CROSS JOIN LATERAL (SELECT * FROM doc_search_index t '
-               'WHERE t.doc_id=d.stable_id OFFSET 0) x'+predicate)
+               'WHERE t.doc_id=d.stable_id OFFSET 0) x'
+               ' WHERE x.payload_hash=d.payload_hash AND x.version=? AND ('+predicate+')')
         params = (projection_params+[[r['stable_id'] for r in scope],
                                     [r['payload_hash'] for r in scope]]+[VERSION]+params)
         rows = cat._fts_query(sql+' LIMIT ?', params+[maximum+1], timeout_ms=timeout_ms)

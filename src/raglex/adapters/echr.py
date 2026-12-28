@@ -184,7 +184,8 @@ def _rank_judgments(rows: list[dict]) -> list[dict]:
     # An English placeholder has metadata but permanently answers 204 for its body.
     # Prefer the actual French judgment rather than navigating the empty rendition.
     cols = [c for c in cols if str(c.get("isplaceholder", "false")).lower() != "true"
-            and not (c.get("docname") or "").upper().startswith(("[", "INFORMATION NOTE"))]
+            and not (c.get("docname") or "").upper().startswith(("[", "INFORMATION NOTE"))
+            and "LEGAL SUMMARY" not in (c.get("docname") or "").upper()]
     return sorted(cols, key=score, reverse=True)
 
 
@@ -370,6 +371,16 @@ class ECHRAdapter(BaseAdapter):
         if not isinstance(rows, list):
             raise FetchError(f"{self.source}: HUDOC response omitted results", transient=True)
         ranked = _rank_judgments(rows)
+        if ident.upper().startswith("ECLI:"):
+            exact = [c for c in ranked if str(c.get("ecli") or "").upper() == ident.upper()]
+            if not exact and field != "ecli":
+                data = self._get_json(_hudoc_query("ecli", ident))
+                rows = data.get("results")
+                if not isinstance(rows, list):
+                    raise FetchError(f"{self.source}: HUDOC response omitted results", transient=True)
+                exact = [c for c in _rank_judgments(rows)
+                         if str(c.get("ecli") or "").upper() == ident.upper()]
+            return exact
         if not ranked and field == "itemid":
             app = next((r.get("columns", {}).get("appno", "").split(";")[0]
                         for r in rows if r.get("columns", {}).get("appno")), None)

@@ -520,7 +520,8 @@ def test_background_search_can_be_polled_by_legacy_client(server, monkeypatch):
     run(_with_client(server, go))
 
 
-def test_verification_timeout_queues_complete_search(server, monkeypatch):
+@pytest.mark.parametrize("candidate_timeout", [False, True])
+def test_fulltext_timeout_queues_complete_search(server, monkeypatch, candidate_timeout):
     from raglex.facade import Facade
     from raglex.fulltext.document import VERIFICATION_TIMEOUT
 
@@ -528,7 +529,9 @@ def test_verification_timeout_queues_complete_search(server, monkeypatch):
         assert kwargs["jurisdictions"] == ["eu"]
         assert kwargs["exact"] is False
         if timeout_ms == 15_000:
-            return {"query": query, "error": VERIFICATION_TIMEOUT, "timed_out": True}
+            error = ("Document search failed: canceling statement due to statement timeout."
+                     if candidate_timeout else VERIFICATION_TIMEOUT)
+            return {"query": query, "error": error, "timed_out": True}
         return {"query": query, "total": 1, "shown": 1, "items": [{"id": SID}]}
 
     monkeypatch.setattr(Facade, "freetext_for_agent", search)

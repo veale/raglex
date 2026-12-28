@@ -26,6 +26,15 @@ class _FakeClient:
         return R()
 
 
+def test_judgment_lookup_ignores_a_summary_filed_under_the_same_ecli():
+    from raglex.adapters.echr import _rank_judgments
+
+    case = json.loads(_RESULTS)["results"][1]["columns"]
+    summary = dict(case, itemid="001-99999",
+                   docname="CASE OF X v. Y - [Romanian Translation] legal summary")
+    assert _rank_judgments([{"columns": summary}, {"columns": case}]) == [case]
+
+
 def test_hudoc_browser_fallback_decodes_wrapped_json_and_preserves_failures():
     from raglex.core.errors import FetchError
 

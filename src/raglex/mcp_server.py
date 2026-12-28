@@ -337,7 +337,7 @@ def build_server(config: Config | None = None) -> MCPServer:
         text query against those same documents, pass within=result_set_id. This uses
         the original set, including matches beyond the first page. On clients without
         native Tasks, use background=True and poll search_result for slow searches.
-        If document verification exceeds the interactive deadline, the response
+        If a full-text search exceeds the interactive deadline, the response
         includes a task_id for the continued search with a longer budget."""
         split = lambda v: [x for x in (v or "").split(",") if x]  # noqa: E731
         args = dict(query=query, limit=max(1, min(limit, 50)), exact=exact,
@@ -354,7 +354,9 @@ def build_server(config: Config | None = None) -> MCPServer:
         if result.get("timed_out"):
             from .fulltext.document import VERIFICATION_TIMEOUT
 
-            if result.get("error") == VERIFICATION_TIMEOUT:
+            error = result.get("error") or ""
+            if error == VERIFICATION_TIMEOUT or (
+                    error.startswith("Document search failed:") and "statement timeout" in error):
                 return search_tasks.start_search("search_text", args, background=True)
             result["hint"] = _SEARCH_TIMEOUT_HINT
         return respond("search_text", result)

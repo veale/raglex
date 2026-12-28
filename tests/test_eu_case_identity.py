@@ -89,6 +89,15 @@ def test_does_not_merge_ag_opinion_with_judgment_of_the_same_case(facade):
         assert cat.document_meta(sid)['celex'] == '62024CC0421'
 
 
+def test_legacy_celex_alias_reads_the_official_ecli_rendition(facade):
+    ecli = 'ECLI:EU:C:2003:596'
+    store(facade, ecli, ecli=ecli, celex='62001CJ0101')
+    legacy = store(facade, 'euecj/2003/c10101', ecli=ecli, celex='62001CJ0101')
+    assert facade.canonical_read_target(legacy.stable_id)['stable_id'] == ecli
+    with facade._open() as (cat, _, __):
+        assert cat.get_document(legacy.stable_id)['payload_hash'] == legacy.payload_hash
+
+
 def test_same_name_alone_never_proves_a_duplicate(facade):
     store(facade, 'ECLI:EU:C:2003:999', ecli='ECLI:EU:C:2003:999', celex='62001CJ0999')
     store(facade, 'euecj/2003/c10101', bailii=True)

@@ -848,13 +848,27 @@ def _apply_filters(sql: str, params: list, filters: dict | None) -> tuple[str, l
         scope = filters["source_or_court"]
         sources = list(scope.get("sources") or [])
         courts = list(scope.get("courts") or [])
+        court_key = "COALESCE(lower(d.court),'')"
+        body_courts = scope.get("body_courts", [])
+        prefixed = f"({court_key} LIKE 'dpa-%' OR {court_key} LIKE 'court-%')"
         alternatives: list[str] = []
         if sources:
-            alternatives.append(f"d.source IN ({','.join('?' * len(sources))})")
+            ordinary = f"d.source IN ({','.join('?' * len(sources))})"
             params.extend(sources)
+            if "body_courts" in scope:
+                ordinary += f" AND NOT {prefixed}"
+                if body_courts:
+                    ordinary += f" AND {court_key} NOT IN ({','.join('?' * len(body_courts))})"
+                    params.extend(body_courts)
+            alternatives.append(f"({ordinary})")
         if courts:
-            alternatives.append(f"d.court IN ({','.join('?' * len(courts))})")
+            alternatives.append(f"{court_key if 'body_courts' in scope else 'd.court'} "
+                                f"IN ({','.join('?' * len(courts))})")
             params.extend(courts)
+        if scope.get("unmapped_eu_courts"):
+            known_courts = scope["known_courts"]
+            alternatives.append(f"({prefixed} AND {court_key} NOT IN ({','.join('?' * len(known_courts))}))")
+            params.extend(known_courts)
         sql += " AND (" + " OR ".join(alternatives or ["1 = 0"]) + ")"
     if filters.get("doc_type"):
         vals = filters["doc_type"]
@@ -1670,6 +1684,15 @@ class Catalogue:
                 for key in ("publication_withdrawn", "withdrawal_reason", "withdrawn_at"):
                     if key in old_meta:
                         record.extra[key] = old_meta[key]
+            # Backfilled from three sources, none of which an adapter re-reads, so a
+            # refetch would otherwise drop the act's Official Journal page unnoticed.
+            if old_meta.get("oj_reference"):
+                record.extra.setdefault("oj_reference", old_meta["oj_reference"])
+        elif record.extra.get("consolidation_of"):
+            # A new consolidation of an old act is cited by the old act's publication.
+            inherited = self.document_meta(record.extra["consolidation_of"]).get("oj_reference")
+            if inherited:
+                record.extra.setdefault("oj_reference", inherited)
         version = record.version
         changed = existing is not None and existing["payload_hash"] != record.payload_hash
         stored_at = _now()
@@ -3764,6 +3787,17 @@ class Catalogue:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def citation_work_ids(self, stable_id: str) -> list[str]:
+        """Held keys for one case or one legislative work across its dated expressions."""
+        base = self.consolidation_base_for(stable_id) or stable_id
+        rows = self.conn.execute(
+            "SELECT r.src_id FROM relations r JOIN documents d ON d.stable_id=r.src_id "
+            "WHERE r.relationship_type IN ('consolidates','point_in_time_of') "
+            "AND (r.dst_id=? OR (r.dst_id IS NULL AND r.candidate_id=?))",
+            (base, base)).fetchall()
+        return list(dict.fromkeys([*self.document_identity_ids(base), stable_id,
+                                   *(row["src_id"] for row in rows)]))
+
     def documents_citing_all(self, ids: list[str]) -> list[str]:
         """Held source documents with a real resolved citation to EVERY target.
 
@@ -3775,14 +3809,21 @@ class Catalogue:
         ids = list(dict.fromkeys(i for i in ids if i))
         if len(ids) < 2:
             return []
-        qs = ",".join("?" * len(ids))
+        groups = [self.citation_work_ids(i) for i in ids]
+        keys = [key for group in groups for key in group]
+        if len(set(keys)) != len(keys):
+            return []
+        pairs = [(key, i) for i, group in enumerate(groups) for key in group]
+        values = ",".join("(?,?)" for _ in pairs)
         rows = self.conn.execute(
-            f"SELECT citers.src_id FROM (SELECT r.src_id FROM relations r "
-            f"WHERE r.dst_id IN ({qs}) AND r.resolution_status = 'resolved' "
+            f"WITH targets(id,work) AS (VALUES {values}) "
+            f"SELECT citers.src_id FROM (SELECT r.src_id FROM targets t JOIN relations r ON r.dst_id=t.id "
+            f"WHERE r.resolution_status = 'resolved' "
             f"AND r.relationship_type <> 'cited_by' AND r.extracted_via <> 'inferred' "
-            f"GROUP BY r.src_id HAVING COUNT(DISTINCT r.dst_id) = ?) citers "
+            f"AND NOT EXISTS (SELECT 1 FROM targets own WHERE own.id=r.src_id AND own.work=t.work) "
+            f"GROUP BY r.src_id HAVING COUNT(DISTINCT t.work) = ?) citers "
             f"JOIN documents d ON d.stable_id = citers.src_id",
-            (*ids, len(ids)),
+            (*(value for pair in pairs for value in pair), len(ids)),
         ).fetchall()
         return [r["src_id"] for r in rows]
 

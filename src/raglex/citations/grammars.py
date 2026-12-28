@@ -957,6 +957,20 @@ register(Grammar(
     lambda m: ("echr/convention", f"Article {m.group('num')}", "treaty"),
 ))
 
+# The first ECHR Protocol is a separate treaty, with its own Article 1. Keep
+# the protocol in the matched span so carry-forward cannot attach it to the Convention.
+register(Grammar(
+    "echr_first_protocol_article", "treaty",
+    re.compile(
+        r"\bArt(?:icle)?\.?\s+(?P<num>[1-6])(?!\d)\s+of\s+"
+        r"(?:the\s+)?(?:First\s+Protocol\b|Protocol\s+(?:No\.?\s*)?1\b)"
+        r"(?:(?:\s+to\s+(?:the\s+)?(?:(?:European\s+)?Convention\s+on\s+Human\s+Rights"
+        r"|Convention\b(?!\s+(?:on|for)\b)|ECHR)\b)|(?!\s+(?:to|of)\b))",
+        re.IGNORECASE,
+    ),
+    lambda m: ("coe/treaty/009", f"Article {m.group('num')}", "treaty"),
+))
+
 # The rest of the Council of Europe Treaty Series.  The Treaty Office itself uses both
 # forms after the 2004 rename, and legal writing commonly puts the pinpoint before the
 # reference: "Article 9 of CETS No. 108".  Number 005 is the ECHR and must land on the

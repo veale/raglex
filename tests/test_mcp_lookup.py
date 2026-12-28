@@ -77,6 +77,31 @@ def test_charter_aliases_resolve_to_same_held_node_in_lookup_and_citing_document
         assert f.citing_documents(citation, anchor="Article 47")["target"] == "12012P"
 
 
+def test_cocitation_counts_the_work_across_consolidations():
+    from raglex.core.models import RelationshipType, ResolutionStatus, TypedRelation
+
+    f = _facade()
+    for sid in ("base", "consolidation", "judgment", "both", "versions-only"):
+        _doc(f, sid, sid, sid)
+    with f._open() as (cat, _, __):
+        cat.add_relation("consolidation", TypedRelation(
+            RelationshipType.CONSOLIDATES, dst_id="base", resolution_status=ResolutionStatus.RESOLVED))
+        for src, dst in (("both", "base"), ("both", "judgment"), ("versions-only", "base"),
+                         ("versions-only", "consolidation")):
+            cat.add_relation(src, TypedRelation(
+                RelationshipType.MENTIONS, dst_id=dst, resolution_status=ResolutionStatus.RESOLVED))
+        assert cat.documents_citing_all(["consolidation", "judgment"]) == ["both"]
+        assert cat.documents_citing_all(["base", "consolidation"]) == []
+
+
+def test_fulltext_rejects_unknown_sources_and_impossible_intervals():
+    f = _facade()
+    assert f.freetext_for_agent('"consent"', sources=["gdprhub", "unknown-source"])["error"] == (
+        "Unknown source: unknown-source.")
+    assert f.freetext_for_agent('"consent"', year_from=2025, year_to=2024)["error"] == (
+        "year_to must be at least year_from.")
+
+
 def test_search_within_document_bypasses_index_and_recovers_paragraph_anchor():
     f = _facade()
     body = ("1. First paragraph.\n\n2. Middle paragraph.\n\n"

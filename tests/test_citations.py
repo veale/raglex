@@ -557,6 +557,15 @@ def test_echr_convention_article_not_carried_forward_to_eu_instrument():
     assert "32002L0058" in by
     conv = by.get("echr/convention")
     assert conv and conv.pinpoint == "Article 10" and conv.method == "echr_convention_article"
+
+
+def test_first_protocol_citations_resolve_to_the_protocol():
+    for text in ("Article 1 of Protocol No. 1", "Article 1 of Protocol No. 1 to the ECHR",
+                 "Article 1 of the First Protocol to the European Convention on Human Rights"):
+        cites = extract_citations(text)
+        assert [(c.candidate_id, c.pinpoint) for c in cites] == [("coe/treaty/009", "Article 1")]
+    assert all(c.candidate_id != "coe/treaty/009" for c in
+               extract_citations("Article 1 of Protocol No. 1 to the Convention on Road Traffic"))
     # the bare "Article 10" was NOT also carried forward to the directive
     assert not any(c.method == "carry_forward" and c.candidate_id == "32002L0058"
                    and c.pinpoint == "Article 10" for c in cites)

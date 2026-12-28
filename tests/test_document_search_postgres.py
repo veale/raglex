@@ -1217,6 +1217,43 @@ def test_undated_scoped_zero_uses_phrase_postings(indexed, monkeypatch):
     assert plans == [[]]
 
 
+def test_compound_literal_phrase_can_use_a_bounded_date_scope(indexed, monkeypatch):
+    from raglex.fulltext import storage
+
+    cat, ts, add = indexed
+    add("present", "Fair balance and the margin of appreciation.", source="court")
+    add("older", "Fair balance and the margin of appreciation.", source="court")
+    add("one-phrase", "There is a fair balance.", source="court")
+    cat.conn.execute("UPDATE documents SET effective_date='2025-01-01'")
+    cat.conn.execute("UPDATE documents SET effective_date='2024-01-01' WHERE stable_id='older'")
+    paths = []
+    original = storage._small_document_scope
+
+    def traced(*args, **kwargs):
+        rows = original(*args, **kwargs)
+        paths.append(len(rows) if rows is not None else None)
+        return rows
+
+    monkeypatch.setattr(storage, "_small_document_scope", traced)
+    assert ids(cat, ts, '"fair balance" AND "margin of appreciation"',
+               filters={"source": ["court"], "year_from": 2025}) == {"present"}
+    assert paths == [2]
+
+
+def test_jurisdiction_scope_applies_court_overrides_before_counting(indexed):
+    cat, ts, add = indexed
+    add("eu", "Cross-border privacy", source="gdprhub")
+    add("national", "Cross-border privacy", source="gdprhub")
+    add("eu-body", "Cross-border privacy", source="national")
+    cat.conn.execute("UPDATE documents SET court='Court-NL' WHERE stable_id='national'")
+    cat.conn.execute("UPDATE documents SET court='dpa-unassigned' WHERE stable_id='eu-body'")
+    filters = {"source_or_court": {
+        "sources": ["gdprhub"], "courts": [], "body_courts": [],
+        "unmapped_eu_courts": True, "known_courts": ["court-nl"],
+    }}
+    assert ids(cat, ts, '"privacy"', filters=filters) == {"eu", "eu-body"}
+
+
 @pytest.mark.parametrize("overflow", [False, True])
 def test_stemmed_phrase_anchor_keeps_heading_and_overflow_membership(indexed, monkeypatch, overflow):
     from raglex.fulltext import storage
