@@ -1126,3 +1126,52 @@ def test_export_citation_indexes_follow_live_edges(indexed):
     assert cat.relations_to("export-a", anchor_prefixes=prefixes) == []
     assert cat.version_inherited_mentions_for("export-a", anchor_prefixes=prefixes) == []
     assert {r["src_id"] for r in cat.relations_to("export-b", anchor_prefixes=prefixes)} == {"second","other"}
+
+
+@pytest.mark.parametrize("probe", ["bounded", "overflow", "cancelled"])
+def test_year_filtered_literal_phrase_keeps_complete_scope(indexed, monkeypatch, probe):
+    from psycopg.errors import QueryCanceled
+    from raglex.fulltext import storage
+
+    cat, ts, add = indexed
+    add("body", "a duty of care survives this filter", source="court")
+    add("heading", "the reasoning is below", headings=[("Duty of care", 0)], source="court")
+    add("late", "duty of care", source="court")
+    add("early", "duty of care", source="court")
+    add("excluded", "duty of care", source="court")
+    add("mismatch", "duty of care", source="court")
+    add("other", "duty of care", source="other")
+    cat.conn.execute("UPDATE documents SET decision_date='2025-04-01'")
+    cat.conn.execute("UPDATE documents SET decision_date='2024-12-31' WHERE stable_id='early'")
+    cat.conn.execute("UPDATE documents SET decision_date='2026-01-01' WHERE stable_id='late'")
+    cat.conn.execute("UPDATE documents SET search_excluded=1 WHERE stable_id='excluded'")
+    cat.conn.execute("UPDATE doc_search_index SET payload_hash='old' WHERE doc_id='mismatch'")
+    if probe == "overflow":
+        monkeypatch.setattr(storage, "_PHRASE_FIRST_LIMIT", 2)
+
+    original = cat._fts_query
+    routes = []
+    timeouts = []
+
+    def traced(sql, params, *, timeout_ms=15_000):
+        if sql.startswith("WITH phrase_matches AS MATERIALIZED"):
+            routes.append("phrase")
+            timeouts.append(timeout_ms)
+            if probe == "cancelled":
+                raise QueryCanceled("simulate a slow phrase probe")
+        elif sql.startswith("SELECT x.doc_id,x.payload_hash"):
+            routes.append("ordinary")
+            timeouts.append(timeout_ms)
+        return original(sql, params, timeout_ms=timeout_ms)
+
+    monkeypatch.setattr(cat, "_fts_query", traced)
+    ticks = iter((10.0, 11.0))
+    monkeypatch.setattr(storage, "monotonic", lambda: next(ticks))
+    result = search(cat, ts, '"duty of care"', filters={
+        "source": ["court"], "year_from": 2025, "year_to": 2025,
+    }, maximum=2, timeout_ms=8000)
+    assert not result.error and not result.truncated
+    assert set(result.matched) == {"body", "heading"}
+    assert result.total == result.candidates == 2
+    assert routes == (["phrase"] if probe == "bounded" else ["phrase", "ordinary"])
+    assert timeouts == ([4000] if probe == "bounded" else [4000, 7000])

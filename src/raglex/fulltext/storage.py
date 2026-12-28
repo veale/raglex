@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+from time import monotonic
 from datetime import datetime, timezone
 
 from .document import VERSION, literal_keys, needs_text, phrase_keys, term_key, terms
@@ -11,6 +12,7 @@ from .query import And, Near, Not, Or, Phrase, Term
 log = logging.getLogger(__name__)
 
 _COURT_SCOPE_LIMIT = 2_048
+_PHRASE_FIRST_LIMIT = 8_192
 
 PARTS_DDL = """
 CREATE TABLE IF NOT EXISTS doc_search_term_parts (
@@ -375,6 +377,39 @@ def _snapshot_scope(cat, filters, timeout_ms):
     return [r for r in rows if r["eligible"]]
 
 
+
+def _dated_phrase_candidates(cat, phrase_sql, bindings, filters, maximum, timeout_ms):
+    """Try the GIN keys before the date join when the phrase has a small posting set."""
+    from psycopg.errors import QueryCanceled
+    from ..storage.catalogue import _apply_filters
+
+    # A year can make the planner drive the join from documents even when the
+    # phrase would narrow it far more. Materialize a bounded phrase set before
+    # joining, but send an overflow row instead of using a clipped set. For a
+    # common phrase the normal date-driven plan can still be the better choice.
+    sql, params = _apply_filters(
+        "WITH phrase_matches AS MATERIALIZED ("
+        " SELECT x.doc_id,x.payload_hash,x.body_hash,x.headings_json"
+        " FROM doc_search_index x WHERE x.version=? AND ("+phrase_sql+") LIMIT ?"
+        "), overflow AS MATERIALIZED ("
+        " SELECT EXISTS (SELECT 1 FROM phrase_matches OFFSET ?) AS exceeded"
+        ")"
+        " SELECT x.doc_id,x.payload_hash,x.body_hash,x.headings_json,false AS exceeded"
+        " FROM phrase_matches x JOIN documents d ON d.stable_id=x.doc_id"
+        " WHERE NOT (SELECT exceeded FROM overflow) AND d.has_text=1"
+        " AND CASE WHEN x.payload_hash=d.payload_hash THEN TRUE ELSE FALSE END",
+        [VERSION, *bindings, _PHRASE_FIRST_LIMIT+1, _PHRASE_FIRST_LIMIT], filters)
+    try:
+        rows = cat._fts_query(
+            sql+" UNION ALL SELECT NULL,NULL,NULL,NULL,true FROM overflow WHERE exceeded LIMIT ?",
+            params+[maximum+1], timeout_ms=timeout_ms)
+    except QueryCanceled:
+        # _fts_query rolls back its savepoint. The ordinary plan can still run
+        # in the same read-only snapshot with the remaining statement budget.
+        return None
+    return None if rows and rows[0]['exceeded'] else rows
+
+
 def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000):
     """Compile a safe candidate superset, with independent term evidence columns.
 
@@ -473,6 +508,13 @@ def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000
                 validate_positions(child)
 
     predicate = condition(parsed.node)
+    phrase_rows = None
+    if (scope is None and parsed.exact and isinstance(parsed.node, Phrase)
+            and filters and (filters.get('year_from') or filters.get('year_to'))):
+        started = monotonic()
+        phrase_rows = _dated_phrase_candidates(
+            cat, predicate, params, filters, maximum, max(1, min(4000, timeout_ms//2)))
+        timeout_ms = max(1, timeout_ms-int(1000*(monotonic()-started)))
     projection = ','+','.join(projections) if projections else ''
     headings = ',x.headings_json' if requires_text else ''
     selection = 'SELECT x.doc_id,x.payload_hash,x.body_hash'+headings+projection
@@ -482,10 +524,13 @@ def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000
     predicate = (' WHERE x.version=? '
                  'AND CASE WHEN x.payload_hash=d.payload_hash THEN TRUE ELSE FALSE END '
                  'AND ('+predicate+')')
-    if scope is None:
+    if phrase_rows is not None:
+        rows = phrase_rows
+    elif scope is None:
         sql = (selection+' FROM doc_search_index x JOIN documents d ON d.stable_id=x.doc_id '
                +predicate+' AND d.has_text=1')
         sql, params = _apply_filters(sql, projection_params+[VERSION]+params, filters)
+        rows = cat._fts_query(sql+' LIMIT ?', params+[maximum+1], timeout_ms=timeout_ms)
     elif not scope:
         return [], leaves
     else:
@@ -496,7 +541,7 @@ def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000
                'WHERE t.doc_id=d.stable_id OFFSET 0) x'+predicate)
         params = (projection_params+[[r['stable_id'] for r in scope],
                                     [r['payload_hash'] for r in scope]]+[VERSION]+params)
-    rows = cat._fts_query(sql+' LIMIT ?', params+[maximum+1], timeout_ms=timeout_ms)
+        rows = cat._fts_query(sql+' LIMIT ?', params+[maximum+1], timeout_ms=timeout_ms)
     if len(rows) > maximum:
         raise FtsQueryError(f'Document verification budget ({maximum:,}) exceeded. '
                             'Narrow the scope; no complete result is available.')

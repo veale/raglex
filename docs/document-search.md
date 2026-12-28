@@ -353,3 +353,22 @@ or searching and can receive a complete result after the synchronous API's
 15-second budget. The worker has a five-minute search budget and reports a
 timeout as an incomplete request if it still cannot complete. The synchronous
 API remains available to existing callers.
+
+### Literal phrases with a year filter
+
+A year filter can lead PostgreSQL to scan documents by date and source, then
+probe the search table once for every document in that scope. For a selective
+literal phrase, reading the phrase GIN indexes first can do much less work.
+
+A single exact phrase with a year filter can now use a bounded, materialized
+set of phrase candidates before the date and source join. The scope, payload
+and search-exclusion checks still apply before the result limit. A common phrase
+that exceeds the probe limit, or a probe that hits its short statement timeout,
+returns to the ordinary plan with the remaining budget. The probe limit never
+becomes a result limit.
+
+On 28 December, the ordinary plan for `"gerechtvaardigd belang"` in Dutch
+Rechtspraak decisions from 2025 hit an eight-second benchmark deadline. The
+new plan returned all 290 matches in 0.41–0.69 seconds across three same-host
+runs. The IDs matched an independent date filter over the complete all-years
+result. These were live-catalogue probes without cache eviction.
