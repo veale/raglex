@@ -132,7 +132,7 @@ def test_court_scope_probe_does_not_truncate_search(indexed, monkeypatch, scope_
                       ('c', 'there was a duty of care'), ('outside', 'negligence and damages')):
         add(sid, text)
     cat.conn.execute("UPDATE documents SET court='UKSC' WHERE stable_id<>'outside'")
-    monkeypatch.setattr(storage, '_COURT_SCOPE_LIMIT', scope_limit)
+    monkeypatch.setattr(storage, '_SMALL_SCOPE_LIMIT', scope_limit)
     filters = {'court': ['uksc']}
     assert ids(cat, ts, '(neglig* AND damages) OR "duty of care"', filters=filters, maximum=2) == {'a', 'c'}
 
@@ -1146,6 +1146,7 @@ def test_year_filtered_literal_phrase_keeps_complete_scope(indexed, monkeypatch,
     cat.conn.execute("UPDATE documents SET decision_date='2026-01-01' WHERE stable_id='late'")
     cat.conn.execute("UPDATE documents SET search_excluded=1 WHERE stable_id='excluded'")
     cat.conn.execute("UPDATE doc_search_index SET payload_hash='old' WHERE doc_id='mismatch'")
+    monkeypatch.setattr(storage, "_SMALL_SCOPE_LIMIT", 1)
     if probe == "overflow":
         monkeypatch.setattr(storage, "_PHRASE_FIRST_LIMIT", 2)
 
@@ -1175,3 +1176,21 @@ def test_year_filtered_literal_phrase_keeps_complete_scope(indexed, monkeypatch,
     assert result.total == result.candidates == 2
     assert routes == (["phrase"] if probe == "bounded" else ["phrase", "ordinary"])
     assert timeouts == ([4000] if probe == "bounded" else [4000, 7000])
+
+
+def test_small_year_scope_avoids_global_phrase_probe(indexed, monkeypatch):
+    from raglex.fulltext import storage
+
+    cat, ts, add = indexed
+    add("present", "data protection", source="court")
+    add("older", "data protection", source="court")
+    cat.conn.execute("UPDATE documents SET decision_date='2025-01-01' WHERE stable_id='present'")
+    cat.conn.execute("UPDATE documents SET decision_date='2024-01-01' WHERE stable_id='older'")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a one-document date scope should use the ID lookup")
+
+    monkeypatch.setattr(storage, "_dated_phrase_candidates", unexpected)
+    assert ids(cat, ts, '"data protection"', filters={"source": ["court"], "year_from": 2025}) == {
+        "present"
+    }

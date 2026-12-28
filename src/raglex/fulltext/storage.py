@@ -11,7 +11,7 @@ from .query import And, Near, Not, Or, Phrase, Term
 
 log = logging.getLogger(__name__)
 
-_COURT_SCOPE_LIMIT = 2_048
+_SMALL_SCOPE_LIMIT = 2_048
 _PHRASE_FIRST_LIMIT = 8_192
 
 PARTS_DDL = """
@@ -335,20 +335,18 @@ def readiness(cat, filters, *, timeout_ms=15_000):
                             'No complete result is available; run build-document-search.')
 
 
-def _small_court_scope(cat, filters, timeout_ms):
+def _small_document_scope(cat, filters, timeout_ms):
     from psycopg.errors import QueryCanceled
     from ..storage.catalogue import _apply_filters
 
-    if not (filters or {}).get('court'):
-        return None
     sql, params = _apply_filters(
         'SELECT d.stable_id,d.payload_hash FROM documents d WHERE d.has_text=1', [], filters)
     try:
-        rows = cat._fts_query(sql+' LIMIT ?', params+[_COURT_SCOPE_LIMIT+1],
+        rows = cat._fts_query(sql+' LIMIT ?', params+[_SMALL_SCOPE_LIMIT+1],
                               timeout_ms=min(timeout_ms, 250))
     except QueryCanceled:
         return None
-    return rows if len(rows) <= _COURT_SCOPE_LIMIT else None
+    return rows if len(rows) <= _SMALL_SCOPE_LIMIT else None
 
 
 def _snapshot_scope(cat, filters, timeout_ms):
@@ -417,11 +415,17 @@ def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000
     complement. The document evaluator establishes exact truth before subtraction.
     """
     from ..storage.catalogue import _apply_filters, FtsQueryError
-    if "_within" in (filters or {}):
+    filters = filters or {}
+    dated_phrase = (parsed.exact and isinstance(parsed.node, Phrase)
+                    and (filters.get('year_from') or filters.get('year_to')))
+    if "_within" in filters:
         scope = _snapshot_scope(cat, filters, timeout_ms)
     else:
         readiness(cat, filters, timeout_ms=timeout_ms)
-        scope = _small_court_scope(cat, filters, timeout_ms)
+        # A narrow date/source scope can make a common phrase cheap to test by
+        # document ID. Check that before spending work on the global GIN bitmap.
+        scope = (_small_document_scope(cat, filters, timeout_ms)
+                 if filters.get('court') or dated_phrase else None)
     projection_params = []
     params = []
     requires_text = needs_text(parsed.node)
@@ -509,8 +513,7 @@ def candidates(cat, parsed, filters, maximum, lexical=None, *, timeout_ms=15_000
 
     predicate = condition(parsed.node)
     phrase_rows = None
-    if (scope is None and parsed.exact and isinstance(parsed.node, Phrase)
-            and filters and (filters.get('year_from') or filters.get('year_to'))):
+    if scope is None and dated_phrase:
         started = monotonic()
         phrase_rows = _dated_phrase_candidates(
             cat, predicate, params, filters, maximum, max(1, min(4000, timeout_ms//2)))
