@@ -520,6 +520,37 @@ def test_background_search_can_be_polled_by_legacy_client(server, monkeypatch):
     run(_with_client(server, go))
 
 
+def test_verification_timeout_queues_complete_search(server, monkeypatch):
+    from raglex.facade import Facade
+    from raglex.fulltext.document import VERIFICATION_TIMEOUT
+
+    def search(self, query, *, timeout_ms=15_000, **kwargs):
+        assert kwargs["jurisdictions"] == ["eu"]
+        assert kwargs["exact"] is False
+        if timeout_ms == 15_000:
+            return {"query": query, "error": VERIFICATION_TIMEOUT, "timed_out": True}
+        return {"query": query, "total": 1, "shown": 1, "items": [{"id": SID}]}
+
+    monkeypatch.setattr(Facade, "freetext_for_agent", search)
+
+    async def go(client):
+        kickoff = await client.call_tool("search_text", {
+            "query": "profiling NEAR/8 transparency", "jurisdiction": "eu", "exact": False,
+        })
+        assert kickoff.structured_content["complete"] is False
+        task_id = kickoff.structured_content["task_id"]
+        for _ in range(100):
+            result = await client.call_tool("search_result", {"task_id": task_id})
+            if result.structured_content.get("status") != "working":
+                assert result.structured_content["complete"] is True
+                assert result.structured_content["total"] == 1
+                return
+            await asyncio.sleep(0.02)
+        pytest.fail("Search never completed")
+
+    run(_with_client(server, go))
+
+
 def test_large_text_search_can_be_narrowed_by_hudoc_and_eu_metadata(server, monkeypatch):
     import hashlib
 

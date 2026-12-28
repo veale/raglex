@@ -9,6 +9,7 @@ from bisect import bisect_left, bisect_right
 from array import array
 from dataclasses import dataclass, field
 import hashlib
+from itertools import compress, islice
 import re
 import time
 
@@ -16,6 +17,7 @@ from .query import And, Near, Not, Or, Phrase, Term, _WORD_CHARS
 
 VERSION = 1
 MAX_DOCUMENTS = 100_000
+VERIFICATION_TIMEOUT = 'Document verification timed out.'
 _ATOMS = re.compile(r"[^\W_]+", re.UNICODE)
 _CASE_TRANSLATION = str.maketrans({'İ': 'i', 'ı': 'i'})
 
@@ -138,6 +140,54 @@ class Evidence:
     offsets: list[int] = field(default_factory=list)
 
 
+def evaluate_term_near(node, streams, tokens, vocabulary, lexemes, deadline):
+    """Reuse the lexical lookup's tokens and recover offsets only for matches."""
+    from ..storage.catalogue import FtsQueryError
+
+    def surface_words(term):
+        wanted = lexemes[term.word]
+        if not wanted:
+            return set()
+        if term.prefix:
+            return {word for word in vocabulary
+                    if all(any(g.startswith(w) for g in lexemes[word]) for w in wanted)}
+        if len(wanted) == 1:
+            return {word for word in vocabulary if wanted[0] in lexemes[word]}
+        required = set(wanted)
+        return {word for word in vocabulary if required.issubset(lexemes[word])}
+
+    left = surface_words(node.left)
+    right = surface_words(node.right)
+    for stream, words in enumerate(tokens):
+        if time.monotonic() > deadline:
+            raise FtsQueryError(VERIFICATION_TIMEOUT)
+        if not left or not right:
+            break
+        positions = list(compress(range(len(words)), map(right.__contains__, words)))
+        if not positions:
+            continue
+        matching = []
+        for start in compress(range(len(words)), map(left.__contains__, words)):
+            after = bisect_right(positions, start)
+            if after < len(positions) and positions[after] - start <= node.distance:
+                matching.append(start)
+        if matching:
+            # The same tokenizer supplies both the word ordinals and the
+            # character offsets. Body and each heading have separate ordinals.
+            matches = _WORD_CHARS.finditer(streams[stream])
+            previous = -1
+            offsets = []
+            for start in matching:
+                offsets.append(next(islice(matches, start - previous - 1, None)).start())
+                previous = start
+            if time.monotonic() > deadline:
+                raise FtsQueryError(VERIFICATION_TIMEOUT)
+            return Evidence(True, stream, offsets[0], offsets)
+    if time.monotonic() > deadline:
+        raise FtsQueryError(VERIFICATION_TIMEOUT)
+    return Evidence(False)
+
+
 def evaluate(parsed, streams, membership, *, lexemes=None, deadline=None):
     from .index import _literal_re
     from ..storage.catalogue import FtsQueryError
@@ -148,7 +198,7 @@ def evaluate(parsed, streams, membership, *, lexemes=None, deadline=None):
 
     def check():
         if deadline is not None and time.monotonic() > deadline:
-            raise FtsQueryError('statement timeout during document verification')
+            raise FtsQueryError(VERIFICATION_TIMEOUT)
 
     # Keep compact offsets rather than millions of Python Match objects for a
     # long report. Term scans stream over text; phrase spans binary-search bounds.

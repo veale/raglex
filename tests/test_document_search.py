@@ -1,9 +1,12 @@
 """Document truth must not depend on stored part boundaries or another OR branch."""
+from hashlib import sha256
+
 import pytest
 
-from raglex.fulltext.query import parse
+from raglex.fulltext.query import _WORD_CHARS, parse
 from raglex.fulltext.index import find_literal
-from raglex.fulltext.document import evaluate, literal_keys, phrase_keys
+from raglex.fulltext.document import evaluate, evaluate_term_near, literal_keys, phrase_keys
+from raglex.fulltext.search_documents import _verified_text
 
 
 def result(query, text, terms=None, **kwargs):
@@ -116,3 +119,35 @@ def test_prefix_membership_and_proximity_use_the_same_stems():
                   {'neglig*': True, 'damages': True},
                   lexemes={'neglig': {'neglig'}, 'negligently': {'neglig'},
                            'damages': {'damag'}}).matched
+
+
+@pytest.mark.parametrize('query, streams', [
+    ('negligence NEAR/2 damages', ['negligently 765/2008 damages and negligence damages', 'negligence damages']),
+    ('negligence NEAR/1 damages', ['negligence 765/2008 damages', 'negligently damages']),
+    ('neglig* NEAR/2 damages', ['damages through negligence', 'damages']),
+    ('neglig* NEAR/2 damages', ['negligently through damages']),
+    ('damages NEAR/2 damages', ['damages', 'damages damages damages']),
+])
+def test_term_near_fast_path_preserves_general_evidence(query, streams):
+    parsed = parse(query)
+    tokens = [_WORD_CHARS.findall(text) for text in streams]
+    words = set().union(*tokens)
+    lexemes = {w: [w] for w in words}
+    lexemes.update(negligence=['neglig'], negligently=['neglig'],
+                   damages=['damag'], neglig=['neglig'])
+    assert evaluate_term_near(parsed.node, streams, tokens, words, lexemes, float('inf')) == (
+        evaluate(parsed, streams, {}, lexemes=lexemes))
+
+
+@pytest.mark.parametrize('raw, indexed, expected', [
+    ('One\x92s rights', 'One’s rights', 'One’s rights'),
+    ('One\x92s\r\nrights', 'One’s\nrights', 'One’s\nrights'),
+    ('One\x92s rights', 'Someone else’s rights', None),
+])
+def test_legacy_punctuation_is_only_repaired_when_the_hash_agrees(raw, indexed, expected):
+    class Text:
+        def get(self, _payload, *, preserve_newlines):
+            assert preserve_newlines
+            return raw
+
+    assert _verified_text(Text(), 'payload', sha256(indexed.encode()).hexdigest()) == expected

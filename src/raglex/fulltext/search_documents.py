@@ -10,6 +10,7 @@ import re
 import time
 import hashlib
 
+from ..core.text import fix_cp1252_c1
 from . import document as doc
 from . import storage
 from .query import And, Near, Not, Or, Phrase, Term, _WORD_CHARS, parse, to_tsquery
@@ -35,12 +36,18 @@ def _verified_text(ts, payload_hash, body_hash):
     text = ts.get(payload_hash, preserve_newlines=True)
     if hashlib.sha256(text.encode('utf-8')).hexdigest() == body_hash:
         return text
+    # Some legacy text files predate the Windows-1252 punctuation repair used
+    # by the indexer. Only accept the repaired text if its hash also agrees.
+    normalized = fix_cp1252_c1(text)
+    if normalized != text and hashlib.sha256(normalized.encode('utf-8')).hexdigest() == body_hash:
+        return normalized
     # Older backfills read files with universal newlines. Keep their existing
     # offsets and evidence valid until those documents are indexed again.
     if '\r' in text:
-        text = text.replace('\r\n', '\n').replace('\r', '\n')
-        if hashlib.sha256(text.encode('utf-8')).hexdigest() == body_hash:
-            return text
+        for variant in (text, normalized) if normalized != text else (text,):
+            variant = variant.replace('\r\n', '\n').replace('\r', '\n')
+            if hashlib.sha256(variant.encode('utf-8')).hexdigest() == body_hash:
+                return variant
     return None
 
 
@@ -163,6 +170,8 @@ def search(cat, ts, query, *, filters=None, exact=True, limit=25, offset=0,
             matching = []
             requires_text = doc.needs_text(parsed.node)
             needs_lexemes = doc.positional_lexemes(parsed.node, exact)
+            term_near = (isinstance(parsed.node, Near)
+                         and isinstance(parsed.node.left, Term) and isinstance(parsed.node.right, Term))
             literal = _literal_alternatives(parsed)
             bodies = _candidate_bodies(ts, rows, requires_text)
             with closing(bodies):
@@ -170,7 +179,7 @@ def search(cat, ts, query, *, filters=None, exact=True, limit=25, offset=0,
                     if cancel_check and cancel_check():
                         return SearchResult(error="Search cancelled.")
                     if time.monotonic() > deadline:
-                        raise FtsQueryError('statement timeout during document verification')
+                        raise FtsQueryError(doc.VERIFICATION_TIMEOUT)
                     if not requires_text:
                         # SQL has already established every branch of a term-only query.
                         matching.append((row['doc_id'], row['payload_hash'], None, None, row['body_hash']))
@@ -185,20 +194,25 @@ def search(cat, ts, query, *, filters=None, exact=True, limit=25, offset=0,
                             heading = next((h for h in json.loads(row['headings_json'])
                                             if literal.search(h[0])), None)
                         if time.monotonic() > deadline:
-                            raise FtsQueryError('statement timeout during document verification')
+                            raise FtsQueryError(doc.VERIFICATION_TIMEOUT)
                         if hit or heading:
                             at = hit.start() if hit else heading[1]
                             matching.append((row['doc_id'], row['payload_hash'], at, heading, row['body_hash']))
                         continue
                     headings = json.loads(row['headings_json'])
                     streams = [text]+[label for label, _ in headings]
+                    tokens = [_WORD_CHARS.findall(stream) for stream in streams] if term_near else None
                     if needs_lexemes:
-                        words = {m.group() for stream in streams for m in _WORD_CHARS.finditer(stream)}
-                        missing = words-set(lexical)
+                        words = (set().union(*tokens) if tokens is not None
+                                 else {m.group() for stream in streams for m in _WORD_CHARS.finditer(stream)})
+                        missing = {word for word in words if word not in lexical}
                         if missing:
                             lexical.update(storage.token_lexemes(cat, missing))
-                    membership = {doc.term_key(leaf): row[f'term_{i}'] for i, leaf in enumerate(leaves)}
-                    evidence = doc.evaluate(parsed, streams, membership, lexemes=lexical, deadline=deadline)
+                    if tokens is not None:
+                        evidence = doc.evaluate_term_near(parsed.node, streams, tokens, words, lexical, deadline)
+                    else:
+                        membership = {doc.term_key(leaf): row[f'term_{i}'] for i, leaf in enumerate(leaves)}
+                        evidence = doc.evaluate(parsed, streams, membership, lexemes=lexical, deadline=deadline)
                     if evidence.matched:
                         heading = headings[evidence.stream-1] if evidence.stream else None
                         at = heading[1] if heading else evidence.at
@@ -246,7 +260,7 @@ def search(cat, ts, query, *, filters=None, exact=True, limit=25, offset=0,
         out.total = 0
         out.verified = None
         out.error = str(exc)
-        out.timed_out = 'statement timeout' in str(exc).lower()
+        out.timed_out = out.error == doc.VERIFICATION_TIMEOUT or 'statement timeout' in out.error.lower()
         out.notes.append(out.error)
     except Exception as exc:
         # Driver cancellations and SQL errors must remain failures, never zeros.
